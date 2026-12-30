@@ -1,0 +1,661 @@
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index e620397..74c27fc 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -5,6 +5,17 @@
+ 
+ #include "vkr_device.h"
+ 
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++
+ #ifdef __APPLE__
+ #include <CoreFoundation/CoreFoundation.h>
+ #endif
+@@ -65,6 +76,336 @@ vkr_device_create_queues(struct vkr_context *ctx,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef __APPLE__
++static pthread_mutex_t g_host_pcache_mutex = PTHREAD_MUTEX_INITIALIZER;
++static uint8_t *g_host_pcache_data = NULL;
++static size_t g_host_pcache_size = 0;
++static uint64_t g_host_pcache_gen = 0;
++static bool g_host_pcache_loaded_from_disk = false;
++
++static dispatch_queue_t g_host_pcache_io_queue = NULL;
++static dispatch_once_t g_host_pcache_io_once;
++
++struct vkr_host_pcache_write_job {
++   char *path;
++   uint8_t *data;
++   size_t size;
++   uint64_t gen;
++};
++
++static void
++vkr_host_pcache_init_io_queue(UNUSED void *ctx)
++{
++   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++      DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++   g_host_pcache_io_queue = dispatch_queue_create("org.macmony.virgl.pcache", attr);
++}
++
++static dispatch_queue_t
++vkr_host_pcache_io_queue(void)
++{
++   dispatch_once_f(&g_host_pcache_io_once, NULL, vkr_host_pcache_init_io_queue);
++   return g_host_pcache_io_queue;
++}
++
++static void
++vkr_host_pcache_noop(UNUSED void *ctx)
++{
++}
++
++static uint64_t
++vkr_pcache_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_UPTIME_RAW, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static void
++vkr_host_pcache_load_disk_locked(void)
++{
++   if (g_host_pcache_loaded_from_disk)
++      return;
++   g_host_pcache_loaded_from_disk = true;
++
++   const char *path = getenv("MACMONY_VK_PIPELINE_CACHE_PATH");
++   if (!path || !*path)
++      return;
++
++   int fd = open(path, O_RDONLY);
++   if (fd < 0)
++      return;
++
++   struct stat st;
++   if (fstat(fd, &st) == 0 && st.st_size > 0 &&
++       st.st_size <= (off_t)(64 * 1024 * 1024)) {
++      uint8_t *buf = malloc((size_t)st.st_size);
++      if (buf) {
++         size_t off = 0;
++         while (off < (size_t)st.st_size) {
++            ssize_t n = read(fd, buf + off, (size_t)st.st_size - off);
++            if (n <= 0)
++               break;
++            off += (size_t)n;
++         }
++         if (off == (size_t)st.st_size) {
++            g_host_pcache_data = buf;
++            g_host_pcache_size = off;
++            g_host_pcache_gen = 1;
++         } else {
++            free(buf);
++         }
++      }
++   }
++   close(fd);
++}
++
++static void
++vkr_host_pcache_write_job_exec(void *arg)
++{
++   struct vkr_host_pcache_write_job *job = arg;
++   if (!job)
++      return;
++
++   size_t path_len = strlen(job->path);
++   char *tmp = malloc(path_len + 48);
++   if (tmp) {
++      snprintf(tmp, path_len + 48, "%s.tmp.%d.%llu", job->path, (int)getpid(),
++               (unsigned long long)job->gen);
++      int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++      if (fd >= 0) {
++         size_t off = 0;
++         bool ok = true;
++         while (off < job->size) {
++            ssize_t n = write(fd, job->data + off, job->size - off);
++            if (n <= 0) {
++               ok = false;
++               break;
++            }
++            off += (size_t)n;
++         }
++         close(fd);
++         if (ok) {
++            if (rename(tmp, job->path) != 0)
++               unlink(tmp);
++         } else {
++            unlink(tmp);
++         }
++      }
++      free(tmp);
++   }
++
++   free(job->path);
++   free(job->data);
++   free(job);
++}
++
++static void
++vkr_host_pcache_enqueue_disk_write(const uint8_t *data, size_t size, uint64_t gen)
++{
++   const char *path = getenv("MACMONY_VK_PIPELINE_CACHE_PATH");
++   if (!path || !*path || !data || !size)
++      return;
++
++   struct vkr_host_pcache_write_job *job = malloc(sizeof(*job));
++   if (!job)
++      return;
++   job->path = strdup(path);
++   job->data = malloc(size);
++   if (!job->path || !job->data) {
++      free(job->path);
++      free(job->data);
++      free(job);
++      return;
++   }
++   memcpy(job->data, data, size);
++   job->size = size;
++   job->gen = gen;
++
++   dispatch_async_f(vkr_host_pcache_io_queue(), job, vkr_host_pcache_write_job_exec);
++}
++
++static void
++vkr_device_init_host_pipeline_cache(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   pthread_rwlock_init(&dev->host_pipeline_cache_rwlock, NULL);
++   dev->host_pipeline_cache = VK_NULL_HANDLE;
++   dev->host_pipeline_cache_gen = 0;
++   dev->host_pipeline_cache_last_size = 0;
++   dev->host_pipeline_cache_last_save_ns = vkr_pcache_now_ns();
++   dev->host_pipeline_cache_pending = 0;
++
++   if (!vk->CreatePipelineCache || !vk->DestroyPipelineCache ||
++       !vk->GetPipelineCacheData || !vk->MergePipelineCaches)
++      return;
++
++   uint8_t *init_copy = NULL;
++   size_t init_size = 0;
++   uint64_t gen = 0;
++
++   pthread_mutex_lock(&g_host_pcache_mutex);
++   vkr_host_pcache_load_disk_locked();
++   if (g_host_pcache_data && g_host_pcache_size > 0) {
++      init_copy = malloc(g_host_pcache_size);
++      if (init_copy) {
++         memcpy(init_copy, g_host_pcache_data, g_host_pcache_size);
++         init_size = g_host_pcache_size;
++         gen = g_host_pcache_gen;
++      }
++   }
++   pthread_mutex_unlock(&g_host_pcache_mutex);
++
++   VkPipelineCacheCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++      .initialDataSize = init_size,
++      .pInitialData = init_copy,
++   };
++   VkResult res = vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL,
++                                          &dev->host_pipeline_cache);
++   free(init_copy);
++   if (res != VK_SUCCESS && init_size > 0) {
++      ci.initialDataSize = 0;
++      ci.pInitialData = NULL;
++      res = vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL,
++                                    &dev->host_pipeline_cache);
++      gen = 0;
++      init_size = 0;
++   }
++   if (res == VK_SUCCESS) {
++      dev->host_pipeline_cache_gen = gen;
++      dev->host_pipeline_cache_last_size = init_size;
++   } else {
++      dev->host_pipeline_cache = VK_NULL_HANDLE;
++   }
++}
++
++void
++vkr_device_seed_guest_pipeline_cache(struct vkr_device *dev,
++                                     VkPipelineCache guest_cache)
++{
++   if (!dev || guest_cache == VK_NULL_HANDLE ||
++       dev->host_pipeline_cache == VK_NULL_HANDLE)
++      return;
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   pthread_rwlock_rdlock(&dev->host_pipeline_cache_rwlock);
++   if (dev->host_pipeline_cache != VK_NULL_HANDLE)
++      vk->MergePipelineCaches(dev->base.handle.device, guest_cache, 1,
++                              &dev->host_pipeline_cache);
++   pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++}
++
++void
++vkr_device_merge_and_save_host_pipeline_cache(struct vkr_device *dev,
++                                              VkPipelineCache guest_cache,
++                                              bool force_save)
++{
++   if (!dev || dev->host_pipeline_cache == VK_NULL_HANDLE)
++      return;
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   pthread_rwlock_wrlock(&dev->host_pipeline_cache_rwlock);
++   if (dev->host_pipeline_cache == VK_NULL_HANDLE) {
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      return;
++   }
++
++   if (guest_cache != VK_NULL_HANDLE) {
++      vk->MergePipelineCaches(dev->base.handle.device, dev->host_pipeline_cache, 1,
++                              &guest_cache);
++   }
++   if (!force_save)
++      dev->host_pipeline_cache_pending++;
++
++   const uint64_t now = vkr_pcache_now_ns();
++   if (!force_save && (now - dev->host_pipeline_cache_last_save_ns) < 3000000000ull) {
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      return;
++   }
++   if (force_save && dev->host_pipeline_cache_pending == 0) {
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      return;
++   }
++
++   /* Merge any newer global snapshot from sibling VkDevices before serializing. */
++   uint8_t *other_copy = NULL;
++   size_t other_size = 0;
++   pthread_mutex_lock(&g_host_pcache_mutex);
++   if (g_host_pcache_gen != dev->host_pipeline_cache_gen &&
++       g_host_pcache_data && g_host_pcache_size > 0) {
++      other_copy = malloc(g_host_pcache_size);
++      if (other_copy) {
++         memcpy(other_copy, g_host_pcache_data, g_host_pcache_size);
++         other_size = g_host_pcache_size;
++      }
++   }
++   pthread_mutex_unlock(&g_host_pcache_mutex);
++
++   if (other_copy && other_size > 0) {
++      VkPipelineCacheCreateInfo ci = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++         .initialDataSize = other_size,
++         .pInitialData = other_copy,
++      };
++      VkPipelineCache tmp_cache = VK_NULL_HANDLE;
++      if (vk->CreatePipelineCache(dev->base.handle.device, &ci, NULL, &tmp_cache) ==
++          VK_SUCCESS) {
++         vk->MergePipelineCaches(dev->base.handle.device, dev->host_pipeline_cache, 1,
++                                 &tmp_cache);
++         vk->DestroyPipelineCache(dev->base.handle.device, tmp_cache, NULL);
++      }
++      free(other_copy);
++   }
++
++   dev->host_pipeline_cache_pending = 0;
++   dev->host_pipeline_cache_last_save_ns = now;
++
++   size_t data_size = 0;
++   if (vk->GetPipelineCacheData(dev->base.handle.device, dev->host_pipeline_cache,
++                                &data_size, NULL) != VK_SUCCESS ||
++       data_size <= 32 || data_size > (64u * 1024u * 1024u) ||
++       data_size <= dev->host_pipeline_cache_last_size) {
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      return;
++   }
++
++   uint8_t *buf = malloc(data_size);
++   if (!buf) {
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      return;
++   }
++   size_t got_size = data_size;
++   VkResult res = vk->GetPipelineCacheData(dev->base.handle.device,
++                                           dev->host_pipeline_cache, &got_size, buf);
++   pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++
++   if (res != VK_SUCCESS || got_size <= 32) {
++      free(buf);
++      return;
++   }
++
++   uint64_t write_gen = 0;
++   pthread_mutex_lock(&g_host_pcache_mutex);
++   if (got_size > g_host_pcache_size || !g_host_pcache_data) {
++      free(g_host_pcache_data);
++      g_host_pcache_data = buf;
++      g_host_pcache_size = got_size;
++      g_host_pcache_gen++;
++      write_gen = g_host_pcache_gen;
++      dev->host_pipeline_cache_gen = g_host_pcache_gen;
++      dev->host_pipeline_cache_last_size = got_size;
++      vkr_host_pcache_enqueue_disk_write(g_host_pcache_data, g_host_pcache_size,
++                                         write_gen);
++      buf = NULL;
++   } else {
++      dev->host_pipeline_cache_gen = g_host_pcache_gen;
++      dev->host_pipeline_cache_last_size = got_size;
++   }
++   pthread_mutex_unlock(&g_host_pcache_mutex);
++   free(buf);
++}
++#endif
++
+ static void
+ vkr_device_init_proc_table(struct vkr_device *dev,
+                            uint32_t api_version,
+@@ -258,6 +599,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ #ifdef __APPLE__
+    mtx_init(&dev->metal_heap_mutex, mtx_plain);
+    list_inithead(&dev->metal_heap_mems);
++   vkr_device_init_host_pipeline_cache(dev);
+ #endif
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+@@ -397,6 +739,18 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+    }
+ 
+ #ifdef __APPLE__
++   if (dev->host_pipeline_cache != VK_NULL_HANDLE) {
++      vkr_device_merge_and_save_host_pipeline_cache(dev, VK_NULL_HANDLE, true);
++      dispatch_sync_f(vkr_host_pcache_io_queue(), NULL, vkr_host_pcache_noop);
++      pthread_rwlock_wrlock(&dev->host_pipeline_cache_rwlock);
++      VkPipelineCache hc = dev->host_pipeline_cache;
++      dev->host_pipeline_cache = VK_NULL_HANDLE;
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      if (hc != VK_NULL_HANDLE && (destroy_vk || ctx->on_worker_thread))
++         vk->DestroyPipelineCache(device, hc, NULL);
++   }
++   pthread_rwlock_destroy(&dev->host_pipeline_cache_rwlock);
++
+    list_for_each_entry_safe (struct vkr_metal_heap_mem, entry, &dev->metal_heap_mems,
+                              head) {
+       if (entry->metal_heap)
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index b1b8796..447d113 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -9,6 +9,7 @@
+ #include "vkr_common.h"
+ 
+ #ifdef __APPLE__
++#include <pthread.h>
+ #include <vulkan/vulkan_metal.h>
+ #endif
+ 
+@@ -58,6 +59,16 @@ struct vkr_device {
+     */
+    mtx_t metal_heap_mutex;
+    struct list_head metal_heap_mems;
++
++   /* Persistent shared host VkPipelineCache so compiled Metal shaders survive
++    * across guest VkDevices and VM restarts without re-running SPIR-V/NIR->MSL.
++    */
++   pthread_rwlock_t host_pipeline_cache_rwlock;
++   VkPipelineCache host_pipeline_cache;
++   uint64_t host_pipeline_cache_gen;
++   size_t host_pipeline_cache_last_size;
++   uint64_t host_pipeline_cache_last_save_ns;
++   uint32_t host_pipeline_cache_pending;
+ #endif
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+@@ -68,6 +79,17 @@ vkr_context_init_device_dispatch(struct vkr_context *ctx);
+ void
+ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy_vk);
+ 
++#ifdef __APPLE__
++void
++vkr_device_seed_guest_pipeline_cache(struct vkr_device *dev,
++                                     VkPipelineCache guest_cache);
++
++void
++vkr_device_merge_and_save_host_pipeline_cache(struct vkr_device *dev,
++                                              VkPipelineCache guest_cache,
++                                              bool force_save);
++#endif
++
+ static inline bool
+ vkr_device_should_track_object(const struct vkr_object *obj)
+ {
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index 76709b9..bc50786 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -5,8 +5,22 @@
+ 
+ #include "vkr_pipeline.h"
+ 
++#ifdef __APPLE__
++#include <time.h>
++#endif
++
+ #include "vkr_pipeline_gen.h"
+ 
++#ifdef __APPLE__
++static inline uint64_t
++vkr_pipeline_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_UPTIME_RAW, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++#endif
++
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCreateShaderModule *args)
+@@ -69,7 +83,16 @@ static void
+ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCreatePipelineCache *args)
+ {
+-   vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_pipeline_cache *obj =
++      vkr_pipeline_cache_create_and_add(dispatch->data, args);
++#ifdef __APPLE__
++   if (obj && args->ret == VK_SUCCESS)
++      vkr_device_seed_guest_pipeline_cache(dev, obj->base.handle.pipeline_cache);
++#else
++   (void)dev;
++   (void)obj;
++#endif
+ }
+ 
+ static void
+@@ -114,8 +137,46 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
++#ifdef __APPLE__
++   if (vkr_graphics_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS)
++      return;
++
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   vn_replace_vkCreateGraphicsPipelines_args_handle(args);
++   VkPipelineCache guest_cache = args->pipelineCache;
++   VkPipelineCache effective_cache = guest_cache;
++   bool used_host_cache = false;
++   if (effective_cache == VK_NULL_HANDLE && dev->host_pipeline_cache != VK_NULL_HANDLE) {
++      pthread_rwlock_rdlock(&dev->host_pipeline_cache_rwlock);
++      if (dev->host_pipeline_cache != VK_NULL_HANDLE) {
++         effective_cache = dev->host_pipeline_cache;
++         used_host_cache = true;
++      } else {
++         pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      }
++   }
++
++   const uint64_t t0 = vkr_pipeline_now_ns();
++   args->ret = vk->CreateGraphicsPipelines(args->device, effective_cache,
++                                           args->createInfoCount, args->pCreateInfos,
++                                           NULL, arr.handle_storage);
++   const uint64_t dt = vkr_pipeline_now_ns() - t0;
++   if (used_host_cache)
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++
++   if (args->ret < VK_SUCCESS) {
++      memset(args->pPipelines, 0,
++             args->createInfoCount * sizeof(args->pPipelines[0]));
++      object_array_fini(&arr);
++      return;
++   }
++
++   if (dt > 500000ull)
++      vkr_device_merge_and_save_host_pipeline_cache(dev, guest_cache, false);
++#else
+    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;
++#endif
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+@@ -129,8 +190,46 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
++#ifdef __APPLE__
++   if (vkr_compute_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS)
++      return;
++
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   vn_replace_vkCreateComputePipelines_args_handle(args);
++   VkPipelineCache guest_cache = args->pipelineCache;
++   VkPipelineCache effective_cache = guest_cache;
++   bool used_host_cache = false;
++   if (effective_cache == VK_NULL_HANDLE && dev->host_pipeline_cache != VK_NULL_HANDLE) {
++      pthread_rwlock_rdlock(&dev->host_pipeline_cache_rwlock);
++      if (dev->host_pipeline_cache != VK_NULL_HANDLE) {
++         effective_cache = dev->host_pipeline_cache;
++         used_host_cache = true;
++      } else {
++         pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++      }
++   }
++
++   const uint64_t t0 = vkr_pipeline_now_ns();
++   args->ret = vk->CreateComputePipelines(args->device, effective_cache,
++                                          args->createInfoCount, args->pCreateInfos,
++                                          NULL, arr.handle_storage);
++   const uint64_t dt = vkr_pipeline_now_ns() - t0;
++   if (used_host_cache)
++      pthread_rwlock_unlock(&dev->host_pipeline_cache_rwlock);
++
++   if (args->ret < VK_SUCCESS) {
++      memset(args->pPipelines, 0,
++             args->createInfoCount * sizeof(args->pPipelines[0]));
++      object_array_fini(&arr);
++      return;
++   }
++
++   if (dt > 500000ull)
++      vkr_device_merge_and_save_host_pipeline_cache(dev, guest_cache, false);
++#else
+    if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;
++#endif
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index e6b815e..61cfaf9 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_queue.h"
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ #include "vn_protocol_renderer_queue.h"
+ 
+@@ -154,6 +157,9 @@ vkr_queue_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index a3fce79..ea3bcc9 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -193,8 +193,14 @@ static void
+ vkr_ring_relax(uint32_t *iter)
+ {
+    /* TODO do better */
++#ifdef __APPLE__
++   const uint32_t busy_wait_order = 5;
++   const uint32_t base_sleep_us = 10;
++   const uint32_t max_sleep_us = 200;
++#else
+    const uint32_t busy_wait_order = 4;
+    const uint32_t base_sleep_us = 10;
++#endif
+ 
+    (*iter)++;
+    if (*iter < (1u << busy_wait_order)) {
+@@ -203,7 +209,11 @@ vkr_ring_relax(uint32_t *iter)
+    }
+ 
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+-   const uint32_t us = base_sleep_us << shift;
++   uint32_t us = base_sleep_us << shift;
++#ifdef __APPLE__
++   if (us > max_sleep_us)
++      us = max_sleep_us;
++#endif
+    const struct timespec ts = {
+       .tv_sec = us / 1000000,
+       .tv_nsec = (us % 1000000) * 1000,
+@@ -258,17 +268,13 @@ vkr_ring_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
+-   if (ring->prio_valid) {
+ #ifdef __APPLE__
+-      /* On macOS setpriority(PRIO_PROCESS, 0, prio) renices the whole process, not
+-       * the calling thread, and an unprivileged process can never lower its nice
+-       * value again. Lower only this thread's QoS class for a positive guest nice
+-       * value instead; a negative one stays at the default class like a request for
+-       * a high priority without CAP_SYS_NICE on Linux.
+-       */
+-      if (ring->prio > 0)
+-         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++   if (ring->prio_valid && ring->prio > 0)
++      pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++   else
++      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+ #else
++   if (ring->prio_valid) {
+       if (setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+          /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+@@ -278,8 +284,8 @@ vkr_ring_thread(void *arg)
+          vkr_log("failed to set ring thread priority to %d (%d)", ring->prio, errno);
+ #endif
+       }
+-#endif
+    }
++#endif
+ 
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
