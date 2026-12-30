@@ -89,16 +89,7 @@ for dir in "${VULKAN_SDK:-}/lib/pkgconfig" "/usr/local/lib/pkgconfig" "/opt/home
     fi
 done
 
-RPATH_ARGS=("-Wl,-rpath,/usr/local/lib" "-Wl,-rpath,/opt/homebrew/lib")
-if [[ -n "${VULKAN_SDK:-}" && -d "${VULKAN_SDK}/lib" ]]; then
-    RPATH_ARGS=("-Wl,-rpath,${VULKAN_SDK}/lib" "${RPATH_ARGS[@]}")
-fi
-MESON_LINK_ARGS="["
-for idx in "${!RPATH_ARGS[@]}"; do
-    [[ "$idx" -gt 0 ]] && MESON_LINK_ARGS+=","
-    MESON_LINK_ARGS+="'${RPATH_ARGS[$idx]}'"
-done
-MESON_LINK_ARGS+="]"
+MESON_LINK_ARGS="['-Wl,-rpath,@loader_path']"
 
 if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
     PATH="${PYTHON_PATH_PREFIX}${PATH}" \
@@ -120,5 +111,31 @@ fi
 
 PATH="${PYTHON_PATH_PREFIX}${PATH}" ninja -C "$BUILD_DIR" install
 
+DYLIB="${PREFIX}/lib/libvirglrenderer.1.dylib"
+if [[ -f "$DYLIB" ]]; then
+    chmod 755 "$DYLIB"
+    install_name_tool -id "@rpath/libvirglrenderer.1.dylib" "$DYLIB"
+
+    # Strip any build-machine, Vulkan SDK, or Homebrew rpaths so the dylib stays relocatable.
+    HAS_LOADER_RPATH=0
+    while IFS= read -r rpath; do
+        [[ -z "$rpath" ]] && continue
+        if [[ "$rpath" == "@loader_path" ]]; then
+            HAS_LOADER_RPATH=1
+        else
+            install_name_tool -delete_rpath "$rpath" "$DYLIB"
+        fi
+    done < <(otool -l "$DYLIB" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+
+    if [[ "$HAS_LOADER_RPATH" -eq 0 ]]; then
+        install_name_tool -add_rpath "@loader_path" "$DYLIB"
+    fi
+
+    # Modifying Mach-O load commands invalidates the linker's ad-hoc signature on arm64 macOS.
+    codesign --force --sign - "$DYLIB" >/dev/null
+fi
+
 echo "Installed virglrenderer Venus to: ${PREFIX}"
-ls -la "${PREFIX}/lib/libvirglrenderer.1.dylib" "${PREFIX}/include/virgl/virglrenderer.h"
+ls -la "${DYLIB}" "${PREFIX}/include/virgl/virglrenderer.h"
+otool -L "${DYLIB}"
+otool -l "${DYLIB}" | awk '/cmd LC_RPATH/{f=1} f && /path /{print "  rpath: " $2; f=0}'

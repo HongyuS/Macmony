@@ -1,0 +1,146 @@
+[
+  {
+    "id": "macmony",
+    "name": "Macmony",
+    "version": "0.3.0",
+    "license": "AGPL-3.0",
+    "file": "AGPL-3.0.txt",
+    "url": "https://github.com/HongyuS/Macmony",
+    "notes": "macOS 27 Apple Silicon Virtualization.framework host app, custom Virtio-GPU Venus bridge, Metal display, VideoToolbox decoder, guest msh runtime, and VDI drivers."
+  },
+  {
+    "id": "droidmony",
+    "name": "Droidmony (Upstream Foundation)",
+    "version": "upstream fork",
+    "license": "AGPL-3.0",
+    "file": "AGPL-3.0.txt",
+    "url": "https://github.com/NarYuki/Droidmony",
+    "notes": "Upstream HarmonyOS container runtime (msh), VDI driver foundations, software TEE glue, HPS frosted-glass Vulkan blur, and EROFS/ext4 image unpacker."
+  },
+  {
+    "id": "linux-kernel",
+    "name": "Linux Kernel",
+    "version": "6.12.123",
+    "license": "GPL-2.0-only",
+    "file": "GPL-2.0.txt",
+    "url": "https://www.kernel.org/",
+    "notes": "4 KB-page ARM64 guest Linux kernel (CONFIG_ARM64_4K_PAGES=y) with Macmony virtio-gpu, virtio-snd, and high-priority virtio workqueue patches; governed by GPL-2.0 with the Linux syscall note."
+  },
+  {
+    "id": "busybox",
+    "name": "BusyBox",
+    "version": "1.36",
+    "license": "GPL-2.0-only",
+    "file": "GPL-2.0.txt",
+    "url": "https://busybox.net/",
+    "notes": "Static ARM64 initramfs userland utilities bundled in initramfs.cpio.gz and maintenance-initramfs.cpio.gz."
+  },
+  {
+    "id": "e2fsprogs",
+    "name": "e2fsprogs",
+    "version": "1.47",
+    "license": "GPL-2.0-only",
+    "file": "GPL-2.0.txt",
+    "url": "https://e2fsprogs.sourceforge.net/",
+    "notes": "Static ARM64 mke2fs, e2fsck, and resize2fs utilities bundled in maintenance-initramfs.cpio.gz for self-contained ext4 formatting, expansion, and repair."
+  },
+  {
+    "id": "mesa-kosmickrisp",
+    "name": "Mesa (Venus, Zink, EGL/GLES) & KosmicKrisp",
+    "version": "27.0.0-devel (3942883a) / Vulkan SDK 1.4",
+    "license": "MIT",
+    "file": "Mesa-MIT.txt",
+    "url": "https://mesa3d.org/",
+    "notes": "Host KosmicKrisp Vulkan-on-Metal ICD (libvulkan_kosmickrisp.dylib) and guest Mesa Venus Vulkan ICD (libvulkan_virtio.so), Zink + HarmonyOS EGL/GLES stack (patched via drivers/mesa/mesa.patch)."
+  },
+  {
+    "id": "virglrenderer",
+    "name": "virglrenderer",
+    "version": "1.3.0 (605ec0aa)",
+    "license": "MIT",
+    "file": "virglrenderer-MIT.txt",
+    "url": "https://gitlab.freedesktop.org/virgl/virglrenderer",
+    "notes": "Host in-process Virtio-GPU Venus 3D renderer (libvirglrenderer.1.dylib) built with macOS MTLHeap export/import, dma-buf SHM, persistent VkPipelineCache, and QoS patches."
+  },
+  {
+    "id": "vulkan-loader",
+    "name": "Khronos Vulkan-Loader & Vulkan-Headers",
+    "version": "1.4",
+    "license": "Apache-2.0",
+    "file": "Apache-2.0.txt",
+    "url": "https://github.com/KhronosGroup/Vulkan-Loader",
+    "notes": "Bundled Apple Silicon macOS Vulkan ICD loader (libvulkan.1.dylib) and Vulkan API headers."
+  },
+  {
+    "id": "moltenvk",
+    "name": "MoltenVK",
+    "version": "1.4",
+    "license": "Apache-2.0",
+    "file": "Apache-2.0.txt",
+    "url": "https://github.com/KhronosGroup/MoltenVK",
+    "notes": "Bundled Apple Silicon macOS Vulkan-on-Metal portability driver (libMoltenVK.dylib), available as a runtime-selectable fallback graphics backend."
+  },
+  {
+    "id": "openharmony-apache",
+    "name": "OpenHarmony Drivers, HUKS & UserIAM",
+    "version": "pinned commits (chip/sources.txt)",
+    "license": "Apache-2.0",
+    "file": "Apache-2.0.txt",
+    "url": "https://github.com/openharmony",
+    "notes": "Audio/vibrator VDI interface headers, pointer acceleration config (overlay/multimodalinput/), and HUKS/PIN/UserAuth software security chip drivers patched via chip/msh.patch. Copyright (c) Huawei Device Co., Ltd."
+  },
+  {
+    "id": "openharmony-hdf-bounds",
+    "name": "OpenHarmony HDF hdi-gen & bounds_checking_function",
+    "version": "pinned commits (chip/sources.txt)",
+    "license": "BSD-3-Clause / MulanPSL-2.0",
+    "file": "BSD-3-Clause-and-MulanPSL-2.0.txt",
+    "url": "https://github.com/openharmony/third_party_bounds_checking_function",
+    "notes": "HDI interface generator (drivers_hdf_core, BSD-3-Clause) and bounds-checking C headers (third_party_bounds_checking_function, Mulan PSL v2) used when building the software security chip."
+  },
+  {
+    "id": "llvm-libcxx",
+    "name": "LLVM libc++",
+    "version": "15.0.7",
+    "license": "Apache-2.0 WITH LLVM-exception",
+    "file": "Apache-2.0-LLVM-Exception.txt",
+    "url": "https://github.com/llvm/llvm-project",
+    "notes": "C++ standard library headers fetched by chip/fetch.sh for building the software security chip."
+  },
+  {
+    "id": "musl",
+    "name": "musl libc",
+    "version": "1.2",
+    "license": "MIT",
+    "file": "musl-MIT.txt",
+    "url": "https://musl.libc.org/",
+    "notes": "ARM64 Linux C standard library headers and stub target (tools/sysroot.sh) for compiling guest binaries compatible with HarmonyOS userland."
+  },
+  {
+    "id": "zlib",
+    "name": "zlib",
+    "version": "1.3",
+    "license": "Zlib",
+    "file": "Zlib.txt",
+    "url": "https://zlib.net/",
+    "notes": "Compression headers (tools/sysroot.sh) and static DEFLATE decompression in guest maintenance tooling."
+  },
+  {
+    "id": "zstd",
+    "name": "Zstandard (zstd)",
+    "version": "1.5",
+    "license": "BSD-3-Clause",
+    "file": "Zstd-BSD-3-Clause.txt",
+    "url": "https://github.com/facebook/zstd",
+    "notes": "Compression library and archive format used for guest runtime payload packaging (payload.tar.zst) and Mesa build headers."
+  },
+  {
+    "id": "openssl",
+    "name": "OpenSSL",
+    "version": "3.x",
+    "license": "Apache-2.0",
+    "file": "Apache-2.0.txt",
+    "url": "https://www.openssl.org/",
+    "notes": "Used inside the Maintenance MicroVM for SHA-256 verification and local software TEE key/certificate generation."
+  }
+]
