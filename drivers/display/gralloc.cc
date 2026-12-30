@@ -2,6 +2,18 @@
 // The class layout follows IDisplayBufferVdi of the firmware.
 #include "link.h"
 #include "ohos.h"
+#include "vsock_disp.h"
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+static int memfd_alloc(u64 n){
+  u64 sz=(n+4095)&~4095ull;
+  int fd=(int)syscall(SYS_memfd_create,"mshbuf",MFD_CLOEXEC);
+  if(fd<0)return -1;
+  if(ftruncate(fd,(off_t)sz)<0){ close(fd); return -1; }
+  return fd;
+}
 enum { OK=0, FAIL=-1, BAD=-3, UNSUPPORTED=-5 };
 struct AllocInfo { u32 w,h; u64 usage; u32 format,expected; };
 struct Plane { u32 offset,hinc,vinc,pad; }; // as libsurface reads them: 16 bytes each, step to the next pixel, step to the next row
@@ -17,23 +29,55 @@ struct MetaMap { Meta*m=nullptr; volatile Meta*at=nullptr; explicit MetaMap(cons
   void keep(){ if(!m)return; u32 t=(m->turn|1)+2; at->turn=t; __sync_synchronize(); words((u32*)at+1,(u32*)m+1,sizeof(Meta)-4); __sync_synchronize(); at->turn=t+1; __sync_synchronize(); }
   ~MetaMap(){ free(m); if(at)munmap((void*)at,META); metal.unlock(); } };
 static u32 bpp(u32 f){ switch(f){ case 0:case 40:return 1; case 3:case 4:case 5:case 6:case 7:case 8:case 9:case 10:case 14:case 15:case 16:case 17:case 18:case 21:case 30:case 31:case 32:case 33:case 41:return 2; case 13:return 3; case 39:return 8; } return 4; }
+static bool use_android_row_stride(){
+  static int cached=-1;
+  int v=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+  if(v<0){
+    v=(access(MSHDISP,F_OK)==0)?1:0;
+    __atomic_store_n(&cached,v,__ATOMIC_RELEASE);
+  }
+  return v!=0;
+}
 // Format 38 is plain bytes, as long as "wide": pictures compressed for the GPU (ASTC: animated wallpapers, icons) come as one row of millions of them.
 static bool layout(const AllocInfo&a,u32*stride,u64*size){ if(!a.w||!a.h||(a.format!=38&&(a.w>65536||a.h>65536)))return false; u32 h=(a.h+1)&~1u; switch(a.format){
   case 24:case 25:case 28:case 29: *stride=(a.w+255)&~255u; *size=(u64)*stride*h*3/2; break; case 35:case 36: *stride=(a.w*2+255)&~255u; *size=(u64)*stride*h*3/2; break;
   case 22:case 23:case 26:case 27: *stride=(a.w+255)&~255u; *size=(u64)*stride*h*2; break; case 38: *stride=a.w; *size=(u64)a.w*a.h; break;
   default:
-    *stride=d_plain(a.usage)?d_tight(a.w*bpp(a.format),bpp(a.format)):d_row(a.w*bpp(a.format),bpp(a.format));
+    // Only apply Android/Adreno's 2048-byte-avoiding d_row() padding when the Android
+    // display allocator socket is present. In Linux microVMs (AF_VSOCK + Venus), use tight
+    // 64-byte-aligned strides so CPU-written HWC surfaces like HarmonyOS's 512x512 HardCursor
+    // (which writes tightly at width*4 = 2048 bytes/row) never misalign across rows.
+    *stride=(!use_android_row_stride()||d_plain(a.usage))?d_tight(a.w*bpp(a.format),bpp(a.format)):d_row(a.w*bpp(a.format),bpp(a.format));
     *size=(u64)*stride*a.h; } if(a.expected>*size)*size=a.expected; return *size<(1ull<<31); }
 struct Buffers {
   virtual ~Buffers(){}
-  virtual int32_t AllocMem(const AllocInfo&a,BufferHandle*&out)const{ out=nullptr; u32 st; u64 sz; if(!layout(a,&st,&sz))return BAD; int fd=screen_alloc(a.w,a.h,a.format,a.usage,st,sz); if(fd<0)fd=plain_alloc(((sz+4095)&~4095ull)+META); if(fd<0){ HiLogPrint(3,6,0xD001400,"mshbuf","%{public}ux%{public}u format %{public}u: %{public}d",a.w,a.h,a.format,errno); return -6; }
+  virtual int32_t AllocMem(const AllocInfo&a,BufferHandle*&out)const{ out=nullptr; u32 st; u64 sz; if(!layout(a,&st,&sz))return BAD; u64 total=((sz+4095)&~4095ull)+META; int fd=screen_alloc(a.w,a.h,a.format,a.usage,st,sz); if(fd<0)fd=plain_alloc(total); if(fd<0)fd=memfd_alloc(total); if(fd<0){ HiLogPrint(3,6,0xD001400,"mshbuf","%{public}ux%{public}u format %{public}u: %{public}d",a.w,a.h,a.format,errno); return -6; }
     auto*h=(BufferHandle*)calloc(1,sizeof(BufferHandle)); h->fd=fd; h->width=(int)a.w; h->height=(int)a.h; h->stride=(int)st; h->size=(int)sz; h->format=(int)a.format; h->usage=a.usage; { void*p=mmap(0,META,PROT_READ|PROT_WRITE,MAP_SHARED,fd,(off_t)((sz+4095)&~4095ull)); if(p!=MAP_FAILED){ for(u32 i=0;i<META/4;i++)((volatile u32*)p)[i]=0; munmap(p,META); } } out=h; return OK; }
   virtual void FreeMem(const BufferHandle&c)const{ auto*h=(BufferHandle*)&c; if(h->virAddr)munmap(h->virAddr,h->size); h->virAddr=nullptr; 
     if(h->fd>=0)screen_free(h->fd,(u32)h->format,h->usage);
     if(h->fd>=0)close(h->fd); h->fd=-1; for(u32 i=0;i<h->reserveFds;i++)if(h->reserve[i]>=0)close(h->reserve[i]); free(h); }
   virtual void*Mmap(const BufferHandle&c)const{ auto*h=(BufferHandle*)&c; if(h->virAddr)return h->virAddr; void*p=mmap(0,h->size,PROT_READ|PROT_WRITE,MAP_SHARED,h->fd,0); if(p==MAP_FAILED){ HiLogPrint(3,6,0xD001400,"mshbuf","mmap %{public}d: %{public}d",h->size,errno); return nullptr; } return h->virAddr=p; }
   virtual int32_t Unmap(const BufferHandle&c)const{ auto*h=(BufferHandle*)&c; if(h->virAddr)munmap(h->virAddr,h->size); h->virAddr=nullptr; return OK; }
-  virtual int32_t FlushCache(const BufferHandle&h)const{ cpu_sync(h.fd,true); return OK; } virtual int32_t InvalidateCache(const BufferHandle&h)const{ cpu_sync(h.fd,false); return OK; }
+  static void bump_cpu_shadow_gen(const BufferHandle&h){
+    if(h.fd<0||h.size<=0)return;
+    // YUV video buffers track MSHG / MVRT directly in omx.cc.
+    if(h.format==24||h.format==25||h.format==35||h.format==36)return;
+    const off_t meta_off=(off_t)(((u64)h.size+4095ull)&~4095ull);
+    struct stat st={};
+    if(fstat(h.fd,&st)!=0||st.st_size<meta_off+(off_t)META)return;
+    void*m=mmap(nullptr,META,PROT_READ|PROT_WRITE,MAP_SHARED,h.fd,meta_off);
+    if(m==MAP_FAILED)return;
+    auto*t=(MacmonyShadowGenTag*)((u8*)m+kMacmonyShadowGenOffset);
+    if(__atomic_load_n(&t->magic,__ATOMIC_ACQUIRE)!=kMacmonyShadowGenMagic){
+      __atomic_store_n(&t->reserved,0u,__ATOMIC_RELAXED);
+      __atomic_store_n(&t->write_gen,1ull,__ATOMIC_RELEASE);
+      __atomic_store_n(&t->magic,kMacmonyShadowGenMagic,__ATOMIC_RELEASE);
+    } else {
+      __atomic_add_fetch(&t->write_gen,1ull,__ATOMIC_ACQ_REL);
+    }
+    munmap(m,META);
+  }
+  virtual int32_t FlushCache(const BufferHandle&h)const{ cpu_sync(h.fd,true); bump_cpu_shadow_gen(h); return OK; } virtual int32_t InvalidateCache(const BufferHandle&h)const{ cpu_sync(h.fd,false); return OK; }
   virtual int32_t IsSupportedAlloc(const void*,void*)const{ return UNSUPPORTED; }
   virtual int32_t RegisterBuffer(const BufferHandle&){ return OK; }
   virtual int32_t SetMetadata(const BufferHandle&h,u32 key,const Vec<u8>&v){ MetaMap m(h); if(!m.m)return FAIL; if(v.size()>sizeof m.m->e[0].data)return BAD; int free=-1; for(int i=0;i<15;i++){ auto&e=m.m->e[i]; if(e.key==key+1){ free=i; break; } if(!e.key&&free<0)free=i; } if(free<0)return -6; auto&e=m.m->e[free]; e.key=key+1; e.len=(u32)v.size(); memcpy(e.data,v.b,v.size()); m.keep(); return OK; }

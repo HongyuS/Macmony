@@ -1,0 +1,185 @@
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index bba1f6a..116bcb5 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -12,6 +12,21 @@ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateBuffer *args)
+ {
++#ifdef __APPLE__
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev && dev->physical_device->use_host_ptr_import &&
++       !dev->physical_device->EXT_external_memory_dma_buf) {
++      VkExternalMemoryBufferCreateInfo *ext_info = vkr_find_struct(
++         args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++      if (ext_info &&
++          (ext_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
++         ext_info->handleTypes =
++            (ext_info->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      }
++   }
++#endif
++
+    /* XXX If VkExternalMemoryBufferCreateInfo is chained by the app, all is
+     * good.  If it is not chained, we might still bind an external memory to
+     * the buffer, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index f196d87..49a89ca 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -149,6 +149,12 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       bool has_queue_family_foreign = false;
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
+          const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++         if (!strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
++             !physical_dev->KHR_external_memory_fd)
++            continue;
++         if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
++             !physical_dev->EXT_external_memory_dma_buf)
++            continue;
+          if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+             has_external_memory_host = true;
+          else if (!strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME))
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index e1dee8e..1adee96 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -12,6 +12,23 @@ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
++#ifdef __APPLE__
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev && dev->physical_device->use_host_ptr_import &&
++       !dev->physical_device->EXT_external_memory_dma_buf) {
++      VkExternalMemoryImageCreateInfo *ext_info = vkr_find_struct(
++         args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++      if (ext_info &&
++          (ext_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
++         ext_info->handleTypes &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         if (args->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++            ext_info->handleTypes |=
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++         }
++      }
++   }
++#endif
++
+    /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+     * good.  If it is not chained, we might still bind an external memory to
+     * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7a2ab7e..d066052 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -509,15 +509,19 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+    if (physical_dev->EXT_external_memory_host && !physical_dev->KHR_external_memory_fd &&
+        !physical_dev->EXT_external_memory_dma_buf) {
+       VkExtensionProperties *new_exts =
+-         realloc(exts, sizeof(*exts) * (advertised_count + 1));
++         realloc(exts, sizeof(*exts) * (advertised_count + 2));
+       if (new_exts) {
+          exts = new_exts;
+          strcpy(new_exts[advertised_count].extensionName,
+                 VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+-         new_exts[advertised_count].specVersion = 0;
++         new_exts[advertised_count].specVersion = 1;
++         advertised_count++;
++         strcpy(new_exts[advertised_count].extensionName,
++                VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
++         new_exts[advertised_count].specVersion = 1;
+          advertised_count++;
+       } else {
+-         vkr_log("failed to inject VK_KHR_external_memory_fd");
++         vkr_log("failed to inject external memory fd/dma_buf extensions");
+       }
+    }
+ 
+@@ -932,6 +936,58 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++#ifdef __APPLE__
++   if (physical_dev->use_host_ptr_import && !physical_dev->EXT_external_memory_dma_buf) {
++      VkPhysicalDeviceImageFormatInfo2 *info =
++         (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
++      void *prev_ext_in = vkr_find_prev_struct(
++         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++      if (prev_ext_in) {
++         const VkPhysicalDeviceExternalImageFormatInfo *ext_in =
++            vkr_pnext_get_next(prev_ext_in);
++         if (ext_in->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++            void *prev_ext_out = vkr_find_prev_struct(
++               args->pImageFormatProperties,
++               VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++            VkExternalImageFormatProperties *ext_out =
++               prev_ext_out ? (VkExternalImageFormatProperties *)vkr_pnext_get_next(
++                                 prev_ext_out)
++                            : NULL;
++
++            vkr_pnext_set_next(prev_ext_in, ext_in->pNext);
++            if (prev_ext_out)
++               vkr_pnext_set_next(prev_ext_out, ext_out->pNext);
++
++            vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++            args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
++               args->physicalDevice, args->pImageFormatInfo,
++               args->pImageFormatProperties);
++
++            vkr_pnext_set_next(prev_ext_in, ext_in);
++            if (prev_ext_out)
++               vkr_pnext_set_next(prev_ext_out, ext_out);
++
++            if (args->ret == VK_SUCCESS && ext_out) {
++               if (info->tiling == VK_IMAGE_TILING_LINEAR) {
++                  ext_out->externalMemoryProperties.externalMemoryFeatures =
++                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                     VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++                  ext_out->externalMemoryProperties.exportFromImportedHandleTypes =
++                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++                  ext_out->externalMemoryProperties.compatibleHandleTypes =
++                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++               } else {
++                  ext_out->externalMemoryProperties.externalMemoryFeatures = 0;
++                  ext_out->externalMemoryProperties.exportFromImportedHandleTypes = 0;
++                  ext_out->externalMemoryProperties.compatibleHandleTypes = 0;
++               }
++            }
++            return;
++         }
++      }
++   }
++#endif
++
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+@@ -960,6 +1016,27 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++#ifdef __APPLE__
++   if (physical_dev->use_host_ptr_import && !physical_dev->EXT_external_memory_dma_buf &&
++       args->pExternalBufferInfo->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++      VkPhysicalDeviceExternalBufferInfo host_info = *args->pExternalBufferInfo;
++      host_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
++      vk->GetPhysicalDeviceExternalBufferProperties(args->physicalDevice, &host_info,
++                                                    args->pExternalBufferProperties);
++      VkExternalMemoryProperties *emp =
++         &args->pExternalBufferProperties->externalMemoryProperties;
++      if (emp->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) {
++         emp->externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++         emp->exportFromImportedHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         emp->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++      return;
++   }
++#endif
++
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);

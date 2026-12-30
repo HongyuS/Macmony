@@ -1,0 +1,4 @@
+module MacmonyVirgl {
+    header "macmony_virgl.h"
+    export *
+}

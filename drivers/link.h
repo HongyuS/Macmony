@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -26,7 +28,32 @@ void*operator new(size_t n); void operator delete(void*p)noexcept;
 void*operator new(size_t n){ return calloc(1,n); } void operator delete(void*p)noexcept{ free(p); } void operator delete(void*p,size_t)noexcept{ free(p); }
 #endif
 #define EXPORT extern "C" __attribute__((visibility("default")))
-struct Lock { u32 v=0; void lock(){ for(int i=0;__atomic_exchange_n(&v,1,__ATOMIC_ACQUIRE);i++)if(i>200)sched_yield(); } void unlock(){ __atomic_store_n(&v,0,__ATOMIC_RELEASE); } };
+struct Lock {
+  u32 v=0;
+  void lock(){
+    u32 c=0;
+    if(__atomic_compare_exchange_n(&v,&c,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+    for(int spin=0;spin<64;spin++){
+      if(__atomic_load_n(&v,__ATOMIC_RELAXED)==0u){
+        c=0;
+        if(__atomic_compare_exchange_n(&v,&c,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+      }
+      asm volatile("yield");
+    }
+    do {
+      if(c==2u||__atomic_compare_exchange_n(&v,&c,2u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){
+        syscall(SYS_futex,&v,FUTEX_WAIT_PRIVATE,2u,nullptr,nullptr,0);
+      }
+      c=0;
+    } while(!__atomic_compare_exchange_n(&v,&c,2u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED));
+  }
+  void unlock(){
+    if(__atomic_sub_fetch(&v,1u,__ATOMIC_RELEASE)!=0u){
+      __atomic_store_n(&v,0u,__ATOMIC_RELEASE);
+      syscall(SYS_futex,&v,FUTEX_WAKE_PRIVATE,1,nullptr,nullptr,0);
+    }
+  }
+};
 struct NB { u32 id; u64 off,size; u32 w,h,stride,fmt; u64 usage; }; // off: the inode, which names a dma-buf in every process
 struct PL { NB nb; int dst[4],crop[4]; u32 alpha,blend,flags,color; };
 struct BufferHandle { int fd,width,stride,height,size,format; u64 usage; void*virAddr; u64 phyAddr; u32 reserveFds,reserveInts; int reserve[]; };

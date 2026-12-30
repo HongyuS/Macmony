@@ -1,0 +1,231 @@
+/* Macmony — English (en) */
+
+/* App & Window Titles */
+"app.name" = "Macmony";
+"window.control.title" = "Macmony";
+"window.display.title" = "HarmonyOS PC";
+
+/* Menu Bar */
+"menu.vm.title" = "Virtual Machine";
+"menu.vm.start" = "Start";
+"menu.vm.showDisplay" = "Show Display";
+"menu.vm.pause" = "Pause";
+"menu.vm.resume" = "Resume";
+"menu.vm.stop" = "Stop";
+"menu.vm.saveState" = "Save State";
+"menu.vm.installApp" = "Install App…";
+
+/* Run States */
+"state.stopped" = "Stopped";
+"state.starting" = "Starting";
+"state.running" = "Running";
+"state.paused" = "Paused";
+"state.stopping" = "Stopping";
+"state.error" = "Error";
+
+/* Control Window */
+"control.summary.vcpus" = "%d vCPUs";
+"control.summary.memory" = "%d GiB";
+"control.summary.softwareGPU" = "Software";
+"control.summary.retina" = "%d×%d Retina";
+"control.summary.standard" = "%d×%d";
+"control.summary.refreshHz" = "%d Hz";
+"control.summary.noAudio" = "No Audio";
+"control.chooseDataHint" = "Choose the Macmony data folder to get started.";
+"control.action.showDisplay" = "Show Display";
+"control.action.stop" = "Stop";
+"control.action.start" = "Start";
+"control.action.restoreSavedState" = "Restore Saved State";
+"control.action.chooseDataFolder" = "Choose Data Folder…";
+"control.toolbar.settings" = "Settings";
+"control.toolbar.settings.help" = "Open Settings (⌘,)";
+
+/* Display Window & Toolbar */
+"display.subtitle.running" = "%@ · %.0f fps";
+"display.stopped.title" = "HarmonyOS PC Stopped";
+"display.toolbar.pause" = "Pause";
+"display.toolbar.resume" = "Resume";
+"display.toolbar.stop" = "Stop";
+"display.toolbar.saveState" = "Save State";
+"display.toolbar.installApp" = "Install App";
+"display.toolbar.installApp.help" = "Install a .hap, .hsp, or .app package";
+"display.toolbar.status" = "Status";
+"display.toolbar.status.help" = "Live VM Status & Telemetry";
+"display.toolbar.settings" = "Settings";
+"display.toolbar.settings.help" = "Open Settings (⌘,)";
+
+/* Display Status Popover */
+"status.title" = "Live Status";
+"status.frameRate" = "Frame Rate";
+"status.frameRate.value" = "%.1f fps";
+"status.zeroCopy" = "Zero-Copy";
+"status.zeroCopy.value" = "%d frames";
+"status.display" = "Display";
+"status.display.value" = "%@ @ %d DPI";
+"status.hdr" = "HDR / EDR";
+"status.gpu" = "GPU";
+"status.gpu.software" = "Software";
+"status.videoToolbox" = "VideoToolbox";
+"status.videoToolbox.decoded" = "%llu decoded";
+"status.network" = "Network";
+"status.audio" = "Audio";
+"status.audio.coreAudio" = "CoreAudio";
+"status.input" = "Input";
+"status.clipboard" = "Clipboard";
+"status.sideload" = "Sideload";
+"status.value.disabled" = "Disabled";
+"status.value.connected" = "Connected";
+"status.value.synced" = "Synced";
+"status.value.ready" = "Ready";
+"status.value.idle" = "Idle";
+"status.edr.sdr" = "SDR · %@";
+"status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d nits · %@)";
+"status.edr.ready" = "EDR Ready %.1f× (%d nits · %@)";
+
+/* Settings Tabs */
+"settings.tab.display" = "Display";
+"settings.tab.hardware" = "Hardware";
+"settings.tab.devices" = "Devices";
+"settings.tab.storage" = "Storage";
+
+/* Settings — Display */
+"settings.display.section.resolution" = "Resolution & Retina";
+"settings.display.resolution" = "Default Resolution";
+"settings.display.retinaHiDPI" = "Retina HiDPI (2× Backing Scale)";
+"settings.display.dpiScaling" = "DPI Scaling";
+"settings.display.effectiveBoot" = "Initial Boot Output";
+"settings.display.effectiveBoot.value" = "%d × %d @ %d DPI (Window: %d × %d)";
+"settings.display.autoAdaptFooter" = "Guest resolution adapts automatically in real time as you resize the Display window or enter Full Screen.";
+"settings.display.section.window" = "Window Behavior";
+"settings.display.rememberWindowState" = "Remember Last VM Window State";
+"settings.display.rememberWindowState.footer" = "When off, HarmonyOS PC opens at default placement sized to the selected resolution above. When on, restores your last window position and size across launches.";
+"settings.display.section.refresh" = "Refresh & Dynamic Range";
+"settings.display.refreshRate" = "Refresh Rate";
+"settings.display.refreshRate.60" = "60 Hz";
+"settings.display.refreshRate.120" = "120 Hz ProMotion";
+"settings.display.edr" = "Extended Dynamic Range (EDR / HDR)";
+
+/* DPI Modes */
+"dpi.automatic" = "Automatic";
+"dpi.160" = "160 DPI (1×)";
+"dpi.240" = "240 DPI (1.5×)";
+"dpi.320" = "320 DPI (2× Retina)";
+
+/* Settings — Hardware */
+"settings.hardware.section.compute" = "Processor & Memory";
+"settings.hardware.vcpus" = "vCPUs: %d";
+"settings.hardware.memory" = "Memory: %d GiB";
+"settings.hardware.section.graphics" = "Graphics & Media";
+"settings.hardware.virtioGPU" = "Hardware Virtio-GPU (Venus)";
+"settings.hardware.vulkanBackend" = "Vulkan Backend";
+"settings.hardware.gpuShm" = "GPU Shared Memory (BAR4)";
+"settings.hardware.gpuShm.512m" = "512 MiB";
+"settings.hardware.gpuShm.1g" = "1 GiB";
+"settings.hardware.gpuShm.2g" = "2 GiB";
+"settings.hardware.gpuShm.4g" = "4 GiB";
+"settings.hardware.videoToolbox" = "Hardware Video Decode (VideoToolbox)";
+"settings.hardware.vkValidation" = "Vulkan Validation Layers (Diagnostic)";
+"vulkan.kosmickrisp.detail" = "KosmicKrisp (Vulkan 1.4)";
+"vulkan.moltenvk.detail" = "MoltenVK (Fallback)";
+
+/* Settings — Devices */
+"settings.devices.section.network" = "Network";
+"settings.devices.networkMode" = "Network Mode";
+"settings.devices.macAddress" = "MAC Address";
+"settings.devices.randomize" = "Randomize";
+"settings.devices.section.peripherals" = "Peripherals & Integration";
+"settings.devices.audio" = "CoreAudio Output (virtio-snd)";
+"settings.devices.clipboard" = "Bidirectional Clipboard & IME";
+"settings.devices.sideload" = "Official .hap Sideloading";
+"network.nat.display" = "NAT (Shared Network)";
+"network.disabled.display" = "Disabled (Offline)";
+"network.nat.short" = "NAT";
+"network.disabled.short" = "Offline";
+
+/* Settings — Storage */
+"settings.storage.section.dataFolder" = "Data Folder";
+"settings.storage.location" = "Location";
+"settings.storage.notSelected" = "Not selected";
+"settings.storage.notSet" = "Not set";
+"settings.storage.quickSetup" = "Quick Setup";
+"settings.storage.autoDetect" = "Auto-Detect";
+"settings.storage.chooseDataFolder" = "Choose Data Folder…";
+"settings.storage.section.systemFiles" = "System Files";
+"settings.storage.kernelImage" = "Kernel Image";
+"settings.storage.initramfs" = "Initramfs";
+"settings.storage.rootfsDisk" = "Rootfs Disk";
+"settings.storage.diskCapacity" = "Disk Capacity";
+"settings.storage.unavailable" = "Unavailable";
+"settings.storage.expandEllipsis" = "Expand…";
+"settings.storage.resetEllipsis" = "Reset…";
+"settings.storage.savedState" = "Saved State";
+"settings.storage.section.sharedDirs" = "Shared Directories";
+"settings.storage.sideloadFolder" = "Sideload Folder";
+"settings.storage.sharedFolder" = "Shared Folder";
+"settings.storage.none" = "None";
+"settings.storage.clear" = "Clear";
+"settings.storage.browseEllipsis" = "Browse…";
+"settings.storage.chooseSharedFolder" = "Choose Shared Folder";
+"settings.storage.chooseItem" = "Choose %@";
+"settings.storage.mountReadOnly" = "Mount Shared Folder Read-Only";
+"settings.storage.resetDialog.title" = "Reset HarmonyOS PC to Factory Base?";
+"settings.storage.resetDialog.confirm" = "Erase & Reset Disk";
+"settings.storage.resetDialog.cancel" = "Cancel";
+"settings.storage.resetDialog.message" = "This replaces rootfs.ext4 with a fresh clone of rootfs.base.ext4 and permanently erases your Huawei Account session, installed apps, saved VM state, and HarmonyOS user data.";
+"settings.storage.expandPopover.title" = "Expand Virtual Disk";
+"settings.storage.expandPopover.detail" = "Current capacity: %@. Uses sparse APFS allocation and decimal GB tiers matching macOS and HarmonyOS.";
+"settings.storage.expandPopover.newSize" = "New Size";
+"settings.storage.expandPopover.gb" = "%d GB";
+"settings.storage.expandPopover.cancel" = "Cancel";
+"settings.storage.expandPopover.confirm" = "Expand";
+
+/* Store Status, Panels & Banners */
+"store.status.ready" = "Ready";
+"store.status.networkConnected" = "Network connected (NAT)";
+"store.status.networkDisconnected" = "Network disconnected (Offline)";
+"store.status.autoDetected" = "Auto-detected container files";
+"store.status.filesNotFound" = "Files not found";
+"store.status.loadedDataFolder" = "Loaded data folder %@";
+"store.status.selectedFolder" = "Selected folder";
+"store.status.missingPrefix" = "Missing: %@";
+"store.status.missingKernel" = "Kernel Image";
+"store.status.missingRootfs" = "rootfs.ext4";
+"store.status.selectValidPaths" = "Select valid kernel Image and rootfs.ext4 paths.";
+"store.status.restoringState" = "Restoring saved VM state…";
+"store.status.starting" = "Starting HarmonyOS PC…";
+"store.status.restoredRunning" = "Restored & running";
+"store.status.running" = "Running";
+"store.status.shuttingDown" = "Shutting down cleanly…";
+"store.status.paused" = "Paused";
+"store.status.resumed" = "Resumed";
+"store.status.savedState" = "Saved VM state to %@";
+"store.status.saveStateFailed" = "Save state failed: %@";
+"store.status.stoppedCleanly" = "Stopped cleanly";
+"store.status.poweredOffCleanly" = "Powered off cleanly";
+"store.status.rebooting" = "Rebooting HarmonyOS PC…";
+"store.disk.preparingExpand" = "Preparing expansion to %d GB…";
+"store.disk.expandedTo" = "Expanded disk to %@";
+"store.disk.cloningFactory" = "Cloning factory base image…";
+"store.disk.resetFactoryDone" = "Reset to factory base image";
+
+/* Open Panels */
+"panel.dataFolder.title" = "Choose Macmony Data Folder";
+"panel.dataFolder.message" = "Select the folder containing kernels/ and containers/ (for example, MacmonyData).";
+"panel.installApp.title" = "Install HarmonyOS App";
+"panel.installApp.message" = "Choose a .hap, .hsp, or .app package to install into HarmonyOS PC.";
+
+/* Sideload Banners */
+"sideload.disabled.title" = "Sideloading Disabled";
+"sideload.disabled.detailRestart" = "Enable Official .hap Sideloading in Settings → Devices and restart HarmonyOS PC.";
+"sideload.disabled.detail" = "Enable Official .hap Sideloading in Settings → Devices.";
+"sideload.unsupported.title" = "Unsupported File";
+"sideload.unsupported.detail" = "Drop a HarmonyOS .hap, .hsp, or .app package to install.";
+"sideload.installing.title" = "Installing %@";
+"sideload.installing.preparing" = "Preparing package for HarmonyOS…";
+"sideload.installed.title" = "Installed %@";
+"sideload.installed.launched" = "Verified and launched %@.";
+"sideload.installed.verified" = "Verified via HarmonyOS Bundle Manager.";
+"sideload.failed.title" = "Install Failed: %@";
+"sideload.staged.title" = "Staged %@";
+"sideload.staged.detail" = "Start HarmonyOS PC to install via the sideload service.";
+"sideload.stagingFailed.title" = "Sideload Staging Failed";

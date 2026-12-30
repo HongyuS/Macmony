@@ -1,0 +1,231 @@
+/* Macmony — 简体中文 (zh-Hans) */
+
+/* App & Window Titles */
+"app.name" = "Macmony";
+"window.control.title" = "Macmony";
+"window.display.title" = "鸿蒙电脑";
+
+/* Menu Bar */
+"menu.vm.title" = "虚拟机";
+"menu.vm.start" = "启动";
+"menu.vm.showDisplay" = "显示窗口";
+"menu.vm.pause" = "暂停";
+"menu.vm.resume" = "继续";
+"menu.vm.stop" = "停止";
+"menu.vm.saveState" = "保存状态";
+"menu.vm.installApp" = "安装应用…";
+
+/* Run States */
+"state.stopped" = "已停止";
+"state.starting" = "正在启动";
+"state.running" = "运行中";
+"state.paused" = "已暂停";
+"state.stopping" = "正在停止";
+"state.error" = "错误";
+
+/* Control Window */
+"control.summary.vcpus" = "%d 核 vCPU";
+"control.summary.memory" = "%d GiB 内存";
+"control.summary.softwareGPU" = "软件渲染";
+"control.summary.retina" = "%d×%d 视网膜";
+"control.summary.standard" = "%d×%d";
+"control.summary.refreshHz" = "%d Hz";
+"control.summary.noAudio" = "静音";
+"control.chooseDataHint" = "请选择 Macmony 数据目录以开始使用。";
+"control.action.showDisplay" = "显示窗口";
+"control.action.stop" = "停止";
+"control.action.start" = "启动";
+"control.action.restoreSavedState" = "恢复已保存状态";
+"control.action.chooseDataFolder" = "选择数据目录…";
+"control.toolbar.settings" = "设置";
+"control.toolbar.settings.help" = "打开设置 (⌘,)";
+
+/* Display Window & Toolbar */
+"display.subtitle.running" = "%@ · %.0f fps";
+"display.stopped.title" = "鸿蒙电脑已停止";
+"display.toolbar.pause" = "暂停";
+"display.toolbar.resume" = "继续";
+"display.toolbar.stop" = "停止";
+"display.toolbar.saveState" = "保存状态";
+"display.toolbar.installApp" = "安装应用";
+"display.toolbar.installApp.help" = "安装 .hap、.hsp 或 .app 安装包";
+"display.toolbar.status" = "状态";
+"display.toolbar.status.help" = "实时虚拟机状态与性能指标";
+"display.toolbar.settings" = "设置";
+"display.toolbar.settings.help" = "打开设置 (⌘,)";
+
+/* Display Status Popover */
+"status.title" = "实时状态";
+"status.frameRate" = "帧率";
+"status.frameRate.value" = "%.1f fps";
+"status.zeroCopy" = "零拷贝帧";
+"status.zeroCopy.value" = "%d 帧";
+"status.display" = "显示";
+"status.display.value" = "%@ @ %d DPI";
+"status.hdr" = "HDR / EDR";
+"status.gpu" = "图形加速";
+"status.gpu.software" = "软件渲染";
+"status.videoToolbox" = "硬件解码";
+"status.videoToolbox.decoded" = "已解码 %llu 帧";
+"status.network" = "网络";
+"status.audio" = "音频";
+"status.audio.coreAudio" = "CoreAudio";
+"status.input" = "输入";
+"status.clipboard" = "剪贴板";
+"status.sideload" = "应用安装";
+"status.value.disabled" = "已关闭";
+"status.value.connected" = "已连接";
+"status.value.synced" = "已同步";
+"status.value.ready" = "就绪";
+"status.value.idle" = "空闲";
+"status.edr.sdr" = "SDR · %@";
+"status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d 尼特 · %@)";
+"status.edr.ready" = "EDR 就绪 %.1f× (%d 尼特 · %@)";
+
+/* Settings Tabs */
+"settings.tab.display" = "显示";
+"settings.tab.hardware" = "硬件";
+"settings.tab.devices" = "设备";
+"settings.tab.storage" = "存储";
+
+/* Settings — Display */
+"settings.display.section.resolution" = "分辨率与视网膜显示";
+"settings.display.resolution" = "默认分辨率";
+"settings.display.retinaHiDPI" = "视网膜 HiDPI（2× 像素密度）";
+"settings.display.dpiScaling" = "DPI 缩放";
+"settings.display.effectiveBoot" = "初始启动输出";
+"settings.display.effectiveBoot.value" = "%d × %d @ %d DPI（窗口：%d × %d）";
+"settings.display.autoAdaptFooter" = "调整显示窗口大小或进入全屏幕时，鸿蒙分辨率将实时自动适配。";
+"settings.display.section.window" = "窗口行为";
+"settings.display.rememberWindowState" = "记住上次虚拟机窗口状态";
+"settings.display.rememberWindowState.footer" = "关闭时，每次启动均在系统默认位置按上方选定分辨率打开显示窗口；开启时，自动记住并恢复上次的窗口位置与尺寸。";
+"settings.display.section.refresh" = "刷新率与动态范围";
+"settings.display.refreshRate" = "刷新率";
+"settings.display.refreshRate.60" = "60 Hz";
+"settings.display.refreshRate.120" = "120 Hz ProMotion 自适应高刷";
+"settings.display.edr" = "扩展动态范围（EDR / HDR）";
+
+/* DPI Modes */
+"dpi.automatic" = "自动";
+"dpi.160" = "160 DPI (1×)";
+"dpi.240" = "240 DPI (1.5×)";
+"dpi.320" = "320 DPI (2× 视网膜)";
+
+/* Settings — Hardware */
+"settings.hardware.section.compute" = "处理器与内存";
+"settings.hardware.vcpus" = "虚拟核心数：%d";
+"settings.hardware.memory" = "内存容量：%d GiB";
+"settings.hardware.section.graphics" = "图形与媒体加速";
+"settings.hardware.virtioGPU" = "硬件 Virtio-GPU（Venus）";
+"settings.hardware.vulkanBackend" = "Vulkan 后端";
+"settings.hardware.gpuShm" = "GPU 共享显存（BAR4）";
+"settings.hardware.gpuShm.512m" = "512 MiB";
+"settings.hardware.gpuShm.1g" = "1 GiB";
+"settings.hardware.gpuShm.2g" = "2 GiB";
+"settings.hardware.gpuShm.4g" = "4 GiB";
+"settings.hardware.videoToolbox" = "硬件视频解码（VideoToolbox）";
+"settings.hardware.vkValidation" = "Vulkan 验证层（诊断用）";
+"vulkan.kosmickrisp.detail" = "KosmicKrisp（Vulkan 1.4）";
+"vulkan.moltenvk.detail" = "MoltenVK（备用后端）";
+
+/* Settings — Devices */
+"settings.devices.section.network" = "网络";
+"settings.devices.networkMode" = "网络模式";
+"settings.devices.macAddress" = "MAC 地址";
+"settings.devices.randomize" = "随机生成";
+"settings.devices.section.peripherals" = "外设与系统集成";
+"settings.devices.audio" = "CoreAudio 音频输出（virtio-snd）";
+"settings.devices.clipboard" = "双向剪贴板与输入法";
+"settings.devices.sideload" = "官方 .hap 应用安装";
+"network.nat.display" = "NAT（共享网络）";
+"network.disabled.display" = "已禁用（离线）";
+"network.nat.short" = "NAT";
+"network.disabled.short" = "离线";
+
+/* Settings — Storage */
+"settings.storage.section.dataFolder" = "数据目录";
+"settings.storage.location" = "位置";
+"settings.storage.notSelected" = "未选择";
+"settings.storage.notSet" = "未设置";
+"settings.storage.quickSetup" = "快速配置";
+"settings.storage.autoDetect" = "自动检测";
+"settings.storage.chooseDataFolder" = "选择数据目录…";
+"settings.storage.section.systemFiles" = "系统镜像文件";
+"settings.storage.kernelImage" = "内核镜像";
+"settings.storage.initramfs" = "初始内存盘";
+"settings.storage.rootfsDisk" = "系统磁盘";
+"settings.storage.diskCapacity" = "磁盘容量";
+"settings.storage.unavailable" = "不可用";
+"settings.storage.expandEllipsis" = "扩容…";
+"settings.storage.resetEllipsis" = "重置…";
+"settings.storage.savedState" = "已保存状态";
+"settings.storage.section.sharedDirs" = "共享目录";
+"settings.storage.sideloadFolder" = "应用安装目录";
+"settings.storage.sharedFolder" = "共享文件夹";
+"settings.storage.none" = "无";
+"settings.storage.clear" = "清除";
+"settings.storage.browseEllipsis" = "浏览…";
+"settings.storage.chooseSharedFolder" = "选择共享文件夹";
+"settings.storage.chooseItem" = "选择%@";
+"settings.storage.mountReadOnly" = "以只读模式挂载共享文件夹";
+"settings.storage.resetDialog.title" = "将鸿蒙电脑重置为初始镜像？";
+"settings.storage.resetDialog.confirm" = "抹掉并重置磁盘";
+"settings.storage.resetDialog.cancel" = "取消";
+"settings.storage.resetDialog.message" = "此操作将使用 rootfs.base.ext4 的全新克隆替换 rootfs.ext4，并永久清除您的华为账号登录状态、已安装应用、已保存虚拟机状态以及鸿蒙用户数据。";
+"settings.storage.expandPopover.title" = "扩容虚拟磁盘";
+"settings.storage.expandPopover.detail" = "当前容量：%@。采用 APFS 稀疏分配与十进制 GB 档位，与 macOS 及鸿蒙存储显示一致。";
+"settings.storage.expandPopover.newSize" = "目标容量";
+"settings.storage.expandPopover.gb" = "%d GB";
+"settings.storage.expandPopover.cancel" = "取消";
+"settings.storage.expandPopover.confirm" = "扩容";
+
+/* Store Status, Panels & Banners */
+"store.status.ready" = "就绪";
+"store.status.networkConnected" = "网络已连接（NAT）";
+"store.status.networkDisconnected" = "网络已断开（离线）";
+"store.status.autoDetected" = "已自动检测到容器文件";
+"store.status.filesNotFound" = "未找到所需文件";
+"store.status.loadedDataFolder" = "已加载数据目录 %@";
+"store.status.selectedFolder" = "已选择目录";
+"store.status.missingPrefix" = "缺少：%@";
+"store.status.missingKernel" = "内核镜像";
+"store.status.missingRootfs" = "rootfs.ext4";
+"store.status.selectValidPaths" = "请选择有效的内核镜像与 rootfs.ext4 路径。";
+"store.status.restoringState" = "正在恢复已保存状态…";
+"store.status.starting" = "正在启动鸿蒙电脑…";
+"store.status.restoredRunning" = "已恢复并运行";
+"store.status.running" = "运行中";
+"store.status.shuttingDown" = "正在安全关机…";
+"store.status.paused" = "已暂停";
+"store.status.resumed" = "已继续";
+"store.status.savedState" = "已将虚拟机状态保存至 %@";
+"store.status.saveStateFailed" = "保存状态失败：%@";
+"store.status.stoppedCleanly" = "已安全停止";
+"store.status.poweredOffCleanly" = "已正常关机";
+"store.status.rebooting" = "正在重启鸿蒙电脑…";
+"store.disk.preparingExpand" = "正在准备扩容至 %d GB…";
+"store.disk.expandedTo" = "磁盘已扩容至 %@";
+"store.disk.cloningFactory" = "正在克隆初始镜像…";
+"store.disk.resetFactoryDone" = "已重置为初始镜像";
+
+/* Open Panels */
+"panel.dataFolder.title" = "选择 Macmony 数据目录";
+"panel.dataFolder.message" = "请选择包含 kernels/ 与 containers/ 的目录（例如 MacmonyData）。";
+"panel.installApp.title" = "安装鸿蒙应用";
+"panel.installApp.message" = "请选择要安装到鸿蒙电脑的 .hap、.hsp 或 .app 安装包。";
+
+/* Sideload Banners */
+"sideload.disabled.title" = "应用安装已关闭";
+"sideload.disabled.detailRestart" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」并重启鸿蒙电脑。";
+"sideload.disabled.detail" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」。";
+"sideload.unsupported.title" = "不支持的文件格式";
+"sideload.unsupported.detail" = "请拖放鸿蒙 .hap、.hsp 或 .app 安装包进行安装。";
+"sideload.installing.title" = "正在安装 %@";
+"sideload.installing.preparing" = "正在为鸿蒙电脑准备安装包…";
+"sideload.installed.title" = "已安装 %@";
+"sideload.installed.launched" = "已验证并启动 %@。";
+"sideload.installed.verified" = "已通过鸿蒙包管理器验证。";
+"sideload.failed.title" = "安装失败：%@";
+"sideload.staged.title" = "已暂存 %@";
+"sideload.staged.detail" = "请启动鸿蒙电脑以完成安装。";
+"sideload.stagingFailed.title" = "安装包暂存失败";

@@ -1,0 +1,604 @@
+diff --git a/meson.build b/meson.build
+index 1423476..eaca740 100644
+--- a/meson.build
++++ b/meson.build
+@@ -104,6 +104,10 @@ if with_host_android
+     ],
+   )
+ endif
++apple_cf_dep = not_found
++if with_host_darwin
++  apple_cf_dep = dependency('appleframeworks', modules: ['CoreFoundation'])
++endif
+ 
+ conf_data = configuration_data()
+ conf_data.set('VERSION', meson.project_version())
+diff --git a/server/render_context.c b/server/render_context.c
+index 631d736..2bf52ce 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -7,6 +7,10 @@
+ 
+ #include <sys/mman.h>
+ 
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++#endif
++
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+ 
+@@ -135,12 +139,27 @@ render_context_dispatch_create_resource(struct render_context *ctx,
+    };
+    int res_fd = -1;
+    struct AHardwareBuffer *ahb = NULL;
++   void *metal_heap = NULL;
+    bool ok = render_state_create_resource(
+       ctx->ctx_id, req->res_id, req->blob_id, req->blob_size, req->blob_flags,
+-      &reply.fd_type, &res_fd, &ahb, &reply.map_info, &reply.vulkan_info);
++      &reply.fd_type, &res_fd, &ahb, &metal_heap, &reply.map_info, &reply.vulkan_info);
+    if (!ok)
+       return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+ 
++   if (metal_heap) {
++#if defined(__APPLE__) && defined(ENABLE_SAME_PROCESS_RENDER_SERVER)
++      assert(reply.fd_type == VIRGL_RESOURCE_VA_HANDLE && res_fd < 0);
++      reply.has_metal_heap = true;
++      reply.metal_heap_ptr = (uint64_t)(uintptr_t)metal_heap;
++      ok = render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
++      if (!ok)
++         CFRelease(metal_heap);
++      return ok;
++#else
++      return false;
++#endif
++   }
++
+    if (ahb) {
+ #ifdef __ANDROID__
+       assert(reply.fd_type == VIRGL_RESOURCE_FD_INVALID && res_fd < 0);
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index a02abfe..3b9c22c 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -151,6 +151,8 @@ struct render_context_op_create_resource_reply {
+    /* vulkan_info is set if the fd_type is VIRGL_RESOURCE_FD_OPAQUE */
+    struct virgl_resource_vulkan_info vulkan_info;
+    bool has_ahb;
++   bool has_metal_heap;
++   uint64_t metal_heap_ptr;
+    /* followed by 1 AHB handle if has_ahb, or 1 fd if not VIRGL_RESOURCE_FD_INVALID */
+ };
+ 
+diff --git a/server/render_state.c b/server/render_state.c
+index dbba4ca..5dc8394 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -226,13 +226,14 @@ render_state_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              struct AHardwareBuffer **out_ahb,
++                             void **out_metal_heap,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info)
+ {
+    SCOPE_LOCK_RENDERER();
+    return vkr_renderer_create_resource(ctx_id, res_id, blob_id, blob_size, blob_flags,
+-                                       out_fd_type, out_res_fd, out_ahb, out_map_info,
+-                                       out_vulkan_info);
++                                       out_fd_type, out_res_fd, out_ahb, out_metal_heap,
++                                       out_map_info, out_vulkan_info);
+ }
+ 
+ bool
+diff --git a/server/render_state.h b/server/render_state.h
+index eca1df6..33383ca 100644
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -41,6 +41,7 @@ render_state_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              struct AHardwareBuffer **out_ahb,
++                             void **out_metal_heap,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info);
+ 
+diff --git a/src/meson.build b/src/meson.build
+index 34192bc..2dbd7dc 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -226,6 +226,7 @@ virgl_depends = [
+    thread_dep,
+    m_dep,
+    dl_dep,
++   apple_cf_dep,
+ ]
+ 
+ if with_tracing == 'perfetto'
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index f770b9f..7505878 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -11,6 +11,10 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++#endif
++
+ #include "server/render_protocol.h"
+ #include "util/anon_file.h"
+ #include "util/bitscan.h"
+@@ -349,6 +353,15 @@ proxy_context_destroy_resource(struct proxy_context *ctx, uint32_t res_id)
+       proxy_log("failed to destroy res %d", res_id);
+ }
+ 
++#ifdef __APPLE__
++static void
++proxy_metal_heap_release(void *owner)
++{
++   if (owner)
++      CFRelease(owner);
++}
++#endif
++
+ static int
+ proxy_context_get_blob(struct virgl_context *base,
+                        uint32_t res_id,
+@@ -384,6 +397,36 @@ proxy_context_get_blob(struct virgl_context *base,
+       return -1;
+    }
+ 
++   if (reply.has_metal_heap) {
++#if defined(__APPLE__) && defined(ENABLE_SAME_PROCESS_RENDER_SERVER)
++      if (reply.fd_type != VIRGL_RESOURCE_VA_HANDLE || reply_fd_count ||
++          !reply.metal_heap_ptr) {
++         proxy_log("invalid Metal heap reply for blob %" PRIu64, blob_id);
++         if (reply_fd_count)
++            close(reply_fd);
++         if (reply.metal_heap_ptr)
++            CFRelease((void *)(uintptr_t)reply.metal_heap_ptr);
++         proxy_socket_shutdown(&ctx->socket);
++         return -1;
++      }
++
++      void *mtl_heap = (void *)(uintptr_t)reply.metal_heap_ptr;
++      blob->type = VIRGL_RESOURCE_VA_HANDLE;
++      blob->u.va_handle = mtl_heap;
++      blob->va_owner = mtl_heap;
++      blob->va_release = proxy_metal_heap_release;
++      blob->map_info = VIRGL_RENDERER_MAP_CACHE_NONE;
++      proxy_context_resource_add(ctx, res_id);
++      return 0;
++#else
++      proxy_log("unexpected Metal heap reply for blob %" PRIu64, blob_id);
++      if (reply_fd_count)
++         close(reply_fd);
++      proxy_socket_shutdown(&ctx->socket);
++      return -1;
++#endif
++   }
++
+    if (reply.has_ahb) {
+ #ifdef __ANDROID__
+       if (reply.fd_type != VIRGL_RESOURCE_FD_INVALID || reply_fd_count) {
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 6eb2e6e..9e03a6b 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -365,6 +365,18 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       return true;
+    }
+ 
++   if (blob.type == VIRGL_RESOURCE_VA_HANDLE) {
++      if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
++                                                VIRGL_RESOURCE_FD_INVALID, -1, NULL,
++                                                NULL)) {
++         if (blob.va_release)
++            blob.va_release(blob.va_owner);
++         return false;
++      }
++      *out_blob = blob;
++      return true;
++   }
++
+    /* If memory might get exported for external memory sharing purpose, store a
+     * dup'ed fd in vkr_resource for:
+     * - vkAllocateMemory for external memory re-import
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 49a89ca..429c2a7 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -131,6 +131,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
+    ext_count += physical_dev->EXT_external_memory_host;
++   ext_count += physical_dev->EXT_external_memory_metal;
+    ext_count += physical_dev->KHR_portability_subset;
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+@@ -146,6 +147,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+       ext_count = 0;
+       bool has_external_memory_host = false;
++      bool has_external_memory_metal = false;
+       bool has_queue_family_foreign = false;
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
+          const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
+@@ -157,6 +159,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+             continue;
+          if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+             has_external_memory_host = true;
++         else if (!strcmp(name, "VK_EXT_external_memory_metal"))
++            has_external_memory_metal = true;
+          else if (!strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME))
+             has_queue_family_foreign = true;
+          exts[ext_count++] = name;
+@@ -164,6 +168,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+       if (physical_dev->EXT_external_memory_host && !has_external_memory_host)
+          exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++      if (physical_dev->EXT_external_memory_metal && !has_external_memory_metal)
++         exts[ext_count++] = "VK_EXT_external_memory_metal";
+       if (physical_dev->KHR_portability_subset)
+          exts[ext_count++] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
+       if (physical_dev->KHR_external_memory_fd)
+@@ -218,6 +224,13 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+             dev->base.handle.device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    }
+ 
++#ifdef __APPLE__
++   if (physical_dev->EXT_external_memory_metal) {
++      dev->GetMemoryMetalHandleEXT = (PFN_vkGetMemoryMetalHandleEXT)vk->GetDeviceProcAddr(
++         dev->base.handle.device, "vkGetMemoryMetalHandleEXT");
++   }
++#endif
++
+    free(exts);
+ 
+    args->ret = vkr_device_create_queues(ctx, dev, args->pCreateInfo->queueCreateInfoCount,
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index cac0a21..28b7109 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -8,6 +8,10 @@
+ 
+ #include "vkr_common.h"
+ 
++#ifdef __APPLE__
++#include <vulkan/vulkan_metal.h>
++#endif
++
+ #include "vn_protocol_renderer_util.h"
+ 
+ #include "vkr_context.h"
+@@ -33,6 +37,11 @@ struct vkr_device {
+    /* set when ANDROID_external_memory_android_hardware_buffer is supported */
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID
+       GetAndroidHardwareBufferPropertiesANDROID;
++
++#ifdef __APPLE__
++   /* set when EXT_external_memory_metal is supported */
++   PFN_vkGetMemoryMetalHandleEXT GetMemoryMetalHandleEXT;
++#endif
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 162255e..5e54e72 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,10 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++#endif
++
+ #if defined(HAVE_LINUX_UDMABUF_H) && defined(HAVE_MEMFD_CREATE)
+ #include <fcntl.h>
+ #include <linux/udmabuf.h>
+@@ -36,8 +40,18 @@ struct vkr_blob_mem_info {
+    VkExportMemoryAllocateInfo export;
+ 
+    uint32_t valid_fd_types;
++   bool export_metal_heap;
+ };
+ 
++#ifdef __APPLE__
++static void
++vkr_metal_heap_release(void *owner)
++{
++   if (owner)
++      CFRelease(owner);
++}
++#endif
++
+ static void
+ vkr_sanitize_forced_import_info(VkMemoryAllocateInfo *alloc_info)
+ {
+@@ -535,6 +549,7 @@ vkr_fix_import_info(struct vkr_context *ctx,
+ static VkResult
+ vkr_fix_export_info(struct vkr_device *dev,
+                     VkMemoryAllocateInfo *alloc_info,
++                    uint32_t property_flags,
+                     bool is_import,
+                     void *prev_of_export_info,
+                     struct vkr_blob_mem_info *local_info)
+@@ -565,8 +580,22 @@ vkr_fix_export_info(struct vkr_device *dev,
+    }
+ 
+ #ifdef __APPLE__
++   if ((export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
++       physical_dev->EXT_external_memory_metal &&
++       !(property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++      local_info->export = (VkExportMemoryAllocateInfo){
++         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++         .pNext = alloc_info->pNext,
++         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
++      };
++      alloc_info->pNext = &local_info->export;
++      local_info->export_metal_heap = true;
++      return VK_SUCCESS;
++   }
+    if (physical_dev->EXT_external_memory_host)
+       return vkr_fix_alloc_info_with_host_ptr_import(dev, alloc_info, local_info);
++#else
++   (void)property_flags;
+ #endif
+ 
+    /* TODO: support AHB export allocation */
+@@ -686,8 +715,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       might_export_to_share = !is_import && export_info->handleTypes;
+ 
+       /* translate driver export info into renderer export info in place */
+-      args->ret =
+-         vkr_fix_export_info(dev, alloc_info, is_import, prev_of_export_info, &blob_info);
++      args->ret = vkr_fix_export_info(dev, alloc_info, property_flags, is_import,
++                                      prev_of_export_info, &blob_info);
+       if (args->ret != VK_SUCCESS)
+          return;
+    }
+@@ -732,6 +761,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->ahb = blob_info.ahb.buffer;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = alloc_info->memoryTypeIndex;
++   mem->export_metal_heap = blob_info.export_metal_heap;
+ }
+ 
+ static void
+@@ -969,6 +999,33 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       return true;
+    }
+ 
++#ifdef __APPLE__
++   if (mem->export_metal_heap && mem->device->GetMemoryMetalHandleEXT) {
++      const VkMemoryGetMetalHandleInfoEXT metal_info = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT,
++         .memory = mem->base.handle.device_memory,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
++      };
++      void *mtl_heap = NULL;
++      VkResult ret = mem->device->GetMemoryMetalHandleEXT(
++         mem->device->base.handle.device, &metal_info, &mtl_heap);
++      if (ret != VK_SUCCESS || !mtl_heap) {
++         vkr_log("mem metal heap export failed (vk ret %d)", ret);
++         return false;
++      }
++      CFRetain(mtl_heap);
++      mem->exported = true;
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_VA_HANDLE,
++         .u.va_handle = mtl_heap,
++         .va_owner = mtl_heap,
++         .va_release = vkr_metal_heap_release,
++         .map_info = VIRGL_RENDERER_MAP_CACHE_NONE,
++      };
++      return true;
++   }
++#endif
++
+    const bool can_export_dma_buf = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_DMABUF);
+    const bool can_export_opaque = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_OPAQUE);
+    enum virgl_resource_fd_type fd_type;
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index f791a19..a9df6d3 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -36,6 +36,7 @@ struct vkr_device_memory {
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+ 
++   bool export_metal_heap;
+    bool exported;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 1adee96..c66b51e 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -24,6 +24,9 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+          if (args->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+             ext_info->handleTypes |=
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++         } else if (args->pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++                    dev->physical_device->EXT_external_memory_metal) {
++            ext_info->handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+          }
+       }
+    }
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index d066052..0ed23c0 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -457,6 +457,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->KHR_external_fence_fd = true;
+       else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+          physical_dev->EXT_external_memory_host = true;
++      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_metal"))
++         physical_dev->EXT_external_memory_metal = true;
+       else if (!strcmp(props->extensionName,
+                        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME))
+          physical_dev->ANDROID_external_memory_android_hardware_buffer = true;
+@@ -954,6 +956,39 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+                                  prev_ext_out)
+                             : NULL;
+ 
++            if (info->tiling == VK_IMAGE_TILING_OPTIMAL &&
++                physical_dev->EXT_external_memory_metal) {
++               VkPhysicalDeviceExternalImageFormatInfo *mut_ext_in =
++                  (VkPhysicalDeviceExternalImageFormatInfo *)ext_in;
++               mut_ext_in->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
++
++               vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++               args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
++                  args->physicalDevice, args->pImageFormatInfo,
++                  args->pImageFormatProperties);
++
++               mut_ext_in->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++
++               if (args->ret == VK_SUCCESS && ext_out) {
++                  VkExternalMemoryFeatureFlags f =
++                     ext_out->externalMemoryProperties.externalMemoryFeatures;
++                  if (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) {
++                     ext_out->externalMemoryProperties.externalMemoryFeatures =
++                        VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                        (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
++                     ext_out->externalMemoryProperties.exportFromImportedHandleTypes =
++                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++                     ext_out->externalMemoryProperties.compatibleHandleTypes =
++                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++                  } else {
++                     ext_out->externalMemoryProperties.externalMemoryFeatures = 0;
++                     ext_out->externalMemoryProperties.exportFromImportedHandleTypes = 0;
++                     ext_out->externalMemoryProperties.compatibleHandleTypes = 0;
++                  }
++               }
++               return;
++            }
++
+             vkr_pnext_set_next(prev_ext_in, ext_in->pNext);
+             if (prev_ext_out)
+                vkr_pnext_set_next(prev_ext_out, ext_out->pNext);
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 6b7330f..c788157 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -29,6 +29,7 @@ struct vkr_physical_device {
+    bool KHR_external_semaphore_fd;
+ 
+    bool EXT_external_memory_host;
++   bool EXT_external_memory_metal;
+ 
+    bool ANDROID_external_memory_android_hardware_buffer;
+    bool EXT_queue_family_foreign;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 2ba5062..4172ea8 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -180,6 +180,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              struct AHardwareBuffer **out_ahb,
++                             void **out_metal_heap,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info)
+ {
+@@ -198,10 +199,17 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+ 
+    *out_fd_type = blob.type;
+    *out_map_info = blob.map_info;
++   if (out_metal_heap)
++      *out_metal_heap = NULL;
+    if (blob.ahb) {
+       assert(blob.type == VIRGL_RESOURCE_FD_INVALID);
+       *out_res_fd = -1;
+       *out_ahb = blob.ahb;
++   } else if (blob.type == VIRGL_RESOURCE_VA_HANDLE) {
++      *out_res_fd = -1;
++      *out_ahb = NULL;
++      if (out_metal_heap)
++         *out_metal_heap = blob.u.va_handle;
+    } else {
+       assert(blob.type == VIRGL_RESOURCE_FD_SHM ||
+              blob.type == VIRGL_RESOURCE_FD_DMABUF ||
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index b9113b0..5002a9b 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -62,6 +62,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              struct AHardwareBuffer **out_ahb,
++                             void **out_metal_heap,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info);
+ 
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 139fb11..a76fb85 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -25,6 +25,10 @@
+ #include <stdio.h>
+ #include <time.h>
+ 
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++#endif
++
+ #include "util/u_math.h"
+ 
+ #ifdef ENABLE_VREND
+@@ -1716,6 +1720,34 @@ virgl_renderer_resource_export_ahb(uint32_t res_id, void **out_ahb)
+    return virgl_resource_export_ahb(res, (struct AHardwareBuffer **)out_ahb);
+ }
+ 
++int
++virgl_renderer_resource_export_metal_heap(uint32_t res_id,
++                                          void **out_mtl_heap,
++                                          uint64_t *out_size)
++{
++   TRACE_FUNC();
++#ifdef __APPLE__
++   if (!out_mtl_heap)
++      return -EINVAL;
++
++   struct virgl_resource *res = virgl_resource_lookup(res_id);
++   if (!res || res->fd_type != VIRGL_RESOURCE_VA_HANDLE || !res->va_handle ||
++       res->va_mappable)
++      return -EINVAL;
++
++   CFRetain(res->va_handle);
++   *out_mtl_heap = res->va_handle;
++   if (out_size)
++      *out_size = res->map_size;
++   return 0;
++#else
++   (void)res_id;
++   (void)out_mtl_heap;
++   (void)out_size;
++   return -ENOTSUP;
++#endif
++}
++
+ int
+ virgl_renderer_resource_import_blob(const struct virgl_renderer_resource_import_blob_args *args)
+ {
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 2d3a015..610287e 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -516,6 +516,11 @@ virgl_renderer_submit_cmd2(void *buffer,
+ VIRGL_EXPORT int
+ virgl_renderer_resource_export_ahb(uint32_t res_id, void **out_ahb);
+ 
++VIRGL_EXPORT int
++virgl_renderer_resource_export_metal_heap(uint32_t res_id,
++                                          void **out_mtl_heap,
++                                          uint64_t *out_size);
++
+ /* vtest semi-private APIs: */
+ VIRGL_EXPORT int virgl_renderer_attach_fence(int ctx_id, int fence_fd);
+ VIRGL_EXPORT int virgl_renderer_get_fence_fd(uint64_t fence_id);

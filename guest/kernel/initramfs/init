@@ -1,0 +1,380 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /tmp /run /sys/fs/cgroup /mnt/rootfs /mnt/host /mnt/sideload /mnt/shared
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
+
+echo "MACMONY_INIT_START"
+echo "KERNEL_RELEASE=$(uname -r)"
+echo "KERNEL_ARCH=$(uname -m)"
+
+# Determine exact runtime page size via sysconf(_SC_PAGESIZE) helper,
+# falling back to /proc/self/smaps KernelPageSize if needed.
+PAGE_SIZE=""
+if [ -x /bin/pagesize ]; then
+    PAGE_SIZE="$(/bin/pagesize 2>/dev/null || true)"
+fi
+if [ -z "$PAGE_SIZE" ] && [ -r /proc/self/smaps ]; then
+    KB="$(awk '/^KernelPageSize:/ { print $2; exit }' /proc/self/smaps 2>/dev/null || true)"
+    if [ -n "$KB" ]; then
+        PAGE_SIZE="$((KB * 1024))"
+    fi
+fi
+if [ -n "$PAGE_SIZE" ]; then
+    echo "PAGESIZE=${PAGE_SIZE}"
+else
+    echo "PAGESIZE=UNKNOWN"
+fi
+
+# Scan PCI devices for Virtio GPU (vendor 0x1af4, device 0x1050 [0x1040+16] or class 0x038000).
+GPU_FOUND=0
+if [ -d /sys/bus/pci/devices ]; then
+    for dev in /sys/bus/pci/devices/*; do
+        [ -d "$dev" ] || continue
+        bdf="$(basename "$dev")"
+        vendor="$(cat "$dev/vendor" 2>/dev/null || echo unknown)"
+        device="$(cat "$dev/device" 2>/dev/null || echo unknown)"
+        class="$(cat "$dev/class" 2>/dev/null || echo unknown)"
+        driver="none"
+        if [ -L "$dev/driver" ]; then
+            driver="$(basename "$(readlink "$dev/driver")")"
+        fi
+        echo "PCI_DEVICE bdf=${bdf} vendor=${vendor} device=${device} class=${class} driver=${driver}"
+
+        if [ "$vendor" = "0x1af4" ] && { [ "$device" = "0x1050" ] || [ "$class" = "0x038000" ] || [ "$class" = "0x030000" ]; }; then
+            GPU_FOUND=1
+            echo "VIRTIO_GPU_PCI_DETECTED bdf=${bdf} vendor=${vendor} device=${device} class=${class} driver=${driver}"
+            if [ -r "$dev/resource" ]; then
+                bar_idx=0
+                while read -r start end flags; do
+                    if [ "$start" != "0x0000000000000000" ] || [ "$end" != "0x0000000000000000" ]; then
+                        echo "VIRTIO_GPU_PCI_BAR idx=${bar_idx} start=${start} end=${end} flags=${flags}"
+                    fi
+                    bar_idx=$((bar_idx + 1))
+                done < "$dev/resource"
+            fi
+        fi
+    done
+fi
+
+if [ "$GPU_FOUND" -eq 0 ]; then
+    echo "VIRTIO_GPU_PCI_NOT_FOUND"
+fi
+
+# Report virtio bus devices for diagnostics.
+if [ -d /sys/bus/virtio/devices ]; then
+    for vdev in /sys/bus/virtio/devices/*; do
+        [ -d "$vdev" ] || continue
+        vname="$(basename "$vdev")"
+        vtype="$(cat "$vdev/device" 2>/dev/null || echo unknown)"
+        vdrv="none"
+        if [ -L "$vdev/driver" ]; then
+            vdrv="$(basename "$(readlink "$vdev/driver")")"
+        fi
+        echo "VIRTIO_DEVICE name=${vname} type=${vtype} driver=${vdrv}"
+    done
+fi
+
+# List key device nodes.
+echo "DEV_DRI_LIST:"
+ls -la /dev/dri /dev/dri/* 2>/dev/null || echo "  (none)"
+echo "DEV_VSOCK_LIST:"
+ls -la /dev/vsock 2>/dev/null || echo "  (none)"
+echo "DEV_HVC_LIST:"
+ls -la /dev/hvc* 2>/dev/null || echo "  (none)"
+echo "DEV_DMA_HEAP_LIST:"
+ls -la /dev/dma_heap /dev/dma_heap/* /dev/udmabuf 2>/dev/null || echo "  (none)"
+
+# Report ALSA / virtio-snd diagnostics.
+echo "SND_VIRTIO_DIAG:"
+ls -la /dev/snd /dev/snd/* 2>/dev/null || echo "  (none)"
+if [ -r /proc/asound/cards ]; then
+    cat /proc/asound/cards
+fi
+if [ -r /proc/asound/pcm ]; then
+    cat /proc/asound/pcm
+fi
+
+# Report DRM / virtio-gpu kernel feature and capset diagnostics.
+echo "DRM_VIRTIO_GPU_DIAG:"
+if [ -d /sys/class/drm ]; then
+    for d in /sys/class/drm/card* /sys/class/drm/renderD*; do
+        [ -e "$d" ] || continue
+        dname="$(basename "$d")"
+        dvend="$(cat "$d/device/vendor" 2>/dev/null || echo unknown)"
+        ddev="$(cat "$d/device/device" 2>/dev/null || echo unknown)"
+        echo "  DRM_NODE name=${dname} vendor=${dvend} device=${ddev}"
+    done
+fi
+dmesg 2>/dev/null | grep -iE '\[drm\]|virtio[-_]gpu|Host memory window|cap set' || true
+
+# Parse kernel cmdline options.
+HOLD_SECS=5
+ROOT_DEV=""
+ROOT_WAIT=10
+VIRTIOFS_TAG=""
+SIDELOAD_TAG="sideload"
+SIDELOAD_OPT="auto"
+SHARED_TAG="shared"
+SHARED_OPT="auto"
+SHARED_RO=0
+BOOT_ARG=""
+
+if [ -r /proc/cmdline ]; then
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            macmony.hold=*)
+                val="${arg#macmony.hold=}"
+                case "$val" in
+                    ''|*[!0-9]*) ;;
+                    *) HOLD_SECS="$val" ;;
+                esac
+                ;;
+            macmony.root=*)
+                ROOT_DEV="${arg#macmony.root=}"
+                ;;
+            macmony.rootwait=*)
+                val="${arg#macmony.rootwait=}"
+                case "$val" in
+                    ''|*[!0-9]*) ;;
+                    *) ROOT_WAIT="$val" ;;
+                esac
+                ;;
+            macmony.virtiofs=*)
+                VIRTIOFS_TAG="${arg#macmony.virtiofs=}"
+                ;;
+            macmony.sideload_tag=*)
+                SIDELOAD_TAG="${arg#macmony.sideload_tag=}"
+                ;;
+            macmony.sideload=*)
+                SIDELOAD_OPT="${arg#macmony.sideload=}"
+                ;;
+            macmony.shared_tag=*)
+                SHARED_TAG="${arg#macmony.shared_tag=}"
+                ;;
+            macmony.shared=*)
+                SHARED_OPT="${arg#macmony.shared=}"
+                ;;
+            macmony.shared_ro=*)
+                val="${arg#macmony.shared_ro=}"
+                [ "$val" = "1" ] && SHARED_RO=1
+                ;;
+            macmony.boot=*)
+                BOOT_ARG="${arg#macmony.boot=}"
+                ;;
+        esac
+    done
+fi
+
+# Kernel-only smoke mode (backwards-compatible default when neither macmony.root nor macmony.boot is set).
+if [ -z "$ROOT_DEV" ] && [ -z "$BOOT_ARG" ]; then
+    echo "MACMONY_INIT_READY"
+    echo "MACMONY_HOLD_SECONDS=${HOLD_SECS}"
+
+    if [ "$HOLD_SECS" -gt 0 ]; then
+        sleep "$HOLD_SECS"
+    fi
+
+    echo "MACMONY_INIT_POWEROFF"
+    sync
+    exec /bin/poweroff -f
+fi
+
+# Rootfs / full guest boot mode.
+# Ensure device nodes are accessible to unprivileged guest services.
+for node in /dev/null /dev/zero /dev/urandom /dev/random /dev/ptmx /dev/vsock /dev/udmabuf /dev/dma_heap/system /dev/dri/* /dev/snd/*; do
+    if [ -e "$node" ]; then
+        chmod 0666 "$node" 2>/dev/null || true
+    fi
+done
+
+# Spread virtio and USB GICv3 IRQs round-robin across online vCPUs so GPU,
+# vsock, block, audio, and network interrupts do not contend on CPU 0.
+NCPUS="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+if [ "$NCPUS" -gt 1 ] && [ -r /proc/interrupts ]; then
+    cpu_idx=0
+    for irq in $(awk '/virtio|xhci/ { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
+        aff="/proc/irq/${irq}/smp_affinity_list"
+        if [ -w "$aff" ]; then
+            echo "$cpu_idx" > "$aff" 2>/dev/null || true
+            cpu_idx=$(( (cpu_idx + 1) % NCPUS ))
+        fi
+    done
+fi
+
+echo "DEV_PERMS_AFTER_CHMOD:"
+ls -la /dev/vsock /dev/udmabuf /dev/dma_heap/system /dev/dri/* /dev/snd/* 2>/dev/null || true
+
+# Bring up loopback and primary guest network interface if present.
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+    ip link set eth0 up 2>/dev/null || ifconfig eth0 up 2>/dev/null || true
+    if [ -x /etc/udhcpc.script ]; then
+        udhcpc -i eth0 -t 3 -T 1 -b -q -s /etc/udhcpc.script >/dev/null 2>&1 || true
+    fi
+    echo "NET_DHCP_DIAG:"
+    ip -4 -o addr show eth0 2>/dev/null || true
+    ip route show default 2>/dev/null || true
+    if [ -r /etc/resolv.conf ]; then
+        cat /etc/resolv.conf
+    fi
+fi
+
+# Optional Virtio-FS mount (available at /mnt/host).
+VFS_MOUNTED=0
+if [ -n "$VIRTIOFS_TAG" ]; then
+    if mount -t virtiofs "$VIRTIOFS_TAG" /mnt/host 2>/dev/null; then
+        VFS_MOUNTED=1
+        echo "MACMONY_VIRTIOFS_MOUNTED tag=${VIRTIOFS_TAG} target=/mnt/host"
+    else
+        echo "MACMONY_VIRTIOFS_MOUNT_FAIL tag=${VIRTIOFS_TAG}"
+    fi
+fi
+
+# Optional Virtio-FS sideload share (available at /mnt/sideload).
+SIDELOAD_MOUNTED=0
+if [ "$SIDELOAD_OPT" != "0" ] && [ -n "$SIDELOAD_TAG" ]; then
+    if mount -t virtiofs "$SIDELOAD_TAG" /mnt/sideload 2>/dev/null; then
+        SIDELOAD_MOUNTED=1
+        echo "MACMONY_SIDELOAD_MOUNTED tag=${SIDELOAD_TAG} target=/mnt/sideload"
+    elif [ "$SIDELOAD_OPT" = "1" ]; then
+        echo "MACMONY_SIDELOAD_MOUNT_FAIL tag=${SIDELOAD_TAG}"
+    fi
+fi
+
+# Optional Virtio-FS host shared folder (available at /mnt/shared).
+SHARED_MOUNTED=0
+if [ "$SHARED_OPT" != "0" ] && [ -n "$SHARED_TAG" ]; then
+    if [ "$SHARED_RO" -eq 1 ]; then
+        if mount -t virtiofs -o ro "$SHARED_TAG" /mnt/shared 2>/dev/null; then
+            SHARED_MOUNTED=1
+        fi
+    else
+        if mount -t virtiofs "$SHARED_TAG" /mnt/shared 2>/dev/null || \
+           mount -t virtiofs -o ro "$SHARED_TAG" /mnt/shared 2>/dev/null; then
+            SHARED_MOUNTED=1
+        fi
+    fi
+    if [ "$SHARED_MOUNTED" -eq 1 ]; then
+        shared_mode="rw"
+        if awk '$2 == "/mnt/shared" { print $4 }' /proc/mounts 2>/dev/null | grep -qE '(^|,)ro(,|$)'; then
+            shared_mode="ro"
+        fi
+        echo "MACMONY_SHARED_MOUNTED tag=${SHARED_TAG} target=/mnt/shared mode=${shared_mode}"
+    elif [ "$SHARED_OPT" = "1" ]; then
+        echo "MACMONY_SHARED_MOUNT_FAIL tag=${SHARED_TAG}"
+    fi
+fi
+
+# Wait for and mount ext4 rootfs block device RW at /mnt/rootfs (no chroot/switch_root).
+ROOT_MOUNTED=0
+if [ -n "$ROOT_DEV" ]; then
+    waited=0
+    max_ticks=$((ROOT_WAIT * 10))
+    while [ ! -b "$ROOT_DEV" ] && [ "$waited" -lt "$max_ticks" ]; do
+        usleep 100000 2>/dev/null || sleep 1
+        waited=$((waited + 1))
+    done
+
+    if [ ! -b "$ROOT_DEV" ]; then
+        echo "MACMONY_ROOT_MISSING dev=${ROOT_DEV}"
+        echo "MACMONY_BOOT_EXIT=127"
+        echo "MACMONY_INIT_POWEROFF"
+        sync
+        exec /bin/poweroff -f
+    fi
+
+    if mount -t ext4 -o rw,noatime,user_xattr "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
+       mount -t ext4 -o rw,noatime "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
+       mount -o rw "$ROOT_DEV" /mnt/rootfs; then
+        ROOT_MOUNTED=1
+        echo "MACMONY_ROOT_MOUNTED dev=${ROOT_DEV} target=/mnt/rootfs"
+        # Propagate DHCP DNS and msh network state if already obtained before mount.
+        if [ -r /etc/resolv.conf ]; then
+            if [ -d /mnt/rootfs/etc ]; then
+                cp -f /etc/resolv.conf /mnt/rootfs/etc/resolv.conf 2>/dev/null || true
+            fi
+            if [ -d /mnt/rootfs/root/etc ] && [ ! -L /mnt/rootfs/root/etc/resolv.conf ]; then
+                cp -f /etc/resolv.conf /mnt/rootfs/root/etc/resolv.conf 2>/dev/null || true
+            fi
+        fi
+        if [ -r /run/macmony-net.conf ] && [ -d /mnt/rootfs/run ]; then
+            MSH_NET=""
+            . /run/macmony-net.conf 2>/dev/null || true
+            if [ -n "$MSH_NET" ]; then
+                printf '%s\n' "$MSH_NET" > /mnt/rootfs/run/.net.tmp 2>/dev/null && \
+                    mv -f /mnt/rootfs/run/.net.tmp /mnt/rootfs/run/net 2>/dev/null || true
+            fi
+        fi
+    else
+        echo "MACMONY_ROOT_MOUNT_FAIL dev=${ROOT_DEV}"
+        echo "MACMONY_BOOT_EXIT=126"
+        echo "MACMONY_INIT_POWEROFF"
+        sync
+        exec /bin/poweroff -f
+    fi
+fi
+
+# Resolve boot entrypoint (default /mnt/rootfs/macmony-boot.sh).
+BOOT_PATH=""
+if [ -n "$BOOT_ARG" ]; then
+    if [ -e "$BOOT_ARG" ]; then
+        BOOT_PATH="$BOOT_ARG"
+    elif [ "$ROOT_MOUNTED" -eq 1 ] && [ -e "/mnt/rootfs/${BOOT_ARG#/}" ]; then
+        BOOT_PATH="/mnt/rootfs/${BOOT_ARG#/}"
+    elif [ "$VFS_MOUNTED" -eq 1 ] && [ -e "/mnt/host/${BOOT_ARG#/}" ]; then
+        BOOT_PATH="/mnt/host/${BOOT_ARG#/}"
+    else
+        BOOT_PATH="$BOOT_ARG"
+    fi
+else
+    BOOT_PATH="/mnt/rootfs/macmony-boot.sh"
+fi
+
+echo "MACMONY_INIT_READY"
+echo "MACMONY_BOOT_EXEC=${BOOT_PATH}"
+
+BOOT_RC=0
+if [ ! -e "$BOOT_PATH" ]; then
+    echo "MACMONY_BOOT_NOT_FOUND path=${BOOT_PATH}"
+    BOOT_RC=127
+elif [ -x "$BOOT_PATH" ]; then
+    if [ -c /dev/hvc0 ]; then
+        "$BOOT_PATH" </dev/hvc0 >/dev/hvc0 2>&1 || BOOT_RC=$?
+    else
+        "$BOOT_PATH" || BOOT_RC=$?
+    fi
+else
+    if [ -c /dev/hvc0 ]; then
+        /bin/sh "$BOOT_PATH" </dev/hvc0 >/dev/hvc0 2>&1 || BOOT_RC=$?
+    else
+        /bin/sh "$BOOT_PATH" || BOOT_RC=$?
+    fi
+fi
+
+echo "MACMONY_BOOT_EXIT=${BOOT_RC}"
+sync
+
+if [ "$ROOT_MOUNTED" -eq 1 ]; then
+    umount /mnt/rootfs 2>/dev/null || umount -l /mnt/rootfs 2>/dev/null || true
+fi
+if [ "$SHARED_MOUNTED" -eq 1 ]; then
+    umount /mnt/shared 2>/dev/null || umount -l /mnt/shared 2>/dev/null || true
+fi
+if [ "$SIDELOAD_MOUNTED" -eq 1 ]; then
+    umount /mnt/sideload 2>/dev/null || umount -l /mnt/sideload 2>/dev/null || true
+fi
+if [ "$VFS_MOUNTED" -eq 1 ]; then
+    umount /mnt/host 2>/dev/null || umount -l /mnt/host 2>/dev/null || true
+fi
+
+echo "MACMONY_INIT_POWEROFF"
+sync
+exec /bin/poweroff -f

@@ -1,0 +1,443 @@
+import MacmonyVMM
+import SwiftUI
+import Virtualization
+
+/// Native macOS 27 Settings scene (`⌘,`) organizing every real VM capability into four crisp,
+/// non-overlapping tabs: Display, Hardware, Devices, and Storage.
+struct ContainerSettingsView: View {
+    @Bindable var store: MacmonyAppStore
+    @State private var selectedTab: SettingsTab = .display
+    @State private var showingExpandPopover = false
+    @State private var selectedExpandGB: Int = 64
+    @State private var showingResetConfirmation = false
+
+    enum SettingsTab: String, CaseIterable, Identifiable {
+        case display
+        case hardware
+        case devices
+        case storage
+
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            displayTab
+                .tabItem {
+                    Label(L10n.tr("settings.tab.display"), systemImage: "display")
+                }
+                .tag(SettingsTab.display)
+
+            hardwareTab
+                .tabItem {
+                    Label(L10n.tr("settings.tab.hardware"), systemImage: "cpu")
+                }
+                .tag(SettingsTab.hardware)
+
+            devicesTab
+                .tabItem {
+                    Label(L10n.tr("settings.tab.devices"), systemImage: "network")
+                }
+                .tag(SettingsTab.devices)
+
+            storageTab
+                .tabItem {
+                    Label(L10n.tr("settings.tab.storage"), systemImage: "externaldrive")
+                }
+                .tag(SettingsTab.storage)
+        }
+        .padding(.top, 4)
+    }
+
+    // MARK: - 1. Display Tab
+
+    private var displayTab: some View {
+        Form {
+            Section {
+                Picker(L10n.tr("settings.display.resolution"), selection: $store.profile.resolutionPresetID) {
+                    ForEach(DisplayResolutionPreset.allPresets) { preset in
+                        Text(preset.label).tag(preset.id)
+                    }
+                }
+                .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.display.retinaHiDPI"), isOn: $store.profile.enableRetinaHiDPI)
+                    .disabled(store.runState.isActive)
+
+                Picker(L10n.tr("settings.display.dpiScaling"), selection: $store.profile.dpiScaleMode) {
+                    ForEach(DPIScaleMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .disabled(store.runState.isActive)
+
+                LabeledContent(L10n.tr("settings.display.effectiveBoot")) {
+                    Text(
+                        L10n.fmt(
+                            "settings.display.effectiveBoot.value",
+                            store.profile.effectiveBootWidth,
+                            store.profile.effectiveBootHeight,
+                            store.profile.effectiveDPI,
+                            store.profile.width,
+                            store.profile.height
+                        )
+                    )
+                    .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text(L10n.tr("settings.display.section.resolution"))
+            } footer: {
+                Text(L10n.tr("settings.display.autoAdaptFooter"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle(L10n.tr("settings.display.rememberWindowState"), isOn: $store.profile.rememberWindowState)
+            } header: {
+                Text(L10n.tr("settings.display.section.window"))
+            } footer: {
+                Text(L10n.tr("settings.display.rememberWindowState.footer"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(L10n.tr("settings.display.section.refresh")) {
+                Picker(L10n.tr("settings.display.refreshRate"), selection: $store.profile.refreshHz) {
+                    Text(L10n.tr("settings.display.refreshRate.60")).tag(60)
+                    Text(L10n.tr("settings.display.refreshRate.120")).tag(120)
+                }
+                .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.display.edr"), isOn: $store.profile.enableEDR)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 2. Hardware Tab
+
+    private var hardwareTab: some View {
+        Form {
+            Section(L10n.tr("settings.hardware.section.compute")) {
+                Stepper(
+                    L10n.fmt("settings.hardware.vcpus", store.profile.cpuCount),
+                    value: $store.profile.cpuCount,
+                    in: 2...max(2, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+                )
+                .disabled(store.runState.isActive)
+
+                Stepper(
+                    L10n.fmt("settings.hardware.memory", store.profile.memoryMB / 1024),
+                    value: $store.profile.memoryMB,
+                    in: 2048...16384,
+                    step: 1024
+                )
+                .disabled(store.runState.isActive)
+            }
+
+            Section(L10n.tr("settings.hardware.section.graphics")) {
+                Toggle(L10n.tr("settings.hardware.virtioGPU"), isOn: $store.profile.enableHardwareGPU)
+                    .disabled(store.runState.isActive)
+
+                Picker(L10n.tr("settings.hardware.vulkanBackend"), selection: $store.profile.vulkanBackend) {
+                    ForEach(VulkanBackendChoice.allCases) { choice in
+                        Text(choice.shortLabel).tag(choice)
+                    }
+                }
+                .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+
+                Picker(L10n.tr("settings.hardware.gpuShm"), selection: $store.profile.gpuSharedMemoryMB) {
+                    Text(L10n.tr("settings.hardware.gpuShm.512m")).tag(512)
+                    Text(L10n.tr("settings.hardware.gpuShm.1g")).tag(1024)
+                    Text(L10n.tr("settings.hardware.gpuShm.2g")).tag(2048)
+                    Text(L10n.tr("settings.hardware.gpuShm.4g")).tag(4096)
+                }
+                .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+
+                Toggle(L10n.tr("settings.hardware.videoToolbox"), isOn: $store.profile.enableVideoToolbox)
+                    .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.hardware.vkValidation"), isOn: $store.profile.enableVulkanValidation)
+                    .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 3. Devices Tab
+
+    private var devicesTab: some View {
+        Form {
+            Section(L10n.tr("settings.devices.section.network")) {
+                Picker(L10n.tr("settings.devices.networkMode"), selection: $store.profile.networkMode) {
+                    ForEach(NetworkMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                LabeledContent(L10n.tr("settings.devices.macAddress")) {
+                    HStack(spacing: 8) {
+                        TextField(
+                            L10n.tr("settings.devices.macAddress"),
+                            text: $store.profile.macAddress,
+                            prompt: Text("52:54:00:4d:43:01")
+                        )
+                        .labelsHidden()
+                        .font(.system(.body, design: .monospaced))
+                        .frame(width: 165)
+                        .disabled(store.runState.isActive || store.profile.networkMode == .disabled)
+
+                        Button(L10n.tr("settings.devices.randomize")) {
+                            store.randomizeMACAddress()
+                        }
+                        .disabled(store.runState.isActive || store.profile.networkMode == .disabled)
+                    }
+                }
+            }
+
+            Section(L10n.tr("settings.devices.section.peripherals")) {
+                Toggle(L10n.tr("settings.devices.audio"), isOn: $store.profile.enableAudio)
+                    .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.devices.clipboard"), isOn: $store.profile.enableClipboard)
+                    .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.devices.sideload"), isOn: $store.profile.enableSideload)
+                    .disabled(store.runState.isActive)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 4. Storage Tab
+
+    private var storageTab: some View {
+        Form {
+            Section(L10n.tr("settings.storage.section.dataFolder")) {
+                LabeledContent(L10n.tr("settings.storage.location")) {
+                    Text(store.profile.dataDirectoryPath.isEmpty
+                         ? L10n.tr("settings.storage.notSelected")
+                         : abbreviatePath(store.profile.dataDirectoryPath))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(store.profile.dataDirectoryPath)
+                }
+
+                LabeledContent(L10n.tr("settings.storage.quickSetup")) {
+                    HStack(spacing: 8) {
+                        Button(L10n.tr("settings.storage.autoDetect")) {
+                            store.autoDetectDataDirectory()
+                        }
+                        .disabled(store.runState.isActive)
+
+                        Button(L10n.tr("settings.storage.chooseDataFolder")) {
+                            store.chooseDataFolder()
+                        }
+                        .disabled(store.runState.isActive)
+                    }
+                }
+            }
+
+            Section(L10n.tr("settings.storage.section.systemFiles")) {
+                pathRow(
+                    title: L10n.tr("settings.storage.kernelImage"),
+                    path: $store.profile.kernelPath,
+                    exists: store.profile.kernelExists,
+                    isDirectory: false
+                )
+                pathRow(
+                    title: L10n.tr("settings.storage.initramfs"),
+                    path: $store.profile.initrdPath,
+                    exists: store.profile.initrdExists,
+                    isDirectory: false
+                )
+                pathRow(
+                    title: L10n.tr("settings.storage.rootfsDisk"),
+                    path: $store.profile.rootfsDiskPath,
+                    exists: store.profile.rootfsExists,
+                    isDirectory: false
+                )
+
+                LabeledContent(L10n.tr("settings.storage.diskCapacity")) {
+                    HStack(spacing: 8) {
+                        Text(store.diskOperationInProgress
+                             ? store.diskOperationStatus
+                             : (store.diskUsage?.summaryText ?? L10n.tr("settings.storage.unavailable")))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Button(L10n.tr("settings.storage.expandEllipsis")) {
+                            let curBytes = store.diskUsage?.logicalBytes ?? 0
+                            let available = [32, 64, 128, 256, 512].filter {
+                                DiskImageManager.alignedDecimalBytes(forGB: $0) > curBytes
+                            }
+                            selectedExpandGB = available.first ?? 512
+                            showingExpandPopover = true
+                        }
+                        .disabled(
+                            store.runState.isActive
+                                || store.diskOperationInProgress
+                                || !store.profile.rootfsExists
+                                || (store.diskUsage?.logicalBytes ?? 0) >= DiskImageManager.alignedDecimalBytes(forGB: 512)
+                        )
+                        .popover(isPresented: $showingExpandPopover, arrowEdge: .bottom) {
+                            expandDiskPopover
+                        }
+
+                        if store.hasFactoryBaseImage {
+                            Button(L10n.tr("settings.storage.resetEllipsis"), role: .destructive) {
+                                showingResetConfirmation = true
+                            }
+                            .disabled(store.runState.isActive || store.diskOperationInProgress)
+                        }
+                    }
+                }
+
+                if let err = store.diskOperationError {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                pathRow(
+                    title: L10n.tr("settings.storage.savedState"),
+                    path: $store.profile.saveStatePath,
+                    exists: !store.profile.saveStatePath.isEmpty,
+                    isDirectory: false
+                )
+            }
+
+            Section(L10n.tr("settings.storage.section.sharedDirs")) {
+                pathRow(
+                    title: L10n.tr("settings.storage.sideloadFolder"),
+                    path: $store.profile.sideloadDirPath,
+                    exists: !store.profile.sideloadDirPath.isEmpty,
+                    isDirectory: true
+                )
+
+                LabeledContent(L10n.tr("settings.storage.sharedFolder")) {
+                    HStack(spacing: 8) {
+                        Text(store.profile.sharedFolderPath.isEmpty
+                             ? L10n.tr("settings.storage.none")
+                             : abbreviatePath(store.profile.sharedFolderPath))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 230, alignment: .trailing)
+                            .help(store.profile.sharedFolderPath)
+                        if !store.profile.sharedFolderPath.isEmpty {
+                            Button(L10n.tr("settings.storage.clear")) {
+                                store.profile.sharedFolderPath = ""
+                            }
+                            .disabled(store.runState.isActive)
+                        }
+                        Button(L10n.tr("settings.storage.browseEllipsis")) {
+                            store.browseDirectory(
+                                title: L10n.tr("settings.storage.chooseSharedFolder"),
+                                initialPath: store.profile.sharedFolderPath
+                            ) { chosen in
+                                store.profile.sharedFolderPath = chosen
+                            }
+                        }
+                        .disabled(store.runState.isActive)
+                    }
+                }
+
+                Toggle(L10n.tr("settings.storage.mountReadOnly"), isOn: $store.profile.sharedFolderReadOnly)
+                    .disabled(store.runState.isActive || store.profile.sharedFolderPath.isEmpty)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            store.refreshDiskUsage()
+        }
+        .confirmationDialog(
+            L10n.tr("settings.storage.resetDialog.title"),
+            isPresented: $showingResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.tr("settings.storage.resetDialog.confirm"), role: .destructive) {
+                store.resetRootfsToFactoryBase()
+            }
+            Button(L10n.tr("settings.storage.resetDialog.cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.tr("settings.storage.resetDialog.message"))
+        }
+    }
+
+    private var expandDiskPopover: some View {
+        let currentBytes = store.diskUsage?.logicalBytes ?? 0
+        let currentGB = store.diskUsage?.logicalGB ?? 20
+        let choices = [32, 64, 128, 256, 512].filter {
+            DiskImageManager.alignedDecimalBytes(forGB: $0) > currentBytes
+        }
+        let currentCapText = store.diskUsage?.formattedLogical ?? L10n.fmt("settings.storage.expandPopover.gb", currentGB)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.tr("settings.storage.expandPopover.title"))
+                .font(.headline)
+            Text(L10n.fmt("settings.storage.expandPopover.detail", currentCapText))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Picker(L10n.tr("settings.storage.expandPopover.newSize"), selection: $selectedExpandGB) {
+                ForEach(choices, id: \.self) { gb in
+                    Text(L10n.fmt("settings.storage.expandPopover.gb", gb)).tag(gb)
+                }
+            }
+            HStack {
+                Spacer()
+                Button(L10n.tr("settings.storage.expandPopover.cancel")) {
+                    showingExpandPopover = false
+                }
+                Button(L10n.tr("settings.storage.expandPopover.confirm")) {
+                    showingExpandPopover = false
+                    store.expandRootfsDisk(toGB: selectedExpandGB)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(choices.isEmpty || DiskImageManager.alignedDecimalBytes(forGB: selectedExpandGB) <= currentBytes)
+            }
+        }
+        .padding(14)
+        .frame(width: 290)
+    }
+
+    private func abbreviatePath(_ path: String) -> String {
+        guard !path.isEmpty else { return L10n.tr("settings.storage.notSet") }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    private func pathRow(title: String, path: Binding<String>, exists: Bool, isDirectory: Bool) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                Image(systemName: exists ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(exists ? .green : .orange)
+                Text(abbreviatePath(path.wrappedValue))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 280, alignment: .trailing)
+                    .help(path.wrappedValue)
+                Button(L10n.tr("settings.storage.browseEllipsis")) {
+                    let chooseTitle = L10n.fmt("settings.storage.chooseItem", title)
+                    if isDirectory {
+                        store.browseDirectory(title: chooseTitle, initialPath: path.wrappedValue) { chosen in
+                            path.wrappedValue = chosen
+                        }
+                    } else {
+                        store.browseFile(title: chooseTitle, initialPath: path.wrappedValue) { chosen in
+                            path.wrappedValue = chosen
+                        }
+                    }
+                }
+                .disabled(store.runState.isActive)
+            }
+        }
+    }
+}
