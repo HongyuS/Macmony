@@ -1604,6 +1604,8 @@ public final class DisplayMetalView: NSView {
 
     private var trackingArea: NSTrackingArea?
     private let observerBag = WindowObserverBag()
+    private var windowDelegateProxy: DisplayWindowDelegateProxy?
+    private weak var attachedWindow: NSWindow?
     private var inFullscreenTransition = false
     private var isWindowInLiveResize = false
     private var resizeDebounceWorkItem: DispatchWorkItem?
@@ -1652,6 +1654,11 @@ public final class DisplayMetalView: NSView {
         set { renderer.vsyncPhaseLeadMs = newValue }
     }
 
+    /// Called when the hosting `NSWindow` is requested to close (e.g. red close button or `⌘W`).
+    /// Return `false` to abort closing (such as when confirming shutdown of a running VM).
+    /// When `nil`, closing proceeds normally (forwarding to any underlying window delegate).
+    public var onWindowShouldClose: (@MainActor () -> Bool)?
+
     /// Called when the hosting `NSWindow` is about to close (e.g. user clicked the red close button).
     public var onWindowWillClose: (@MainActor () -> Void)?
 
@@ -1672,6 +1679,11 @@ public final class DisplayMetalView: NSView {
     /// When `true` (default), automatically adapts the guest HarmonyOS resolution via `MDISP_RESIZE`
     /// in real time when the Display window is resized or enters/exits native macOS Full Screen.
     public var autoResizeGuestDisplay: Bool = true
+
+    /// When `true` (default), maps core Mac editing shortcuts (`⌘C/V/X/A/Z/⌘⇧Z/S/F`) to Linux
+    /// `Ctrl+...` evdev key chords when this view is first responder, without intercepting system,
+    /// window, or VM shortcuts (`⌘Q`, `⌘W`, `⌘,`, `⌘H`, `⌘M`, `⌘R`, `⌘.`, `⌘⇧D`, `⌘⇧I`, `⌘⌃F`, `⌘⌥P`).
+    public var mapMacEditShortcuts: Bool = true
 
     /// When `false` (default), disables macOS window restoration (`isRestorable = false`) and opens
     /// the Display window at macOS default placement sized to the configured Settings resolution.
@@ -1911,7 +1923,70 @@ public final class DisplayMetalView: NSView {
     public func toggleFullScreen() {
         guard let win = window else { return }
         configureNativeFullScreenBehavior(on: win)
+        installWindowDelegateProxyIfNeeded(on: win)
         win.toggleFullScreen(nil)
+    }
+
+    /// Returns the macOS Space Full Screen presentation options ensuring edge-to-edge vertical space
+    /// by auto-hiding the menu bar, Dock, and window toolbar (revealing natively on top/bottom edge hover).
+    nonisolated public static func fullScreenPresentationOptions(
+        for proposed: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        var options = proposed
+        options.remove(.hideMenuBar)
+        options.remove(.hideDock)
+        options.insert([.fullScreen, .autoHideDock, .autoHideMenuBar, .autoHideToolbar])
+        return options
+    }
+
+    internal func installWindowDelegateProxyIfNeeded(on targetWindow: NSWindow? = nil) {
+        guard let win = targetWindow ?? window else { return }
+        if let existingProxy = windowDelegateProxy, win.delegate === existingProxy {
+            attachedWindow = win
+            return
+        }
+        let currentDelegate = win.delegate
+        let underlying: (any NSWindowDelegate)?
+        if let otherProxy = currentDelegate as? DisplayWindowDelegateProxy {
+            underlying = otherProxy.forwardedDelegate
+        } else {
+            underlying = currentDelegate
+        }
+        let proxy = DisplayWindowDelegateProxy(metalView: self, forwardedDelegate: underlying)
+        windowDelegateProxy = proxy
+        attachedWindow = win
+        win.delegate = proxy
+    }
+
+    private func detachWindowDelegateProxy() {
+        if let prevWin = attachedWindow,
+           let proxy = windowDelegateProxy,
+           prevWin.delegate === proxy
+        {
+            prevWin.delegate = proxy.forwardedDelegate
+        }
+        windowDelegateProxy = nil
+        attachedWindow = nil
+    }
+
+    internal func evaluateWindowShouldClose() -> Bool {
+        guard let handler = onWindowShouldClose else {
+            return true
+        }
+        restoreHostCursor()
+        releaseAllPressedKeys()
+        return handler()
+    }
+
+    internal func handleFullScreenTransitionFailed() {
+        inFullscreenTransition = false
+        let nowFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+        if isFullScreen != nowFullScreen {
+            isFullScreen = nowFullScreen
+            onFullScreenStateChanged?(nowFullScreen)
+        }
+        updateDrawableGeometry()
+        syncHostCursorForCurrentMouseLocation()
     }
 
     /// Configures genuine macOS Space Full Screen (`.fullScreenPrimary`) and restoration state on `win`.
@@ -2015,6 +2090,9 @@ public final class DisplayMetalView: NSView {
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         removeWindowObservers()
+        if attachedWindow !== window {
+            detachWindowDelegateProxy()
+        }
         guard let win = window else {
             restoreHostCursor()
             renderer.setPaused(true)
@@ -2022,6 +2100,7 @@ public final class DisplayMetalView: NSView {
         }
 
         configureNativeFullScreenBehavior(on: win)
+        installWindowDelegateProxyIfNeeded(on: win)
         let nowFullScreen = win.styleMask.contains(.fullScreen)
         if isFullScreen != nowFullScreen {
             isFullScreen = nowFullScreen
@@ -2035,6 +2114,7 @@ public final class DisplayMetalView: NSView {
         let center = NotificationCenter.default
         let names: [(Notification.Name, Any?, @MainActor @Sendable (DisplayMetalView) -> Void)] = [
             (NSWindow.didBecomeKeyNotification, win, {
+                $0.installWindowDelegateProxyIfNeeded()
                 $0.claimResponderFocus()
                 $0.refreshHostDisplayCapabilities()
                 $0.window?.invalidateCursorRects(for: $0)
@@ -2100,6 +2180,7 @@ public final class DisplayMetalView: NSView {
             guard let self else { return }
             if let win = self.window {
                 self.configureNativeFullScreenBehavior(on: win)
+                self.installWindowDelegateProxyIfNeeded(on: win)
             }
             self.applyInitialWindowSizeIfNeeded()
             self.updateDrawableGeometry()
@@ -2109,6 +2190,7 @@ public final class DisplayMetalView: NSView {
             guard let self else { return }
             if let win = self.window {
                 self.configureNativeFullScreenBehavior(on: win)
+                self.installWindowDelegateProxyIfNeeded(on: win)
             }
             if !self.rememberWindowState || self.restoredWindowFrame == nil,
                let requested = self.desiredInitialContentSize,
@@ -2227,7 +2309,10 @@ public final class DisplayMetalView: NSView {
     private func endFullScreenEnter() {
         inFullscreenTransition = false
         isFullScreen = true
+        suppressAutoResizeUntil = .distantPast
         onFullScreenStateChanged?(true)
+        window?.layoutIfNeeded()
+        layoutSubtreeIfNeeded()
         updateDrawableGeometry()
         updateTrackingAreas()
         window?.invalidateCursorRects(for: self)
@@ -2248,6 +2333,7 @@ public final class DisplayMetalView: NSView {
     private func endFullScreenExit() {
         inFullscreenTransition = false
         isFullScreen = false
+        suppressAutoResizeUntil = .distantPast
         onFullScreenStateChanged?(false)
         if let win = window, let saved = preFullScreenWindowFrame, !win.styleMask.contains(.fullScreen) {
             let cur = win.frame
@@ -2255,6 +2341,8 @@ public final class DisplayMetalView: NSView {
                 win.setFrame(saved, display: true)
             }
         }
+        window?.layoutIfNeeded()
+        layoutSubtreeIfNeeded()
         updateDrawableGeometry()
         updateTrackingAreas()
         window?.invalidateCursorRects(for: self)
@@ -2777,9 +2865,64 @@ public final class DisplayMetalView: NSView {
         }
     }
 
+    /// Maps safe core Mac Command editing shortcuts (`⌘C/V/X/A/Z/⌘⇧Z/S/F`) to Linux `KEY_*` codes
+    /// when `enabled` is `true`, `.command` is pressed, and neither `.control` nor `.option` is held.
+    /// Never matches system, window, or VM shortcuts (`⌘Q`, `⌘W`, `⌘,`, `⌘H`, `⌘M`, `⌘R`, `⌘.`,
+    /// `⌘⇧D`, `⌘⇧I`, `⌘⌃F`, `⌘⌥P`).
+    nonisolated public static func mappedControlKeyCodeForCommandShortcut(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        enabled: Bool
+    ) -> UInt16? {
+        guard enabled else { return nil }
+        let mods = modifiers.intersection([.command, .control, .option])
+        guard mods == .command else { return nil }
+        switch keyCode {
+        case 0x08: return 46 // C -> KEY_C
+        case 0x09: return 47 // V -> KEY_V
+        case 0x07: return 45 // X -> KEY_X
+        case 0x00: return 30 // A -> KEY_A
+        case 0x06: return 44 // Z -> KEY_Z (⌘Z Undo & ⌘⇧Z Redo)
+        case 0x01: return 31 // S -> KEY_S
+        case 0x03: return 33 // F -> KEY_F
+        default: return nil
+        }
+    }
+
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
+        }
+        if event.type == .keyDown,
+           let targetLinuxCode = Self.mappedControlKeyCodeForCommandShortcut(
+               keyCode: event.keyCode,
+               modifiers: event.modifierFlags,
+               enabled: mapMacEditShortcuts
+           )
+        {
+            var packets: [InputPacket] = []
+            // Release any held Command/Meta key on the guest first so HarmonyOS receives a clean
+            // Ctrl+[Shift]+<key> shortcut rather than Meta+Ctrl+<key>.
+            if pressedKeys.remove(125) != nil {
+                packets.append(contentsOf: InputEventBuilder.key(linuxCode: 125, pressed: false))
+            }
+            if pressedKeys.remove(126) != nil {
+                packets.append(contentsOf: InputEventBuilder.key(linuxCode: 126, pressed: false))
+            }
+            let includeShift = event.modifierFlags.contains(.shift)
+            packets.append(contentsOf: InputEventBuilder.key(linuxCode: 29, pressed: true)) // KEY_LEFTCTRL down
+            if includeShift {
+                packets.append(contentsOf: InputEventBuilder.key(linuxCode: 42, pressed: true)) // KEY_LEFTSHIFT down
+            }
+            packets.append(contentsOf: InputEventBuilder.key(linuxCode: targetLinuxCode, pressed: true))
+            packets.append(contentsOf: InputEventBuilder.key(linuxCode: targetLinuxCode, pressed: false))
+            if includeShift {
+                packets.append(contentsOf: InputEventBuilder.key(linuxCode: 42, pressed: false)) // KEY_LEFTSHIFT up
+                pressedKeys.remove(42)
+            }
+            packets.append(contentsOf: InputEventBuilder.key(linuxCode: 29, pressed: false)) // KEY_LEFTCTRL up
+            onInputPackets?(packets)
+            return true
         }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         if mods.contains(.control) && !mods.contains(.command) {
@@ -3007,6 +3150,7 @@ public final class DisplayWindowController: NSWindowController, NSWindowDelegate
         )
         window.title = title
         window.minSize = NSSize(width: 800, height: 500)
+        window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.collectionBehavior = [.fullScreenPrimary]
         window.contentView = view
@@ -3015,6 +3159,7 @@ public final class DisplayWindowController: NSWindowController, NSWindowDelegate
         self.metalView = view
         super.init(window: window)
         window.delegate = self
+        view.installWindowDelegateProxyIfNeeded(on: window)
     }
 
     @available(*, unavailable)
@@ -3030,10 +3175,199 @@ public final class DisplayWindowController: NSWindowController, NSWindowDelegate
         metalView.present(texture: texture, forceOpaqueAlpha: forceOpaqueAlpha)
     }
 
+    public func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        DisplayMetalView.fullScreenPresentationOptions(for: proposedOptions)
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        metalView.evaluateWindowShouldClose()
+    }
+
     public func windowWillClose(_ notification: Notification) {
         metalView.releaseAllPressedKeys()
         metalView.stopDisplayLink()
         onWindowWillClose?()
+    }
+}
+
+private final class WeakNSWindowDelegateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var _object: (any NSWindowDelegate)?
+
+    var object: (any NSWindowDelegate)? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return _object
+        }
+        set {
+            lock.lock()
+            _object = newValue
+            lock.unlock()
+        }
+    }
+}
+
+/// Safe no-op fallback target for `DisplayWindowDelegateProxy` if `forwardedDelegate` deallocates
+/// after `NSWindow.setDelegate(_:)` has already registered notification observers or cached
+/// `responds(to:)` bitmasks, preventing `NSInvalidArgumentException` unrecognized-selector crashes.
+@MainActor
+private final class NullWindowNotificationSink: NSObject, NSWindowDelegate {
+    nonisolated override init() {
+        super.init()
+    }
+
+    func windowDidResize(_ notification: Notification) {}
+    func windowDidExpose(_ notification: Notification) {}
+    func windowWillMove(_ notification: Notification) {}
+    func windowDidMove(_ notification: Notification) {}
+    func windowDidBecomeKey(_ notification: Notification) {}
+    func windowDidResignKey(_ notification: Notification) {}
+    func windowDidBecomeMain(_ notification: Notification) {}
+    func windowDidResignMain(_ notification: Notification) {}
+    func windowWillClose(_ notification: Notification) {}
+    func windowWillMiniaturize(_ notification: Notification) {}
+    func windowDidMiniaturize(_ notification: Notification) {}
+    func windowDidDeminiaturize(_ notification: Notification) {}
+    func windowDidUpdate(_ notification: Notification) {}
+    func windowDidChangeScreen(_ notification: Notification) {}
+    func windowDidChangeScreenProfile(_ notification: Notification) {}
+    func windowDidChangeBackingProperties(_ notification: Notification) {}
+    func windowWillBeginSheet(_ notification: Notification) {}
+    func windowDidEndSheet(_ notification: Notification) {}
+    func windowWillStartLiveResize(_ notification: Notification) {}
+    func windowDidEndLiveResize(_ notification: Notification) {}
+    func windowWillEnterFullScreen(_ notification: Notification) {}
+    func windowDidEnterFullScreen(_ notification: Notification) {}
+    func windowWillExitFullScreen(_ notification: Notification) {}
+    func windowDidExitFullScreen(_ notification: Notification) {}
+    func windowWillEnterVersionBrowser(_ notification: Notification) {}
+    func windowDidEnterVersionBrowser(_ notification: Notification) {}
+    func windowWillExitVersionBrowser(_ notification: Notification) {}
+    func windowDidExitVersionBrowser(_ notification: Notification) {}
+    func windowDidChangeOcclusionState(_ notification: Notification) {}
+    func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {}
+    func window(_ window: NSWindow, didDecodeRestorableState state: NSCoder) {}
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize { frameSize }
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect { newFrame }
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { true }
+    func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? { nil }
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { nil }
+    func window(_ window: NSWindow, willPositionSheet sheet: NSWindow, using rect: NSRect) -> NSRect { rect }
+    func window(_ window: NSWindow, shouldPopUpDocumentPathMenu menu: NSMenu) -> Bool { true }
+    func window(_ window: NSWindow, shouldDragDocumentWith event: NSEvent, from dragImageLocation: NSPoint, with pasteboard: NSPasteboard) -> Bool { true }
+    func window(_ window: NSWindow, willUseFullScreenContentSize proposedSize: NSSize) -> NSSize { proposedSize }
+    func window(_ window: NSWindow, willResizeForVersionBrowserWithMaxPreferredSize maxPreferredFrameSize: NSSize, maxAllowedSize: NSSize) -> NSSize { maxPreferredFrameSize }
+    func customWindowsToEnterFullScreen(for window: NSWindow) -> [NSWindow]? { nil }
+    func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? { nil }
+    func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? { nil }
+}
+
+/// Transparent `NSWindowDelegate` forwarding proxy installed by `DisplayMetalView` so full-screen
+/// auto-hiding toolbar options and `onWindowShouldClose` work identically in SwiftUI `WindowGroup`
+/// and standalone AppKit windows without replacing or breaking SwiftUI's own window delegate.
+@MainActor
+private final class DisplayWindowDelegateProxy: NSObject, NSWindowDelegate {
+    weak var metalView: DisplayMetalView?
+    private let forwardedBox = WeakNSWindowDelegateBox()
+    nonisolated private let nullNotificationSink = NullWindowNotificationSink()
+
+    var forwardedDelegate: (any NSWindowDelegate)? {
+        get { forwardedBox.object }
+        set {
+            if let newValue, (newValue as AnyObject) === self {
+                return
+            }
+            forwardedBox.object = newValue
+        }
+    }
+
+    init(metalView: DisplayMetalView, forwardedDelegate: (any NSWindowDelegate)?) {
+        self.metalView = metalView
+        super.init()
+        self.forwardedDelegate = forwardedDelegate
+    }
+
+    nonisolated override func responds(to aSelector: Selector!) -> Bool {
+        guard let aSelector else { return false }
+        if super.responds(to: aSelector) {
+            return true
+        }
+        if let target = forwardedBox.object, (target as AnyObject) !== self {
+            return target.responds(to: aSelector)
+        }
+        return false
+    }
+
+    nonisolated override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        guard let aSelector else { return super.forwardingTarget(for: aSelector) }
+        if let target = forwardedBox.object {
+            if (target as AnyObject) !== self, target.responds(to: aSelector) {
+                return target
+            }
+            return super.forwardingTarget(for: aSelector)
+        }
+        if nullNotificationSink.responds(to: aSelector) {
+            return nullNotificationSink
+        }
+        return super.forwardingTarget(for: aSelector)
+    }
+
+    nonisolated override func conforms(to aProtocol: Protocol) -> Bool {
+        if super.conforms(to: aProtocol) {
+            return true
+        }
+        if let target = forwardedBox.object, (target as AnyObject) !== self {
+            return target.conforms(to: aProtocol)
+        }
+        return false
+    }
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        let base: NSApplication.PresentationOptions
+        if let forwarded = forwardedDelegate,
+           (forwarded as AnyObject) !== self,
+           !(forwarded is DisplayWindowController),
+           let custom = forwarded.window?(window, willUseFullScreenPresentationOptions: proposedOptions)
+        {
+            base = custom
+        } else {
+            base = proposedOptions
+        }
+        return DisplayMetalView.fullScreenPresentationOptions(for: base)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let metalView, !metalView.evaluateWindowShouldClose() {
+            return false
+        }
+        if let forwarded = forwardedDelegate,
+           (forwarded as AnyObject) !== self,
+           !(forwarded is DisplayWindowController),
+           let allow = forwarded.windowShouldClose?(sender)
+        {
+            return allow
+        }
+        return true
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        metalView?.handleFullScreenTransitionFailed()
+        if let forwarded = forwardedDelegate, (forwarded as AnyObject) !== self {
+            forwarded.windowDidFailToEnterFullScreen?(window)
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        metalView?.handleFullScreenTransitionFailed()
+        if let forwarded = forwardedDelegate, (forwarded as AnyObject) !== self {
+            forwarded.windowDidFailToExitFullScreen?(window)
+        }
     }
 }
 
