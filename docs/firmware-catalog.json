@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "id": "matebook-7.0.0.105",
+      "name": "MateBook Pro",
+      "model": "HAD-W24",
+      "version": "7.0.0.105 SP10",
+      "versionCode": "20700105",
+      "url": "https://update.dbankcdn.com/download/data/pub_13/HWHOTA_hota_900_9/b3/v3/1T3Rl5lJSrmu4ysms3HOZw/full/update_full_base.zip",
+      "expectedBytes": 11960779168,
+      "releaseNotes": "HarmonyOS 7 PC (MateBook Pro HAD-W24, 7.0.0.105 SP10)"
+    }
+  ]
+}

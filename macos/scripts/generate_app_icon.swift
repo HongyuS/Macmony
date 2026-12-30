@@ -1,17 +1,29 @@
 #!/usr/bin/env swift
-// Generates Macmony's native macOS 27 Liquid Glass AppIcon.icns reproducibly
-// using CoreGraphics and AppKit (no external artwork or copyrighted assets).
+// Generates Macmony's minimalist macOS 27 AppIcon.icns reproducibly using
+// CoreGraphics and ImageIO (zero external artwork or copyrighted assets).
+//
+// Design:
+//   - Standard Apple continuous-corner squircle (824x824 centered in 1024x1024)
+//     with soft neutral Dock drop shadow and whisper-thin specular edge rim.
+//   - Calm obsidian-graphite substrate (#0F1117 -> #080A0F).
+//   - Crisp silver-white geometric ring rising above a clean horizontal horizon
+//     bar with a restrained cool-blue atmospheric underglow (#3B82F6 / #60A5FA).
 //
 // Usage:
-//   swift macos/scripts/generate_app_icon.swift [--out path/to/AppIcon.icns] [--preview path/to/preview.png]
+//   swift macos/scripts/generate_app_icon.swift \
+//     [--out path/to/AppIcon.icns] \
+//     [--preview path/to/preview.png] \
+//     [--contact-sheet path/to/contact-sheet.png]
 
-import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 struct CLIOptions {
     var outputPath: String
     var previewPath: String?
+    var contactSheetPath: String?
 }
 
 func parseArgs() -> CLIOptions {
@@ -21,36 +33,42 @@ func parseArgs() -> CLIOptions {
         .appendingPathComponent("Sources/MacmonyApp/Resources/AppIcon.icns")
         .path
     var previewPath: String?
+    var contactSheetPath: String?
 
     var i = 1
     let args = CommandLine.arguments
     while i < args.count {
         switch args[i] {
         case "--out", "-o":
-            if i + 1 < args.count {
-                outPath = args[i + 1]
-                i += 2
-            } else {
+            guard i + 1 < args.count else {
                 fputs("Missing value for \(args[i])\n", stderr)
                 exit(2)
             }
+            outPath = args[i + 1]
+            i += 2
         case "--preview":
-            if i + 1 < args.count {
-                previewPath = args[i + 1]
-                i += 2
-            } else {
+            guard i + 1 < args.count else {
                 fputs("Missing value for \(args[i])\n", stderr)
                 exit(2)
             }
+            previewPath = args[i + 1]
+            i += 2
+        case "--contact-sheet":
+            guard i + 1 < args.count else {
+                fputs("Missing value for \(args[i])\n", stderr)
+                exit(2)
+            }
+            contactSheetPath = args[i + 1]
+            i += 2
         case "-h", "--help":
-            print("Usage: generate_app_icon.swift [--out path/to/AppIcon.icns] [--preview path/to/preview.png]")
+            print("Usage: generate_app_icon.swift [--out path/to/AppIcon.icns] [--preview path/to/preview.png] [--contact-sheet path/to/sheet.png]")
             exit(0)
         default:
             fputs("Unknown argument: \(args[i])\n", stderr)
             exit(2)
         }
     }
-    return CLIOptions(outputPath: outPath, previewPath: previewPath)
+    return CLIOptions(outputPath: outPath, previewPath: previewPath, contactSheetPath: contactSheetPath)
 }
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -59,11 +77,47 @@ func color(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGCo
     CGColor(colorSpace: srgb, components: [r, g, b, a])!
 }
 
+func makeBitmapContext(width: Int, height: Int) -> CGContext {
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: srgb,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        fputs("Failed to allocate sRGB bitmap context for \(width)x\(height)\n", stderr)
+        exit(1)
+    }
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.interpolationQuality = .high
+    return ctx
+}
+
+func encodePNG(_ image: CGImage) -> Data {
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(
+        data,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else {
+        fputs("Failed to create PNG encoder\n", stderr)
+        exit(1)
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        fputs("Failed to finalize PNG encoding\n", stderr)
+        exit(1)
+    }
+    return data as Data
+}
+
 /// Builds an authentic macOS continuous-corner squircle (flat edges with smooth
 /// G2 continuous corner transitions matching Apple's macOS icon silhouette).
 func macOSIconSquirclePath(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
-    // Apple's continuous rounded rectangle uses a ~1.528665 corner span multiplier
-    // with three cubic Bezier segments per corner (exact Sketch/Apple HIG coefficients).
     let maxR = min(rect.width, rect.height) * 0.5
     let radius = min(r, maxR)
     let p = min(radius * 1.52866483, maxR)
@@ -73,7 +127,7 @@ func macOSIconSquirclePath(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
     let minY = rect.minY
     let maxY = rect.maxY
 
-    // Normalized control offsets along corner span (derived from Apple continuous curve).
+    // Normalized cubic Bezier offsets derived from Apple's continuous rounded-rect curve.
     let a = radius * 1.08849323
     let b = radius * 0.86840686
     let c = radius * 0.66993427
@@ -82,7 +136,6 @@ func macOSIconSquirclePath(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
     let f = radius * 0.07491176
 
     let path = CGMutablePath()
-    // Start on top edge after top-left corner, trace clockwise (y-up CoreGraphics coords).
     path.move(to: CGPoint(x: minX + p, y: maxY))
 
     // Top edge -> Top-right corner
@@ -161,351 +214,239 @@ func macOSIconSquirclePath(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
     return path
 }
 
-/// Builds a clean, non-self-intersecting rounded ribbon outline from ordered waypoints.
-func cleanRibbonPath(points: [CGPoint], width: CGFloat) -> CGPath {
-    let line = CGMutablePath()
-    guard let first = points.first else { return line }
-    line.move(to: first)
-    for pt in points.dropFirst() {
-        line.addLine(to: pt)
-    }
-    let rawOutline = line.copy(
-        strokingWithWidth: width,
-        lineCap: .round,
-        lineJoin: .round,
-        miterLimit: 4.0
-    )
-    // Normalize using non-zero winding rule to eliminate internal self-intersection seams.
-    return rawOutline.normalized(using: .winding)
-}
-
-func renderIcon(pixelSize: Int) -> Data {
-    let width = pixelSize
-    let height = pixelSize
-    guard let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: width,
-        pixelsHigh: height,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .calibratedRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    ), let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
-        fputs("Failed to allocate bitmap context for size \(pixelSize)\n", stderr)
-        exit(1)
-    }
-
-    let ctx = nsCtx.cgContext
-    ctx.setAllowsAntialiasing(true)
-    ctx.setShouldAntialias(true)
-    ctx.interpolationQuality = .high
+func renderIconImage(pixelSize: Int) -> CGImage {
+    let ctx = makeBitmapContext(width: pixelSize, height: pixelSize)
 
     // Canonical 1024x1024 macOS icon coordinate grid (origin bottom-left).
     let scale = CGFloat(pixelSize) / 1024.0
     ctx.scaleBy(x: scale, y: scale)
     ctx.clear(CGRect(x: 0, y: 0, width: 1024, height: 1024))
 
-    // Standard macOS icon body: 824x824 centered inside 1024x1024 with continuous radius 185.4.
+    // Standard Apple macOS icon silhouette: 824x824 centered inside 1024x1024 (~10% margin).
     let bodyRect = CGRect(x: 100, y: 100, width: 824, height: 824)
     let outerSquircle = macOSIconSquirclePath(in: bodyRect, cornerRadius: 185.4)
 
-    // 1. Soft Dock drop shadow behind the squircle.
+    // 1. Soft, neutral macOS Dock drop shadow behind the squircle.
     ctx.saveGState()
     ctx.setShadow(
-        offset: CGSize(width: 0, height: -16 * scale),
-        blur: 30 * scale,
-        color: color(0.02, 0.04, 0.14, 0.40)
+        offset: CGSize(width: 0, height: -14 * scale),
+        blur: 28 * scale,
+        color: color(0.0, 0.0, 0.0, 0.36)
     )
     ctx.addPath(outerSquircle)
-    ctx.setFillColor(color(0.04, 0.09, 0.22, 1.0))
+    ctx.setFillColor(color(0.031, 0.039, 0.059, 1.0)) // #080A0F
     ctx.fillPath()
     ctx.restoreGState()
 
-    // 2. Clip inside the squircle for layered Liquid Glass surfaces.
+    // 2. Clip inside the outer squircle.
     ctx.saveGState()
     ctx.addPath(outerSquircle)
     ctx.clip()
 
-    // 2a. Deep obsidian-cobalt-sapphire substrate gradient.
+    // 2a. Deep, calm obsidian-graphite substrate (#0F1117 top -> #080A0F bottom).
     let bgGrad = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(0.032, 0.068, 0.175, 1.0), // midnight obsidian-navy (bottom-left)
-            color(0.058, 0.145, 0.365, 1.0), // deep cobalt (center)
-            color(0.095, 0.265, 0.590, 1.0), // luminous sapphire (top-right)
+            color(0.0588, 0.0667, 0.0902, 1.0), // #0F1117
+            color(0.0431, 0.0510, 0.0745, 1.0), // #0B0D13
+            color(0.0314, 0.0392, 0.0588, 1.0), // #080A0F
         ] as CFArray,
-        locations: [0.0, 0.50, 1.0]
+        locations: [0.0, 0.52, 1.0]
     )!
     ctx.drawLinearGradient(
         bgGrad,
-        start: CGPoint(x: 110, y: 110),
-        end: CGPoint(x: 910, y: 920),
+        start: CGPoint(x: 512, y: 924),
+        end: CGPoint(x: 512, y: 100),
         options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
     )
 
-    // 2b. Liquid Glass ambient cyan refraction (upper-left) & indigo-violet glow (lower-right).
-    let cyanGlow = CGGradient(
+    // 2b. Barely-there overhead studio ambient lift for tactile dark-metal depth.
+    let topLift = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(0.20, 0.80, 1.00, 0.48),
-            color(0.14, 0.56, 0.96, 0.18),
-            color(0.08, 0.30, 0.78, 0.0),
+            color(0.88, 0.92, 1.00, 0.045),
+            color(0.80, 0.88, 1.00, 0.000),
         ] as CFArray,
-        locations: [0.0, 0.46, 1.0]
+        locations: [0.0, 1.0]
     )!
+    ctx.saveGState()
+    ctx.translateBy(x: 512, y: 910)
+    ctx.scaleBy(x: 1.38, y: 0.68)
     ctx.drawRadialGradient(
-        cyanGlow,
-        startCenter: CGPoint(x: 255, y: 800),
+        topLift,
+        startCenter: .zero,
         startRadius: 0,
-        endCenter: CGPoint(x: 295, y: 745),
-        endRadius: 560,
+        endCenter: .zero,
+        endRadius: 430,
         options: []
     )
+    ctx.restoreGState()
 
-    let violetGlow = CGGradient(
+    // 2c. Restrained cool-blue atmospheric horizon underglow beneath the lower arc.
+    let wideHorizonGlow = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(0.54, 0.34, 0.98, 0.44),
-            color(0.36, 0.22, 0.86, 0.16),
-            color(0.18, 0.12, 0.54, 0.0),
+            color(0.2314, 0.5098, 0.9647, 0.16),  // #3B82F6 restrained mist
+            color(0.2314, 0.5098, 0.9647, 0.055),
+            color(0.1451, 0.3882, 0.9216, 0.00),
         ] as CFArray,
         locations: [0.0, 0.48, 1.0]
     )!
+    ctx.saveGState()
+    ctx.translateBy(x: 512, y: 316)
+    ctx.scaleBy(x: 1.60, y: 0.66)
     ctx.drawRadialGradient(
-        violetGlow,
-        startCenter: CGPoint(x: 800, y: 225),
+        wideHorizonGlow,
+        startCenter: .zero,
         startRadius: 0,
-        endCenter: CGPoint(x: 745, y: 280),
-        endRadius: 520,
-        options: []
-    )
-
-    // 2c. Subtle translucent inner glass pane (macOS 27 Liquid Glass depth layer).
-    let innerTileRect = CGRect(x: 158, y: 158, width: 708, height: 708)
-    let innerTile = macOSIconSquirclePath(in: innerTileRect, cornerRadius: 152.0)
-    ctx.saveGState()
-    ctx.addPath(innerTile)
-    ctx.clip()
-    let tileFill = CGGradient(
-        colorsSpace: srgb,
-        colors: [
-            color(1.0, 1.0, 1.0, 0.12),
-            color(0.76, 0.90, 1.0, 0.04),
-            color(0.03, 0.08, 0.22, 0.20),
-        ] as CFArray,
-        locations: [0.0, 0.52, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        tileFill,
-        start: CGPoint(x: 512, y: 866),
-        end: CGPoint(x: 512, y: 158),
+        endCenter: .zero,
+        endRadius: 270,
         options: []
     )
     ctx.restoreGState()
 
-    // Soft glass hairline bevel around the inner pane.
-    ctx.saveGState()
-    ctx.addPath(innerTile)
-    ctx.setLineWidth(2.5)
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    let tileRimGrad = CGGradient(
+    let tightHorizonGlow = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(1.0, 1.0, 1.0, 0.34),
-            color(0.75, 0.90, 1.0, 0.12),
-            color(0.55, 0.65, 1.0, 0.18),
-        ] as CFArray,
-        locations: [0.0, 0.55, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        tileRimGrad,
-        start: CGPoint(x: 512, y: 866),
-        end: CGPoint(x: 512, y: 158),
-        options: []
-    )
-    ctx.restoreGState()
-
-    // 2d. Soft luminous center aura behind the emblem.
-    let centerHalo = CGGradient(
-        colorsSpace: srgb,
-        colors: [
-            color(0.38, 0.84, 1.0, 0.28),
-            color(0.30, 0.54, 0.98, 0.10),
-            color(0.14, 0.22, 0.66, 0.0),
-        ] as CFArray,
-        locations: [0.0, 0.52, 1.0]
-    )!
-    ctx.drawRadialGradient(
-        centerHalo,
-        startCenter: CGPoint(x: 512, y: 500),
-        startRadius: 0,
-        endCenter: CGPoint(x: 512, y: 500),
-        endRadius: 340,
-        options: []
-    )
-
-    // 3. Sculptural Interlocking Crystalline "M" Emblem
-    //    Two clean normalized glass ribbons bridging cleanly at the center valley.
-    let strokeW: CGFloat = 98.0
-    let leftBase = CGPoint(x: 292, y: 318)
-    let leftTop = CGPoint(x: 292, y: 702)
-    let centerValley = CGPoint(x: 512, y: 468)
-    let rightTop = CGPoint(x: 732, y: 702)
-    let rightBase = CGPoint(x: 732, y: 318)
-
-    let rightRibbon = cleanRibbonPath(points: [centerValley, rightTop, rightBase], width: strokeW)
-    let leftRibbon = cleanRibbonPath(points: [leftBase, leftTop, centerValley], width: strokeW)
-
-    // 3a. Right wing (periwinkle-pearl glass ribbon).
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -18 * scale),
-        blur: 30 * scale,
-        color: color(0.02, 0.05, 0.18, 0.50)
-    )
-    ctx.addPath(rightRibbon)
-    ctx.setFillColor(color(0.75, 0.80, 1.0, 1.0))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(rightRibbon)
-    ctx.clip()
-    let rightGrad = CGGradient(
-        colorsSpace: srgb,
-        colors: [
-            color(0.96, 0.97, 1.0, 0.99), // crisp pearl top
-            color(0.76, 0.80, 1.0, 0.97), // cool periwinkle mid
-            color(0.56, 0.54, 0.99, 0.98), // luminous indigo-violet base
+            color(0.3765, 0.6471, 0.9804, 0.21),  // #60A5FA soft horizon core
+            color(0.2314, 0.5098, 0.9647, 0.065),
+            color(0.2314, 0.5098, 0.9647, 0.00),
         ] as CFArray,
         locations: [0.0, 0.50, 1.0]
     )!
-    ctx.drawLinearGradient(
-        rightGrad,
-        start: CGPoint(x: 700, y: 752),
-        end: CGPoint(x: 640, y: 268),
-        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-    )
-    // Inner top-lit specular sheen along right ribbon silhouette.
-    ctx.addPath(rightRibbon)
-    ctx.setLineWidth(6.0)
-    ctx.setStrokeColor(color(1.0, 1.0, 1.0, 0.45))
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    // 3b. Left wing (crystalline cyan-white glass ribbon overlapping cleanly over the center joint).
     ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 10 * scale, height: -18 * scale),
-        blur: 30 * scale,
-        color: color(0.02, 0.06, 0.22, 0.56)
-    )
-    ctx.addPath(leftRibbon)
-    ctx.setFillColor(color(0.88, 0.98, 1.0, 1.0))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(leftRibbon)
-    ctx.clip()
-    let leftGrad = CGGradient(
-        colorsSpace: srgb,
-        colors: [
-            color(1.0, 1.0, 1.0, 1.0),     // crystalline white top
-            color(0.74, 0.95, 1.0, 0.99),  // glacial cyan mid
-            color(0.28, 0.78, 1.0, 0.99),  // vivid sky-cyan base
-        ] as CFArray,
-        locations: [0.0, 0.48, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        leftGrad,
-        start: CGPoint(x: 300, y: 752),
-        end: CGPoint(x: 420, y: 268),
-        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-    )
-    // Inner specular highlight along left ribbon silhouette.
-    ctx.addPath(leftRibbon)
-    ctx.setLineWidth(7.0)
-    ctx.setStrokeColor(color(1.0, 1.0, 1.0, 0.65))
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    // 3c. Luminous jewel accent dot centered beneath the valley for balanced symmetry.
-    let accentRect = CGRect(x: 484, y: 296, width: 56, height: 56)
-    let accentPath = CGPath(ellipseIn: accentRect, transform: nil)
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -6 * scale),
-        blur: 20 * scale,
-        color: color(0.32, 0.84, 1.0, 0.65)
-    )
-    ctx.addPath(accentPath)
-    ctx.setFillColor(color(0.65, 0.92, 1.0, 1.0))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(accentPath)
-    ctx.clip()
-    let accentGrad = CGGradient(
-        colorsSpace: srgb,
-        colors: [
-            color(1.0, 1.0, 1.0, 1.0),
-            color(0.45, 0.88, 1.0, 0.98),
-            color(0.55, 0.58, 0.99, 0.96),
-        ] as CFArray,
-        locations: [0.0, 0.52, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        accentGrad,
-        start: CGPoint(x: 492, y: 352),
-        end: CGPoint(x: 534, y: 296),
+    ctx.translateBy(x: 512, y: 300)
+    ctx.scaleBy(x: 1.65, y: 0.42)
+    ctx.drawRadialGradient(
+        tightHorizonGlow,
+        startCenter: .zero,
+        startRadius: 0,
+        endCenter: .zero,
+        endRadius: 175,
         options: []
     )
     ctx.restoreGState()
 
-    // 4. Liquid Glass upper meniscus reflection sweep.
+    // 3. Optically balanced geometric ring ("O") rising above the horizon.
+    // Subtle micro-size optical tuning preserves stroke crispness & gap at 16px and 32px.
+    let ringCenterY: CGFloat = pixelSize <= 16 ? 574.0 : (pixelSize <= 32 ? 566.0 : 558.0)
+    let ringCenter = CGPoint(x: 512.0, y: ringCenterY)
+    let ringRadius: CGFloat = 170.0
+    let ringStroke: CGFloat = pixelSize <= 16 ? 80.0 : (pixelSize <= 32 ? 70.0 : 64.0)
+
+    let ringCircle = CGMutablePath()
+    ringCircle.addArc(
+        center: ringCenter,
+        radius: ringRadius,
+        startAngle: 0,
+        endAngle: .pi * 2,
+        clockwise: false
+    )
+    let ringPath = ringCircle.copy(
+        strokingWithWidth: ringStroke,
+        lineCap: .butt,
+        lineJoin: .round,
+        miterLimit: 4.0
+    )
+
+    // Subtle elevation shadow separating the ring cleanly from the obsidian field.
     ctx.saveGState()
-    let glossRect = CGRect(x: 24, y: 548, width: 976, height: 496)
-    ctx.addEllipse(in: glossRect)
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -8 * scale),
+        blur: 18 * scale,
+        color: color(0.0, 0.0, 0.0, 0.52)
+    )
+    ctx.addPath(ringPath)
+    ctx.setFillColor(color(0.95, 0.97, 1.0, 1.0))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Crisp silver-white sculptural vertical sheen on the ring.
+    ctx.saveGState()
+    ctx.addPath(ringPath)
     ctx.clip()
-    let glossGrad = CGGradient(
+    let ringGrad = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(1.0, 1.0, 1.0, 0.16),
-            color(0.85, 0.95, 1.0, 0.04),
-            color(1.0, 1.0, 1.0, 0.0),
+            color(1.000, 1.000, 1.000, 1.0), // pure white crown
+            color(0.956, 0.968, 0.986, 1.0), // clean silver mid
+            color(0.858, 0.898, 0.958, 1.0), // subtle cool-silver reflection at lower arc
         ] as CFArray,
-        locations: [0.0, 0.55, 1.0]
+        locations: [0.0, 0.58, 1.0]
     )!
     ctx.drawLinearGradient(
-        glossGrad,
-        start: CGPoint(x: 512, y: 924),
-        end: CGPoint(x: 512, y: 556),
-        options: []
+        ringGrad,
+        start: CGPoint(x: 512, y: ringCenter.y + ringRadius + ringStroke * 0.5),
+        end: CGPoint(x: 512, y: ringCenter.y - ringRadius - ringStroke * 0.5),
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
     )
     ctx.restoreGState()
 
-    // 5. Outer Liquid Glass specular rim highlight inside the squircle edge.
-    let rimInsetRect = bodyRect.insetBy(dx: 3.0, dy: 3.0)
-    let rimPath = macOSIconSquirclePath(in: rimInsetRect, cornerRadius: 182.4)
+    // 4. Clean horizontal horizon bar beneath the lower arc.
+    let barWidth: CGFloat = 356.0
+    let barHeight: CGFloat = pixelSize <= 16 ? 56.0 : (pixelSize <= 32 ? 40.0 : 32.0)
+    let barCenterY: CGFloat = pixelSize <= 16 ? 276.0 : (pixelSize <= 32 ? 286.0 : 294.0)
+    let barRect = CGRect(
+        x: 512.0 - barWidth * 0.5,
+        y: barCenterY - barHeight * 0.5,
+        width: barWidth,
+        height: barHeight
+    )
+    let barPath = CGPath(
+        roundedRect: barRect,
+        cornerWidth: barHeight * 0.5,
+        cornerHeight: barHeight * 0.5,
+        transform: nil
+    )
+
+    ctx.saveGState()
+    ctx.setShadow(
+        offset: CGSize(width: 0, height: -5 * scale),
+        blur: 14 * scale,
+        color: color(0.0, 0.0, 0.0, 0.44)
+    )
+    ctx.addPath(barPath)
+    ctx.setFillColor(color(0.90, 0.94, 0.99, 1.0))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    ctx.saveGState()
+    ctx.addPath(barPath)
+    ctx.clip()
+    let barGrad = CGGradient(
+        colorsSpace: srgb,
+        colors: [
+            color(0.945, 0.964, 0.992, 1.0),
+            color(0.840, 0.888, 0.960, 1.0),
+        ] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawLinearGradient(
+        barGrad,
+        start: CGPoint(x: 512, y: barRect.maxY),
+        end: CGPoint(x: 512, y: barRect.minY),
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    )
+    ctx.restoreGState()
+
+    // 5. Whisper-thin specular rim hugging the outer squircle edge so the dark tile
+    //    stays crisp on both light and dark macOS wallpapers without double borders.
+    let rimStroke = max(2.4, 1.0 / scale)
+    let rimInset = bodyRect.insetBy(dx: rimStroke * 0.5, dy: rimStroke * 0.5)
+    let rimPath = macOSIconSquirclePath(in: rimInset, cornerRadius: 185.4 - rimStroke * 0.5)
     ctx.saveGState()
     ctx.addPath(rimPath)
-    ctx.setLineWidth(6.0)
+    ctx.setLineWidth(rimStroke)
     ctx.replacePathWithStrokedPath()
     ctx.clip()
     let rimGrad = CGGradient(
         colorsSpace: srgb,
         colors: [
-            color(1.0, 1.0, 1.0, 0.68),
-            color(0.68, 0.88, 1.0, 0.24),
-            color(0.48, 0.56, 0.98, 0.30),
+            color(1.00, 1.00, 1.00, 0.26), // delicate top-edge catchlight
+            color(0.84, 0.90, 0.98, 0.10), // subtle side definition
+            color(0.60, 0.72, 0.90, 0.11), // gentle bottom edge bounce
         ] as CFArray,
-        locations: [0.0, 0.5, 1.0]
+        locations: [0.0, 0.42, 1.0]
     )!
     ctx.drawLinearGradient(
         rimGrad,
@@ -517,11 +458,47 @@ func renderIcon(pixelSize: Int) -> Data {
 
     ctx.restoreGState() // end outer squircle clip
 
-    guard let png = rep.representation(using: .png, properties: [:]) else {
-        fputs("Failed to encode PNG for size \(pixelSize)\n", stderr)
+    guard let image = ctx.makeImage() else {
+        fputs("Failed to snapshot rendered icon for size \(pixelSize)\n", stderr)
         exit(1)
     }
-    return png
+    return image
+}
+
+func renderContactSheet() -> Data {
+    // 512px, 128px, 32px, and 16px side-by-side on both light and dark macOS desktop backdrops.
+    let width = 1040
+    let rowHeight = 600
+    let height = rowHeight * 2
+    let ctx = makeBitmapContext(width: width, height: height)
+
+    let img512 = renderIconImage(pixelSize: 512)
+    let img128 = renderIconImage(pixelSize: 128)
+    let img32 = renderIconImage(pixelSize: 32)
+    let img16 = renderIconImage(pixelSize: 16)
+
+    // Top row: Light macOS desktop backdrop (#ECEEF2)
+    ctx.setFillColor(color(0.925, 0.933, 0.949, 1.0))
+    ctx.fill(CGRect(x: 0, y: rowHeight, width: width, height: rowHeight))
+
+    // Bottom row: Dark macOS desktop backdrop (#14161B)
+    ctx.setFillColor(color(0.078, 0.086, 0.106, 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: rowHeight))
+
+    for row in [0, 1] {
+        let baseY = CGFloat(row * rowHeight)
+        let midY = baseY + CGFloat(rowHeight) * 0.5
+        ctx.draw(img512, in: CGRect(x: 52, y: midY - 256, width: 512, height: 512))
+        ctx.draw(img128, in: CGRect(x: 624, y: midY - 64, width: 128, height: 128))
+        ctx.draw(img32, in: CGRect(x: 816, y: midY - 16, width: 32, height: 32))
+        ctx.draw(img16, in: CGRect(x: 904, y: midY - 8, width: 16, height: 16))
+    }
+
+    guard let sheet = ctx.makeImage() else {
+        fputs("Failed to snapshot contact sheet\n", stderr)
+        exit(1)
+    }
+    return encodePNG(sheet)
 }
 
 let opts = parseArgs()
@@ -554,7 +531,8 @@ let specs: [(name: String, px: Int)] = [
 
 var previewData: Data?
 for spec in specs {
-    let data = renderIcon(pixelSize: spec.px)
+    let image = renderIconImage(pixelSize: spec.px)
+    let data = encodePNG(image)
     let dest = iconsetDir.appendingPathComponent(spec.name)
     do {
         try data.write(to: dest)
@@ -597,6 +575,17 @@ if let previewPath = opts.previewPath, let previewData {
         try previewData.write(to: previewURL)
     } catch {
         fputs("Failed to write preview PNG: \(error)\n", stderr)
+        exit(1)
+    }
+}
+
+if let contactSheetPath = opts.contactSheetPath {
+    do {
+        let sheetURL = URL(fileURLWithPath: contactSheetPath)
+        try fm.createDirectory(at: sheetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try renderContactSheet().write(to: sheetURL)
+    } catch {
+        fputs("Failed to write contact sheet PNG: \(error)\n", stderr)
         exit(1)
     }
 }
