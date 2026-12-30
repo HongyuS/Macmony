@@ -26,7 +26,12 @@ enum MacmonyVideoOp : uint16_t {
     MVID_OUT = 3u,
     MVID_FLUSH = 4u,
     MVID_CLOSE = 5u,
+    MVID_SET = 6u,
 };
+
+// Feature bit returned in MacmonyVideoReply.reserved for MVID_OPEN (encoder):
+// host can import virtio-gpu scanout MTLTextures directly via MVID_IN.reserved.
+static constexpr uint32_t kMacmonyVideoOpenFlagScanoutEncode = 1u;
 
 enum MacmonyVideoCodec : uint32_t {
     MVID_CODEC_H264 = 0u,
@@ -77,6 +82,18 @@ struct MacmonyVideoOpenReq {
     uint32_t height;
 };
 static_assert(sizeof(MacmonyVideoOpenReq) == 16, "MacmonyVideoOpenReq must be 16 bytes");
+
+struct MacmonyVideoSetReq {
+    uint32_t width;        // Coded width
+    uint32_t height;       // Coded height
+    uint32_t color;        // HarmonyOS pixel format (12/13/20/24/25/34/35/36)
+    uint32_t bitrate;      // Target average bitrate in bits/sec
+    uint32_t framerate;    // OMX Q16.16 framerate or integer fps (<= 240)
+    uint32_t gop;          // Keyframe interval in frames
+    uint32_t bitrate_mode; // 1=VBR, 2=CBR
+    uint32_t force_key;    // Non-zero to request an immediate IDR keyframe
+};
+static_assert(sizeof(MacmonyVideoSetReq) == 32, "MacmonyVideoSetReq must be 32 bytes");
 
 struct MacmonyVideoInReq {
     int64_t pts;

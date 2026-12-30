@@ -61,6 +61,9 @@ public struct VideoDecoderStats: Sendable, Equatable {
     public var directFramesDelivered: UInt64 = 0
     public var decodeErrors: UInt64 = 0
     public var hardwareAcceleratedSessions: UInt64 = 0
+    public var encoderSessions: UInt64 = 0
+    public var framesEncoded: UInt64 = 0
+    public var directScanoutFramesEncoded: UInt64 = 0
 
     // Opt-in latency & bandwidth profiling (enabled via MACMONY_FRAME_PROFILE=1
     // or VideoSocketService.profilingEnabled = true).
@@ -147,10 +150,12 @@ public final class VideoSession: @unchecked Sendable {
     private let directBlitHandler: DirectNV12BlitHandler?
     private let directYUVBlitHandler: DirectYUVBlitHandler?
     private let directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler?
+    private let directScanoutTextureProvider: DirectScanoutTextureProvider?
     private let onStatsEvent: (@Sendable (StatsEvent) -> Void)?
     private let onFinished: (@Sendable (VideoSession) -> Void)?
 
     private var decoder: VideoToolboxDecoder?
+    private var encoder: VideoToolboxEncoder?
     private var metalTextureCache: CVMetalTextureCache?
     private var countedHWAccel = false
     private let stateLock = NSLock()
@@ -160,9 +165,10 @@ public final class VideoSession: @unchecked Sendable {
     private var stopped = false
 
     public enum StatsEvent: Sendable {
-        case opened(VideoCodec)
+        case opened(VideoCodec, isEncoder: Bool)
         case hwAccelerated
         case packetIn(decoded: UInt64, errors: UInt64, decodeNs: UInt64, extractNs: UInt64, profiled: Bool)
+        case frameEncoded(directScanout: Bool)
         case frameDelivered(bytes: UInt64, sendNs: UInt64, extractNs: UInt64, profiled: Bool)
         case directFrameDelivered(blitNs: UInt64, sendNs: UInt64, profiled: Bool)
         case closed
@@ -174,6 +180,7 @@ public final class VideoSession: @unchecked Sendable {
         directBlitHandler: DirectNV12BlitHandler? = nil,
         directYUVBlitHandler: DirectYUVBlitHandler? = nil,
         directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil,
+        directScanoutTextureProvider: DirectScanoutTextureProvider? = nil,
         onStatsEvent: (@Sendable (StatsEvent) -> Void)? = nil,
         onFinished: (@Sendable (VideoSession) -> Void)? = nil
     ) {
@@ -185,6 +192,7 @@ public final class VideoSession: @unchecked Sendable {
         self.directBlitHandler = directBlitHandler
         self.directYUVBlitHandler = directYUVBlitHandler
         self.directYUVBlitAsyncHandler = directYUVBlitAsyncHandler
+        self.directScanoutTextureProvider = directScanoutTextureProvider
         self.onStatsEvent = onStatsEvent
         self.onFinished = onFinished
     }
@@ -197,6 +205,7 @@ public final class VideoSession: @unchecked Sendable {
         directBlitHandler: DirectNV12BlitHandler? = nil,
         directYUVBlitHandler: DirectYUVBlitHandler? = nil,
         directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil,
+        directScanoutTextureProvider: DirectScanoutTextureProvider? = nil,
         onStatsEvent: (@Sendable (StatsEvent) -> Void)? = nil,
         onFinished: (@Sendable (VideoSession) -> Void)? = nil
     ) {
@@ -208,6 +217,7 @@ public final class VideoSession: @unchecked Sendable {
         self.directBlitHandler = directBlitHandler
         self.directYUVBlitHandler = directYUVBlitHandler
         self.directYUVBlitAsyncHandler = directYUVBlitAsyncHandler
+        self.directScanoutTextureProvider = directScanoutTextureProvider
         self.onStatsEvent = onStatsEvent
         self.onFinished = onFinished
     }
@@ -238,6 +248,8 @@ public final class VideoSession: @unchecked Sendable {
             inFlightBlitGroup.wait()
             decoder?.close()
             decoder = nil
+            encoder?.close()
+            encoder = nil
             cacheLock.lock()
             if let cache = metalTextureCache {
                 CVMetalTextureCacheFlush(cache, 0)
@@ -292,25 +304,108 @@ public final class VideoSession: @unchecked Sendable {
         case .open:
             inFlightBlitGroup.wait()
             guard let req = VideoOpenRequest(decoding: payload),
-                  req.isEncoder == 0,
                   let codec = VideoCodec(rawValue: req.codec) else {
                 return sendReply(op: .open, VideoReply(status: VideoWire.statusError, err: -1))
             }
             decoder?.close()
+            decoder = nil
+            encoder?.close()
+            encoder = nil
+            countedHWAccel = false
+            if req.isEncoder != 0 {
+                encoder = VideoToolboxEncoder(
+                    codec: codec,
+                    initialWidth: req.width,
+                    initialHeight: req.height
+                )
+                onStatsEvent?(.opened(codec, isEncoder: true))
+                let caps: UInt32 = (directScanoutTextureProvider != nil) ? VideoWire.openFlagScanoutEncode : 0
+                return sendReply(
+                    op: .open,
+                    VideoReply(status: VideoWire.statusNone, width: req.width, height: req.height, reserved: caps)
+                )
+            }
             decoder = VideoToolboxDecoder(
                 codec: codec,
                 initialWidth: req.width,
                 initialHeight: req.height,
                 preferLazyPixelBuffer: directYUVBlitAsyncHandler != nil || directYUVBlitHandler != nil || directBlitHandler != nil
             )
-            countedHWAccel = false
-            onStatsEvent?(.opened(codec))
+            onStatsEvent?(.opened(codec, isEncoder: false))
             return sendReply(
                 op: .open,
                 VideoReply(status: VideoWire.statusNone, width: req.width, height: req.height)
             )
 
+        case .configure:
+            guard let enc = encoder,
+                  let req = VideoSetRequest(decoding: payload) else {
+                return sendReply(op: .configure, VideoReply(status: VideoWire.statusError, err: -22))
+            }
+            let st = enc.configure(req)
+            if !countedHWAccel && enc.hardwareAccelerated {
+                countedHWAccel = true
+                onStatsEvent?(.hwAccelerated)
+            }
+            let dims = enc.dimensions
+            return sendReply(
+                op: .configure,
+                VideoReply(status: st, err: enc.lastOSStatus, ready: enc.readyCount, width: dims.width, height: dims.height)
+            )
+
         case .input:
+            if let enc = encoder {
+                guard let req = VideoInRequest(decoding: payload),
+                      payload.count >= VideoWire.inReqSize + Int(req.dataLength) else {
+                    return sendReply(op: .input, VideoReply(status: VideoWire.statusError, err: -22))
+                }
+                let res: (status: Int32, encodedNow: UInt64)
+                let usedScanout: Bool
+                if req.reserved != 0, let provider = directScanoutTextureProvider {
+                    usedScanout = true
+                    res = enc.submitScanoutTexture(
+                        resID: req.reserved,
+                        pts: req.pts,
+                        flags: req.flags,
+                        ohosColorFormat: req.color,
+                        frameWidth: req.width,
+                        frameHeight: req.height,
+                        provider: provider
+                    )
+                } else {
+                    usedScanout = false
+                    let sliceStart = payload.startIndex + VideoWire.inReqSize
+                    let sliceEnd = sliceStart + Int(req.dataLength)
+                    let rawPixels = Data(payload[sliceStart..<sliceEnd])
+                    res = enc.submitCPUFrame(
+                        data: rawPixels,
+                        pts: req.pts,
+                        flags: req.flags,
+                        ohosColorFormat: req.color,
+                        frameWidth: req.width,
+                        frameHeight: req.height
+                    )
+                }
+                if !countedHWAccel && enc.hardwareAccelerated {
+                    countedHWAccel = true
+                    onStatsEvent?(.hwAccelerated)
+                }
+                if res.status == VideoWire.statusNone {
+                    onStatsEvent?(.frameEncoded(directScanout: usedScanout))
+                }
+                let dims = enc.dimensions
+                return sendReply(
+                    op: .input,
+                    VideoReply(
+                        status: res.status,
+                        err: enc.lastOSStatus,
+                        ready: enc.readyCount,
+                        inflight: 0,
+                        width: dims.width,
+                        height: dims.height
+                    )
+                )
+            }
             guard let dec = decoder,
                   let req = VideoInRequest(decoding: payload),
                   payload.count >= VideoWire.inReqSize + Int(req.dataLength) else {
@@ -354,6 +449,44 @@ public final class VideoSession: @unchecked Sendable {
             )
 
         case .output:
+            if let enc = encoder {
+                guard let req = VideoOutRequest(decoding: payload) else {
+                    return sendReply(op: .output, VideoReply(status: VideoWire.statusError, err: -22))
+                }
+                let dims = enc.dimensions
+                switch enc.dequeueOutput(eos: req.eos != 0, wait: req.wait != 0) {
+                case .packet(let pkt):
+                    let reply = VideoReply(
+                        status: VideoWire.statusPicture,
+                        err: 0,
+                        ready: enc.readyCount,
+                        inflight: 0,
+                        width: dims.width,
+                        height: dims.height,
+                        pixelFormat: .nv12,
+                        yBytes: UInt32(pkt.data.count),
+                        uvBytes: 0,
+                        reserved: pkt.flags,
+                        pts: pkt.pts
+                    )
+                    return sendReply(op: .output, reply, extra1: pkt.data)
+                case .endOfStream:
+                    return sendReply(
+                        op: .output,
+                        VideoReply(status: VideoWire.statusEnd, err: 0, ready: 0, width: dims.width, height: dims.height)
+                    )
+                case .none:
+                    return sendReply(
+                        op: .output,
+                        VideoReply(status: VideoWire.statusNone, err: 0, ready: enc.readyCount, width: dims.width, height: dims.height)
+                    )
+                case .error(let err):
+                    return sendReply(
+                        op: .output,
+                        VideoReply(status: VideoWire.statusError, err: err, ready: enc.readyCount, width: dims.width, height: dims.height)
+                    )
+                }
+            }
             guard let dec = decoder,
                   let req = VideoOutRequest(decoding: payload) else {
                 return sendReply(op: .output, VideoReply(status: VideoWire.statusError, err: -22))
@@ -534,7 +667,8 @@ public final class VideoSession: @unchecked Sendable {
         case .flush:
             inFlightBlitGroup.wait()
             decoder?.flush()
-            let dims: (width: UInt32, height: UInt32) = decoder?.dimensions ?? (width: 0, height: 0)
+            encoder?.flush()
+            let dims: (width: UInt32, height: UInt32) = decoder?.dimensions ?? encoder?.dimensions ?? (width: 0, height: 0)
             return sendReply(
                 op: .flush,
                 VideoReply(
@@ -550,6 +684,8 @@ public final class VideoSession: @unchecked Sendable {
             inFlightBlitGroup.wait()
             decoder?.close()
             decoder = nil
+            encoder?.close()
+            encoder = nil
             return sendReply(op: .close, VideoReply(status: VideoWire.statusNone))
         }
     }
@@ -916,6 +1052,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
     private var directBlitClosure: DirectNV12BlitHandler?
     private var directYUVBlitClosure: DirectYUVBlitHandler?
     private var directYUVBlitAsyncClosure: DirectYUVBlitAsyncHandler?
+    private var directScanoutTextureProviderClosure: DirectScanoutTextureProvider?
     private var decodeSamples = BoundedLatencyRing()
     private var extractSamples = BoundedLatencyRing()
     private var directBlitSamples = BoundedLatencyRing()
@@ -924,11 +1061,13 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
     public init(
         directNV12BlitHandler: DirectNV12BlitHandler? = nil,
         directYUVBlitHandler: DirectYUVBlitHandler? = nil,
-        directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil
+        directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil,
+        directScanoutTextureProvider: DirectScanoutTextureProvider? = nil
     ) {
         self.directBlitClosure = directNV12BlitHandler
         self.directYUVBlitClosure = directYUVBlitHandler
         self.directYUVBlitAsyncClosure = directYUVBlitAsyncHandler
+        self.directScanoutTextureProviderClosure = directScanoutTextureProvider
         super.init()
         internalStats.profilingEnabled = profilingFlag
     }
@@ -968,6 +1107,19 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         set {
             lock.lock()
             directYUVBlitAsyncClosure = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Sets or clears the zero-copy GPU scanout texture provider for hardware video encoding.
+    public var directScanoutTextureProvider: DirectScanoutTextureProvider? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return directScanoutTextureProviderClosure
+        }
+        set {
+            lock.lock()
+            directScanoutTextureProviderClosure = newValue
             lock.unlock()
         }
     }
@@ -1050,6 +1202,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         let blitHandler = directBlitClosure
         let yuvBlitHandler = directYUVBlitClosure
         let yuvBlitAsyncHandler = directYUVBlitAsyncClosure
+        let scanoutProvider = directScanoutTextureProviderClosure
         lock.unlock()
         let session = VideoSession(
             connection: connection,
@@ -1059,6 +1212,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
             directBlitHandler: blitHandler,
             directYUVBlitHandler: yuvBlitHandler,
             directYUVBlitAsyncHandler: yuvBlitAsyncHandler,
+            directScanoutTextureProvider: scanoutProvider,
             onStatsEvent: { [weak self] event in
                 self?.record(event)
             },
@@ -1084,6 +1238,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         let blitHandler = directBlitClosure
         let yuvBlitHandler = directYUVBlitClosure
         let yuvBlitAsyncHandler = directYUVBlitAsyncClosure
+        let scanoutProvider = directScanoutTextureProviderClosure
         lock.unlock()
         let session = VideoSession(
             fileDescriptor: fileDescriptor,
@@ -1094,6 +1249,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
             directBlitHandler: blitHandler,
             directYUVBlitHandler: yuvBlitHandler,
             directYUVBlitAsyncHandler: yuvBlitAsyncHandler,
+            directScanoutTextureProvider: scanoutProvider,
             onStatsEvent: { [weak self] event in
                 self?.record(event)
             },
@@ -1116,8 +1272,11 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
     private func record(_ event: VideoSession.StatsEvent) {
         lock.lock(); defer { lock.unlock() }
         switch event {
-        case .opened(let codec):
+        case .opened(let codec, let isEncoder):
             internalStats.sessionsOpened += 1
+            if isEncoder {
+                internalStats.encoderSessions += 1
+            }
             if codec == .h264 {
                 internalStats.h264Sessions += 1
             } else {
@@ -1125,6 +1284,11 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
             }
         case .hwAccelerated:
             internalStats.hardwareAcceleratedSessions += 1
+        case .frameEncoded(let directScanout):
+            internalStats.framesEncoded += 1
+            if directScanout {
+                internalStats.directScanoutFramesEncoded += 1
+            }
         case .packetIn(let decoded, let errors, let decodeNs, let extractNs, let profiled):
             internalStats.packetsReceived += 1
             internalStats.framesDecoded += decoded

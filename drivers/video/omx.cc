@@ -233,27 +233,197 @@ static bool scatter_nv_frame_to_buffer(int sock_fd,
 struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER; pthread_cond_t cv; pthread_t th; bool stop=false; Calls cb{}; int st=Loaded,want=Loaded; PortDef port[2]; u32 have[2]={0,0}; bool changing=false,eos_in=false,eos_out=false,broken=false; Ring<Cmd,64> cmds; Ring<Hdr*,64> in,out; int ready=0,inflight=0; u32 crop[2]={0,0}; u64 nin=0,nout=0;
   // making films: what the system asked for, and the times of the pictures inside (the chip gets microseconds, the system may count in nanoseconds)
   u32 bitrate=10000000,control=1,gop=60,aspects=0; bool set=false,key=false; u32 kept[8][64]; u32 nkept=0; Ring<i64,128> times;
-  bool use_vsock=false; int vsock_fd=-1;
+  u32 in_buf_type=8;
+  bool use_vsock=false; int vsock_fd=-1; bool host_scanout_encode=false;
   u8* recv_scratch=nullptr; size_t recv_scratch_cap=0;
   u32 color_aspects[8]={0}; bool packed_input=false;
-  bool encoder(){ if(use_vsock)return false; VMsg q; memset(&q,0,sizeof q); q.op=V_SET; q.w=(int)port[0].w; q.h=(int)port[0].h; q.color=port[0].color; q.size=bitrate; q.uv=port[0].rate; q.stride=(int)gop; q.wait=(int)control; q.ready=(int)aspects; q.flags=key; key=false; set=true; return v.ask(q)&&q.status>=0; }
+  static bool is_rgb_fmt(u32 f){ return f==12u||f==13u||f==20u||f==34u; }
+  static bool is_yuv_fmt(u32 f){ return f==24u||f==25u||f==35u||f==36u; }
+  static bool read_scanout_tag_for_encode(BufferHandle* b, u32& out_res_id) {
+    out_res_id = 0;
+    if (!b || b->fd < 0 || b->size <= 0 || !is_rgb_fmt((u32)b->format)) return false;
+    const off_t meta_off = (off_t)(((u64)b->size + 4095ull) & ~4095ull);
+    struct stat st{};
+    if (fstat(b->fd, &st) != 0 || st.st_size < meta_off + 8192) return false;
+    void* m = mmap(nullptr, 8192, PROT_READ, MAP_SHARED, b->fd, meta_off);
+    if (m == MAP_FAILED) return false;
+    MacmonyResourceTag tag{};
+    __sync_synchronize();
+    memcpy(&tag, (const u8*)m + kMacmonyResourceTagOffset, sizeof(tag));
+    munmap(m, 8192);
+    if (tag.magic == kMacmonyResourceTagMagic && tag.res_id != 0u &&
+        tag.width == (u32)b->width && tag.height == (u32)b->height) {
+      out_res_id = tag.res_id;
+      return true;
+    }
+    return false;
+  }
+  bool vsock_set_encoder() {
+    if (vsock_fd < 0) return false;
+    MacmonyVideoSetReq req{
+      port[0].w, port[0].h, port[0].color, bitrate, port[0].rate, gop, control, key ? 1u : 0u
+    };
+    key = false;
+    set = true;
+    MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_SET, (u32)sizeof(req), 0u};
+    MacmonyVideoHeader rhdr{};
+    MacmonyVideoReply rep{};
+    if (!mvid_send_all(vsock_fd, &hdr, sizeof hdr) || !mvid_send_all(vsock_fd, &req, sizeof req) ||
+        !vsock_recv_reply(vsock_fd, rhdr, rep)) {
+      return false;
+    }
+    if (rhdr.payload_len > sizeof(rep)) mvid_drain(vsock_fd, rhdr.payload_len - sizeof(rep));
+    return rep.status >= 0;
+  }
+  int vsock_enc_in(BufferHandle* b, const u8* raw_buf, u32 raw_len, i64 pts, u32 flags) {
+    if (vsock_fd < 0) return -1;
+    if (!b) {
+      if (raw_buf && raw_len > 0) {
+        if (raw_len > kMacmonyVideoMaxPayload - sizeof(MacmonyVideoInReq)) return -1;
+        MacmonyVideoInReq req{pts, flags, port[0].color, port[0].w, port[0].h, raw_len, 0u};
+        MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_IN, (u32)(sizeof(req) + raw_len), 0u};
+        MacmonyVideoHeader rhdr{};
+        MacmonyVideoReply rep{};
+        if (!mvid_send_all(vsock_fd, &hdr, sizeof hdr) || !mvid_send_all(vsock_fd, &req, sizeof req) ||
+            !mvid_send_all(vsock_fd, raw_buf, raw_len) || !vsock_recv_reply(vsock_fd, rhdr, rep)) return -1;
+        if (rhdr.payload_len > sizeof(rep)) mvid_drain(vsock_fd, rhdr.payload_len - sizeof(rep));
+        return rep.status;
+      }
+      return -1;
+    }
+    if (b->fd < 0 || b->size <= 0 || b->width <= 0 || b->height <= 0) return -1;
+    const u32 fmt = (u32)b->format;
+    const u32 w = (u32)b->width;
+    const u32 h = (u32)b->height;
+    u32 scanout_res_id = 0;
+    if (host_scanout_encode && read_scanout_tag_for_encode(b, scanout_res_id)) {
+      MacmonyVideoInReq req{pts, flags, fmt, w, h, 0u, scanout_res_id};
+      MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_IN, (u32)sizeof(req), 0u};
+      MacmonyVideoHeader rhdr{};
+      MacmonyVideoReply rep{};
+      if (!mvid_send_all(vsock_fd, &hdr, sizeof hdr) || !mvid_send_all(vsock_fd, &req, sizeof req) ||
+          !vsock_recv_reply(vsock_fd, rhdr, rep)) return -1;
+      if (rhdr.payload_len > sizeof(rep)) mvid_drain(vsock_fd, rhdr.payload_len - sizeof(rep));
+      return rep.status;
+    }
+    size_t pack_bytes = 0;
+    const size_t src_stride = (size_t)b->stride;
+    if (is_yuv_fmt(fmt)) {
+      const u32 bpc = (fmt == 35u || fmt == 36u) ? 2u : 1u;
+      const size_t y_row = (size_t)w * bpc;
+      const size_t uv_row = (size_t)((w + 1u) & ~1u) * bpc;
+      const u32 uv_h = (h + 1u) / 2u;
+      const size_t src_uv_off = src_stride * (size_t)((b->height + 1) & ~1);
+      if (src_stride < y_row || src_stride < uv_row || src_uv_off + src_stride * uv_h > (size_t)b->size) return -1;
+      pack_bytes = y_row * h + uv_row * uv_h;
+    } else if (is_rgb_fmt(fmt)) {
+      const size_t row_bytes = (size_t)w * 4u;
+      if (src_stride < row_bytes || src_stride * h > (size_t)b->size) return -1;
+      pack_bytes = row_bytes * h;
+    } else {
+      return -1;
+    }
+    if (pack_bytes > kMacmonyVideoMaxPayload - sizeof(MacmonyVideoInReq)) return -1;
+    if (recv_scratch_cap < pack_bytes) {
+      u8* next = static_cast<u8*>(realloc(recv_scratch, pack_bytes));
+      if (!next) return -1;
+      recv_scratch = next;
+      recv_scratch_cap = pack_bytes;
+    }
+    void* mapped = mmap(nullptr, (size_t)b->size, PROT_READ, MAP_SHARED, b->fd, 0);
+    if (mapped == MAP_FAILED) return -1;
+    cpu_sync(b->fd, false);
+    const u8* src = static_cast<const u8*>(mapped);
+    if (is_yuv_fmt(fmt)) {
+      const u32 bpc = (fmt == 35u || fmt == 36u) ? 2u : 1u;
+      const size_t y_row = (size_t)w * bpc;
+      const size_t uv_row = (size_t)((w + 1u) & ~1u) * bpc;
+      const u32 uv_h = (h + 1u) / 2u;
+      const size_t src_uv_off = src_stride * (size_t)((b->height + 1) & ~1);
+      for (u32 r = 0; r < h; ++r) memcpy(recv_scratch + (size_t)r * y_row, src + (size_t)r * src_stride, y_row);
+      u8* uv_dst = recv_scratch + y_row * h;
+      const u8* uv_src = src + src_uv_off;
+      for (u32 r = 0; r < uv_h; ++r) memcpy(uv_dst + (size_t)r * uv_row, uv_src + (size_t)r * src_stride, uv_row);
+    } else {
+      const size_t row_bytes = (size_t)w * 4u;
+      for (u32 r = 0; r < h; ++r) memcpy(recv_scratch + (size_t)r * row_bytes, src + (size_t)r * src_stride, row_bytes);
+    }
+    munmap(mapped, (size_t)b->size);
+    MacmonyVideoInReq req{pts, flags, fmt, w, h, (u32)pack_bytes, 0u};
+    MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_IN, (u32)(sizeof(req) + pack_bytes), 0u};
+    MacmonyVideoHeader rhdr{};
+    MacmonyVideoReply rep{};
+    if (!mvid_send_all(vsock_fd, &hdr, sizeof hdr) || !mvid_send_all(vsock_fd, &req, sizeof req) ||
+        !mvid_send_all(vsock_fd, recv_scratch, pack_bytes) || !vsock_recv_reply(vsock_fd, rhdr, rep)) return -1;
+    if (rhdr.payload_len > sizeof(rep)) mvid_drain(vsock_fd, rhdr.payload_len - sizeof(rep));
+    return rep.status;
+  }
+  int vsock_enc_out(Hdr* h, bool eos, bool wait_flag, u32& out_flags) {
+    out_flags = 0;
+    if (vsock_fd < 0 || !h) return -1;
+    MacmonyVideoOutReq req{port[0].color, eos ? 1u : 0u, wait_flag ? 1u : 0u, port[0].w, port[0].h, 0u, 0u, 0u};
+    MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_OUT, (u32)sizeof(req), 0u};
+    MacmonyVideoHeader rhdr{};
+    MacmonyVideoReply rep{};
+    if (!mvid_send_all(vsock_fd, &hdr, sizeof hdr) || !mvid_send_all(vsock_fd, &req, sizeof req) ||
+        !vsock_recv_reply(vsock_fd, rhdr, rep)) return -1;
+    const size_t extra = rhdr.payload_len - sizeof(rep);
+    if (rep.status == VS_PIC) {
+      if (rep.y_bytes != extra || rep.y_bytes > h->alloc) {
+        if (extra > 0) mvid_drain(vsock_fd, extra);
+        return -1;
+      }
+      if (rep.y_bytes > 0 && !mvid_recv_all(vsock_fd, h->buf, rep.y_bytes)) return -1;
+      h->filled = rep.y_bytes;
+      h->off = 0;
+      out_flags = rep.reserved;
+      h->flags = 0x10u | ((out_flags & 1u) ? fSYNC : 0u) | ((out_flags & 2u) ? fCONFIG : 0u);
+      return VS_PIC;
+    }
+    if (extra > 0) mvid_drain(vsock_fd, extra);
+    if (rep.status == VS_END) {
+      h->filled = 0;
+      h->off = 0;
+      h->flags = fEOS;
+      return VS_END;
+    }
+    return rep.status;
+  }
+  bool encoder(){ if(use_vsock)return vsock_set_encoder(); VMsg q; memset(&q,0,sizeof q); q.op=V_SET; q.w=(int)port[0].w; q.h=(int)port[0].h; q.color=port[0].color; q.size=bitrate; q.uv=port[0].rate; q.stride=(int)gop; q.wait=(int)control; q.ready=(int)aspects; q.flags=key; key=false; set=true; return v.ask(q)&&q.status>=0; }
   // The system counts in nanoseconds or in microseconds, from the start of the machine or of the film, and does not say which. Pictures of one film are never a second apart, so a step of a million is nanoseconds
   i64 t0=0,t1=0; int unit=0; i64 micros(i64 t){ if(!unit){ t0=t1=t; unit=1; } if(unit==1&&t-t1>=1000000)unit=1000; t1=t; return (t-t0)/unit; }
+  BufferHandle* extract_enc_bh(Hdr* h) const {
+    if (!h || !h->filled || !h->buf) return nullptr;
+    if (in_buf_type == 4u) return (BufferHandle*)h->buf;
+    if (in_buf_type == 8u && h->filled >= sizeof(Dyn)) return ((Dyn*)(h->buf + h->off))->b;
+    return nullptr;
+  }
   // one step of an encoder with m held: true when something was done
-  bool film(){ if(!set&&!in.empty()){ Hdr*h=in.v[in.t%64]; BufferHandle*b=h->filled?((Dyn*)(h->buf+h->off))->b:nullptr; if(b)port[0].color=(u32)b->format; } // what comes counts: HarmonyOS says NV12 and sends ten-bit pictures
+  bool film(){ if(!set&&!in.empty()){ Hdr*h=in.v[in.t%64]; BufferHandle*b=extract_enc_bh(h); if(b){ port[0].color=(u32)b->format; if(b->width>0&&b->height>0&&(!port[0].w||!port[0].h)){ port[0].w=(u32)b->width; port[0].h=(u32)b->height; } } } // what comes counts: HarmonyOS says NV12 and sends ten-bit or RGBA pictures
     if(!set&&in.empty())return false; if(!set||key){ pthread_mutex_unlock(&m); if(!encoder())LOG(6,"no encoder"); pthread_mutex_lock(&m); }
-    if(!in.empty()&&!eos_in&&times.n()<100){ Hdr*h=in.v[in.t%64]; pthread_mutex_unlock(&m); int st=0; if(h->filled){ auto*d=(Dyn*)(h->buf+h->off); BufferHandle*b=d->b; if(!once){ once=true; LOG(4,"first picture of a film: %{public}u bytes, type %{public}d, format %{public}d, time %{public}lld",h->filled,d->type,b?b->format:-1,(long long)h->ts); } VMsg q; memset(&q,0,sizeof q); q.op=V_IN; if(b&&b->fd>=0){ q.color=(u32)b->format; q.w=b->width; q.h=b->height; q.stride=b->stride; q.uv=(u64)b->stride*((b->height+1)&~1); q.size=(u64)b->size; q.pts=micros(h->ts); st=v.ask(q,b->fd)?q.status:-1; } else st=-1; if(st<0)LOG(6,"a picture was not taken: format %{public}d, %{public}d",b?b->format:-1,q.err); } pthread_mutex_lock(&m); if(st==VS_BUSY){ if(times.empty()){ nap(); return true; } } else { in.get(); if(h->flags&fEOS)eos_in=true; if(h->filled&&!st)times.put(h->ts); nin++; h->filled=0; pthread_mutex_unlock(&m); done(0,h); if(st<0&&!broken){ broken=true; event(evError,NoRes,0); } pthread_mutex_lock(&m); return true; } }
-    if(!out.empty()&&!eos_out&&(!times.empty()||eos_in)){ Hdr*h=out.v[out.t%64]; pthread_mutex_unlock(&m); VMsg q; memset(&q,0,sizeof q); q.op=V_OUT; q.eos=eos_in; q.wait=in.empty(); int st=v.ask(q)?q.status:-1; if(st==VS_PIC&&q.size>h->alloc)st=-1; if(st==VS_PIC){ memcpy(h->buf,v.m,q.size); h->filled=(u32)q.size; h->flags=0x10|(q.flags&1?fSYNC:0)|(q.flags&2?fCONFIG:0); } else if(st==VS_END){ h->filled=0; h->flags=fEOS; } h->off=0; pthread_mutex_lock(&m);
-      if(st==VS_PIC||st==VS_END){ out.get(); h->ts=0; if(st==VS_PIC&&!(q.flags&2)&&!times.empty())h->ts=times.get(); if(st==VS_END){ eos_out=true; LOG(4,"end of the film: %{public}u in, %{public}u out",(u32)nin,(u32)nout); } else if(!nout++)LOG(4,"first bytes of a film: %{public}u",h->filled); pthread_mutex_unlock(&m); done(1,h); pthread_mutex_lock(&m); return true; }
-      if(st<0){ LOG(6,"encoding failed: %{public}d",q.err); broken=true; pthread_mutex_unlock(&m); event(evError,NoRes,0); pthread_mutex_lock(&m); } else nap(); return true; }
+    if(!in.empty()&&!eos_in&&times.n()<100){ Hdr*h=in.v[in.t%64]; pthread_mutex_unlock(&m); int st=0; if(h->filled){ BufferHandle*b=extract_enc_bh(h); if(!once){ once=true; LOG(4,"first picture of a film: %{public}u bytes, bufType %{public}u, format %{public}d, %{public}dx%{public}d, time %{public}lld",h->filled,in_buf_type,b?b->format:(int)port[0].color,b?b->width:(int)port[0].w,b?b->height:(int)port[0].h,(long long)h->ts); }
+      if(use_vsock){
+        st=vsock_enc_in(b, (in_buf_type==2u)?(h->buf+h->off):nullptr, h->filled, micros(h->ts), h->flags);
+        if(st<0)LOG(6,"vsock encoder rejected picture: format %{public}d",b?b->format:(int)port[0].color);
+      } else {
+        VMsg q; memset(&q,0,sizeof q); q.op=V_IN; if(b&&b->fd>=0){ q.color=(u32)b->format; q.w=b->width; q.h=b->height; q.stride=b->stride; q.uv=(u64)b->stride*((b->height+1)&~1); q.size=(u64)b->size; q.pts=micros(h->ts); st=v.ask(q,b->fd)?q.status:-1; } else st=-1; if(st<0)LOG(6,"a picture was not taken: format %{public}d, %{public}d",b?b->format:-1,q.err);
+      } } pthread_mutex_lock(&m); if(st==VS_BUSY){ if(times.empty()){ nap(); return true; } } else { in.get(); if(h->flags&fEOS)eos_in=true; if(h->filled&&!st)times.put(h->ts); nin++; h->filled=0; pthread_mutex_unlock(&m); done(0,h); if(st<0&&!broken){ broken=true; event(evError,NoRes,0); } pthread_mutex_lock(&m); return true; } }
+    if(!out.empty()&&!eos_out&&(!times.empty()||eos_in)){ Hdr*h=out.v[out.t%64]; pthread_mutex_unlock(&m); int st=-1; u32 out_flags=0; int out_err=0;
+      if(use_vsock){
+        st=vsock_enc_out(h,eos_in,in.empty(),out_flags);
+      } else {
+        VMsg q; memset(&q,0,sizeof q); q.op=V_OUT; q.eos=eos_in; q.wait=in.empty(); st=v.ask(q)?q.status:-1; out_flags=q.flags; out_err=q.err; if(st==VS_PIC&&q.size>h->alloc)st=-1; if(st==VS_PIC){ memcpy(h->buf,v.m,q.size); h->filled=(u32)q.size; h->flags=0x10|(q.flags&1?fSYNC:0)|(q.flags&2?fCONFIG:0); } else if(st==VS_END){ h->filled=0; h->flags=fEOS; } h->off=0;
+      }
+      pthread_mutex_lock(&m);
+      if(st==VS_PIC||st==VS_END){ out.get(); h->ts=0; if(st==VS_PIC&&!(out_flags&2u)&&!times.empty())h->ts=times.get(); if(st==VS_END){ eos_out=true; LOG(4,"end of the film: %{public}u in, %{public}u out",(u32)nin,(u32)nout); } else if(!nout++)LOG(4,"first bytes of a film: %{public}u",h->filled); pthread_mutex_unlock(&m); done(1,h); pthread_mutex_lock(&m); return true; }
+      if(st<0){ LOG(6,"encoding failed: %{public}d",out_err); broken=true; pthread_mutex_unlock(&m); event(evError,NoRes,0); pthread_mutex_lock(&m); } else nap(); return true; }
     return false; }
   bool once=false; Vid v; Ans told(VMsg&q,int fd=-1){ if(!v.ask(q,fd))return {-1}; return {q.status,q.ready,q.inflight,(u32)q.w,(u32)q.h,0u,0u,q.err,q.pts}; }
 
   Ans vsock_open() {
-    if (k->enc) return {-1};
     int s = vsock_video_connect();
     if (s < 0) return {-1};
-    MacmonyVideoOpenReq req{(u32)k->codec, 0u, port[0].w, port[0].h};
+    MacmonyVideoOpenReq req{(u32)k->codec, k->enc ? 1u : 0u, port[0].w, port[0].h};
     MacmonyVideoHeader hdr{kMacmonyVideoMagic, kMacmonyVideoVersion, MVID_OPEN, (u32)sizeof(req), 0u};
     MacmonyVideoHeader rhdr{};
     MacmonyVideoReply rep{};
@@ -265,6 +435,7 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
     if (rhdr.payload_len > sizeof(rep)) mvid_drain(s, rhdr.payload_len - sizeof(rep));
     vsock_fd = s;
     use_vsock = true;
+    host_scanout_encode = k->enc && ((rep.reserved & kMacmonyVideoOpenFlagScanoutEncode) != 0u);
     return {rep.status, rep.ready, rep.inflight, rep.width, rep.height, rep.pixel_format, rep.reserved, rep.err, rep.pts};
   }
 
@@ -538,7 +709,7 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
       event(evPort,1,0);
     }
   }
-  void set_size(int p,u32 w,u32 h){ PortDef&d=port[p]; d.w=w; d.h=h; if((p!=0)!=k->enc){ const u32 bpc=(d.color==35u||d.color==36u)?2u:1u; d.stride=(int)(w*bpc); d.slice=h; u64 sz=(u64)w*h*3ull*bpc/2ull; d.bufsize=sz>0x7FFFFFFFull?0x7FFFFFFFu:(u32)sz; } else { u64 z=(u64)w*h*3ull/4ull; if(z<(1ull<<20))z=1ull<<20; z=(z+4095ull)&~4095ull; if(z>(64ull<<20))z=64ull<<20; if(d.bufsize<(u32)z)d.bufsize=(u32)z; } }
+  void set_size(int p,u32 w,u32 h){ PortDef&d=port[p]; d.w=w; d.h=h; if((p!=0)!=k->enc){ if(is_rgb_fmt(d.color)){ d.stride=(int)(w*4u); d.slice=h; u64 sz=(u64)w*h*4ull; d.bufsize=sz>0x7FFFFFFFull?0x7FFFFFFFu:(u32)sz; } else { const u32 bpc=(d.color==35u||d.color==36u)?2u:1u; d.stride=(int)(w*bpc); d.slice=h; u64 sz=(u64)w*h*3ull*bpc/2ull; d.bufsize=sz>0x7FFFFFFFull?0x7FFFFFFFu:(u32)sz; } } else { u64 z=(u64)w*h*3ull/4ull; if(z<(1ull<<20))z=1ull<<20; z=(z+4095ull)&~4095ull; if(z>(64ull<<20))z=64ull<<20; if(d.bufsize<(u32)z)d.bufsize=(u32)z; } }
   void work(){ prctl_name(); pthread_mutex_lock(&m); while(!stop){
       if(!cmds.empty()){ Cmd c=cmds.get(); pthread_mutex_unlock(&m); command(c); pthread_mutex_lock(&m); continue; }
       bool run=st==Executing&&!broken;
@@ -561,8 +732,8 @@ static u32 e_get(Comp*c,u32 i,u32*u){ if(!c->k->enc)return 0; if(i==0x6fa00001){
     if(i==0x0600000d&&n>15){ u[14]=8; u[15]=0x800; } else if(i==0x6fa00007)u[3]=1;
     for(u32 k=0;k<c->nkept;k++)if(c->kept[k][0]==u[0]&&c->kept[k][63]==i)memcpy(u+2,c->kept[k]+2,(n-2)*4); return 1; } return 0; }
 static u32 e_set(Comp*c,u32 i,const u32*u){ if(!c->k->enc)return 0; switch(i){
-  case 0x6fa00002: LOG(4,"encoder port %{public}u uses buffer type %{public}u",u[2],u[3]); return (u[2]?u[3]==2:u[3]==8||u[3]==4)?1:BadParam;
-  case 0x6fa00004: { u32 f=u[3]?u[3]:u[4]; LOG(4,"encoder port %{public}u: %{public}u %{public}u",u[2],u[3],u[4]); if(!u[2]){ if(f!=24&&f!=25&&f!=35&&f!=36)return BadParam; c->port[0].color=f; } return 1; }
+  case 0x6fa00002: LOG(4,"encoder port %{public}u uses buffer type %{public}u",u[2],u[3]); if(!u[2]){ if(u[3]!=8&&u[3]!=4&&u[3]!=2)return BadParam; c->in_buf_type=u[3]; return 1; } return u[3]==2?1:BadParam;
+  case 0x6fa00004: { u32 f=u[3]?u[3]:u[4]; LOG(4,"encoder port %{public}u: %{public}u %{public}u",u[2],u[3],u[4]); if(!u[2]){ if(!Comp::is_yuv_fmt(f)&&!Comp::is_rgb_fmt(f))return BadParam; c->port[0].color=f; if(c->port[0].w&&c->port[0].h)c->set_size(0,c->port[0].w,c->port[0].h); } return 1; }
   case 0x06000004: c->control=u[3]==2?2:1; if(u[4])c->bitrate=u[4]; LOG(4,"%{public}u bits per second",c->bitrate); return 1;
   case 0x06000011: if(u[3]){ c->bitrate=u[3]; c->set=false; } return 1; case 0x06000012: if(u[3])c->port[0].rate=u[3]; return 1; case 0x06000013: c->key=true; return 1;
   case 0x0600000d: case 0x6fa00007: { u32 n=u[0]/4; if(n>62||n<5)return 0; u32 k=0; while(k<c->nkept&&c->kept[k][63]!=i)k++; if(k==8)return 0; if(k==c->nkept)c->nkept++; memcpy(c->kept[k],u,n*4); c->kept[k][63]=i; u32 g=i==0x0600000d?u[4]+1:u[5]; c->gop=g?g:1; LOG(4,"a key picture every %{public}u, profile %{public}x",c->gop,i==0x0600000d?(u[0]>=64?u[14]:0):u[3]); return 1; } } return 0; }
@@ -590,7 +761,20 @@ static u32 c_set(Comp*c,u32 i,const void*v){ auto*u=(const u32*)v; if(!ours(c)||
   case 0x6fa00010: return OK;                                               // low latency: the stream itself says how many pictures have to wait, nothing else is held back
   case 0x6fa00020: if(u[0]>=12)c->packed_input=(u[2]!=0); return OK;        // SetPackedInputFlag (HEIF/HCodec)
   case 0x08000003: return OK; }                                             // OperatingRate
-  LOG(4,"set %{public}x size %{public}u: not supported",i,u[0]); if(c->k->enc){ u32 n=u[0]/4; if(n>10)n=10; char t[128]; int o=0; for(u32 j=2;j<n;j++)o+=snprintf(t+o,sizeof t-(size_t)o,"%x ",u[j]); if(o)LOG(4,"  %{public}s",t); } return BadIndex; }
+  LOG(4,"set %{public}x size %{public}u: not supported",i,u[0]);
+  if(c->k->enc){
+    u32 n=u[0]/4; if(n>10)n=10;
+    char t[128]; size_t o=0;
+    for(u32 j=2;j<n&&o<sizeof t;j++){
+      size_t rem=sizeof t-o;
+      int w=snprintf(t+o,rem,"%x ",u[j]);
+      if(w<0)break;
+      if((size_t)w>=rem){ o=sizeof t-1; break; }
+      o+=(size_t)w;
+    }
+    if(o>0)LOG(4,"  %{public}s",t);
+  }
+  return BadIndex; }
 static u32 c_ext(Comp*,const char*n,u32*){ LOG(4,"extension %{public}s",n); return BadIndex; }
 static u32 c_state(Comp*c,u32*s){ *s=(u32)c->st; return OK; }
 static u32 c_buf(Comp*c,Hdr**o,u32 p,void*app,u32 n,u8*b){ if(!ours(c)||p>1||!o)return BadParam; auto*h=(Hdr*)calloc(1,sizeof(Hdr)); h->size=sizeof(Hdr); h->ver=c->ver; h->buf=b; h->alloc=n; h->app=app; h->inport=0; h->outport=1; *o=h; pthread_mutex_lock(&c->m); c->have[p]++; c->port[p].populated=c->have[p]>=c->port[p].count; c->wake(); pthread_mutex_unlock(&c->m); return OK; }

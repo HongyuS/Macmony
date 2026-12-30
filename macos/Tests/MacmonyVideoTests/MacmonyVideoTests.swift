@@ -2,6 +2,7 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
+import Metal
 import Testing
 import VideoToolbox
 @testable import MacmonyVideo
@@ -1415,5 +1416,268 @@ struct MacmonyVideoTests {
         #expect(service.stats.directFramesDelivered == 1)
         #expect(service.stats.framesDelivered == 2)
         #expect(service.stats.directBlitSampleCount == 1)
+    }
+
+    @Test("VideoSession H.264 and HEVC hardware encoder round-trips NV12 and RGBA frames over socketpair")
+    func videoSessionEncoderSocketpairRoundTrip() throws {
+        let width: UInt32 = 320
+        let height: UInt32 = 240
+
+        for (codec, colorFmt) in [(VideoCodec.h264, UInt32(24)), (VideoCodec.hevc, UInt32(12))] {
+            var fds: [Int32] = [-1, -1]
+            #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            let clientFD = fds[0]
+            let serverFD = fds[1]
+            defer { Darwin.close(clientFD) }
+
+            let service = VideoSocketService()
+            let session = service.attachTestSession(fileDescriptor: serverFD)
+            defer { session.stop() }
+
+            func sendAll(_ data: Data) -> Bool {
+                data.withUnsafeBytes { raw in
+                    var off = 0
+                    while off < data.count {
+                        let n = Darwin.send(clientFD, raw.baseAddress!.advanced(by: off), data.count - off, 0)
+                        if n <= 0 { return false }
+                        off += n
+                    }
+                    return true
+                }
+            }
+            func recvAll(_ count: Int) -> Data? {
+                var d = Data(count: count)
+                var got = 0
+                let ok = d.withUnsafeMutableBytes { raw -> Bool in
+                    while got < count {
+                        let n = Darwin.recv(clientFD, raw.baseAddress!.advanced(by: got), count - got, 0)
+                        if n <= 0 { return false }
+                        got += n
+                    }
+                    return true
+                }
+                return ok ? d : nil
+            }
+            func rpc(_ op: VideoOp, payload: Data) -> (VideoReply, Data)? {
+                let hdr = VideoPacketHeader(op: op, payloadLength: UInt32(payload.count)).encode()
+                guard sendAll(hdr), (payload.isEmpty || sendAll(payload)) else { return nil }
+                guard let rHdrData = recvAll(VideoWire.headerSize),
+                      let rHdr = VideoPacketHeader(decoding: rHdrData),
+                      rHdr.isValid,
+                      let rBody = recvAll(Int(rHdr.payloadLength)),
+                      let rep = VideoReply(decoding: rBody) else {
+                    return nil
+                }
+                let extra = rBody.count > VideoWire.replySize ? Data(rBody[VideoWire.replySize...]) : Data()
+                return (rep, extra)
+            }
+
+            let openReq = VideoOpenRequest(codec: codec, isEncoder: true, width: width, height: height).encode()
+            #expect(rpc(.open, payload: openReq)?.0.status == VideoWire.statusNone)
+
+            let setReq = VideoSetRequest(
+                width: width, height: height, color: colorFmt,
+                bitrate: 2_000_000, framerate: 30 << 16, gop: 30, bitrateMode: 1, forceKey: 1
+            ).encode()
+            #expect(rpc(.configure, payload: setReq)?.0.status == VideoWire.statusNone)
+
+            let frameCount = 4
+            for i in 0..<frameCount {
+                let pixels: Data
+                if colorFmt == 24 {
+                    let ySize = Int(width * height)
+                    let uvSize = Int(width * height / 2)
+                    var d = Data(count: ySize + uvSize)
+                    let yVal = UInt8(0x40 + i * 0x20)
+                    d.replaceSubrange(0..<ySize, with: repeatElement(yVal, count: ySize))
+                    d.replaceSubrange(ySize..<(ySize + uvSize), with: repeatElement(UInt8(0x80), count: uvSize))
+                    pixels = d
+                } else {
+                    var d = Data(count: Int(width * height * 4))
+                    let rVal = UInt8(0x30 + i * 0x30)
+                    for px in 0..<Int(width * height) {
+                        d[px * 4] = rVal
+                        d[px * 4 + 1] = 0x70
+                        d[px * 4 + 2] = 0xB0
+                        d[px * 4 + 3] = 0xFF
+                    }
+                    pixels = d
+                }
+                var inPayload = VideoInRequest(
+                    pts: Int64(i) * 33_333,
+                    flags: 0,
+                    color: colorFmt,
+                    width: width,
+                    height: height,
+                    dataLength: UInt32(pixels.count)
+                ).encode()
+                inPayload.append(pixels)
+                #expect(rpc(.input, payload: inPayload)?.0.status == VideoWire.statusNone)
+            }
+
+            var sawConfig = false
+            var sawSync = false
+            var sawEOS = false
+            var annexBPackets: [Data] = []
+            for _ in 0..<32 {
+                let outReq = VideoOutRequest(
+                    color: colorFmt, eos: true, wait: true,
+                    width: width, height: height, stride: width
+                ).encode()
+                guard let (rep, extra) = rpc(.output, payload: outReq) else {
+                    Issue.record("Encoder output RPC failed")
+                    break
+                }
+                if rep.status == VideoWire.statusPicture {
+                    #expect(extra.count == Int(rep.yBytes))
+                    #expect(extra.starts(with: [0x00, 0x00, 0x00, 0x01]))
+                    if (rep.reserved & VideoWire.encFlagConfig) != 0 {
+                        sawConfig = true
+                    } else {
+                        if (rep.reserved & VideoWire.encFlagSync) != 0 { sawSync = true }
+                        annexBPackets.append(extra)
+                    }
+                } else if rep.status == VideoWire.statusEnd {
+                    sawEOS = true
+                    break
+                }
+            }
+
+            #expect(sawConfig)
+            #expect(sawSync)
+            #expect(sawEOS)
+            #expect(annexBPackets.count == frameCount)
+
+            // Decode emitted Annex-B packets back with VideoToolboxDecoder to prove stream validity.
+            let dec = VideoToolboxDecoder(codec: codec, initialWidth: width, initialHeight: height)
+            defer { dec.close() }
+            var decodedCount = 0
+            for (idx, pkt) in annexBPackets.enumerated() {
+                let res = dec.submitAccessUnitWithTiming(pkt, pts: Int64(idx) * 33_333, flags: 0, ohosColorFormat: 24, measureTiming: false)
+                #expect(res.status == VideoWire.statusNone)
+                while case .picture = dec.dequeueOutput(eos: false, guestWidth: width, guestHeight: height) {
+                    decodedCount += 1
+                }
+            }
+            while case .picture = dec.dequeueOutput(eos: true, guestWidth: width, guestHeight: height) {
+                decodedCount += 1
+            }
+            #expect(decodedCount == frameCount)
+
+            #expect(rpc(.close, payload: Data())?.0.status == VideoWire.statusNone)
+            #expect(service.stats.encoderSessions == 1)
+            #expect(service.stats.framesEncoded == UInt64(frameCount))
+        }
+    }
+
+    @Test("VideoSession zero-copy Metal scanout texture encoder produces valid H.264 stream")
+    func videoSessionZeroCopyScanoutEncode() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return
+        }
+        let width: UInt32 = 320
+        let height: UInt32 = 240
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: Int(width),
+            height: Int(height),
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            Issue.record("Failed to allocate test MTLTexture")
+            return
+        }
+        var rgba = [UInt8](repeating: 0, count: Int(width * height * 4))
+        for i in 0..<Int(width * height) {
+            rgba[i * 4] = 0x20
+            rgba[i * 4 + 1] = 0xC0
+            rgba[i * 4 + 2] = 0x40
+            rgba[i * 4 + 3] = 0xFF
+        }
+        tex.replace(
+            region: MTLRegionMake2D(0, 0, Int(width), Int(height)),
+            mipmapLevel: 0,
+            withBytes: rgba,
+            bytesPerRow: Int(width * 4)
+        )
+
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let clientFD = fds[0]
+        let serverFD = fds[1]
+        defer { Darwin.close(clientFD) }
+
+        final class TextureBox: @unchecked Sendable {
+            let texture: MTLTexture
+            init(_ texture: MTLTexture) { self.texture = texture }
+        }
+        let texBox = TextureBox(tex)
+        let service = VideoSocketService(directScanoutTextureProvider: { resID, _, _, _, _ in
+            resID == 777 ? texBox.texture : nil
+        })
+        let session = service.attachTestSession(fileDescriptor: serverFD)
+        defer { session.stop() }
+
+        func sendAll(_ data: Data) -> Bool {
+            data.withUnsafeBytes { raw in
+                var off = 0
+                while off < data.count {
+                    let n = Darwin.send(clientFD, raw.baseAddress!.advanced(by: off), data.count - off, 0)
+                    if n <= 0 { return false }
+                    off += n
+                }
+                return true
+            }
+        }
+        func recvAll(_ count: Int) -> Data? {
+            var d = Data(count: count)
+            var got = 0
+            let ok = d.withUnsafeMutableBytes { raw -> Bool in
+                while got < count {
+                    let n = Darwin.recv(clientFD, raw.baseAddress!.advanced(by: got), count - got, 0)
+                    if n <= 0 { return false }
+                    got += n
+                }
+                return true
+            }
+            return ok ? d : nil
+        }
+        func rpc(_ op: VideoOp, payload: Data) -> (VideoReply, Data)? {
+            let hdr = VideoPacketHeader(op: op, payloadLength: UInt32(payload.count)).encode()
+            guard sendAll(hdr), (payload.isEmpty || sendAll(payload)) else { return nil }
+            guard let rHdrData = recvAll(VideoWire.headerSize),
+                  let rHdr = VideoPacketHeader(decoding: rHdrData),
+                  rHdr.isValid,
+                  let rBody = recvAll(Int(rHdr.payloadLength)),
+                  let rep = VideoReply(decoding: rBody) else {
+                return nil
+            }
+            let extra = rBody.count > VideoWire.replySize ? Data(rBody[VideoWire.replySize...]) : Data()
+            return (rep, extra)
+        }
+
+        let openRes = rpc(.open, payload: VideoOpenRequest(codec: .h264, isEncoder: true, width: width, height: height).encode())
+        #expect(openRes?.0.status == VideoWire.statusNone)
+        #expect((openRes?.0.reserved ?? 0) & VideoWire.openFlagScanoutEncode != 0)
+
+        var inReq = VideoInRequest(pts: 0, flags: 0, color: 12, width: width, height: height, dataLength: 0)
+        inReq.reserved = 777
+        #expect(rpc(.input, payload: inReq.encode())?.0.status == VideoWire.statusNone)
+
+        var gotFrame = false
+        for _ in 0..<16 {
+            let outReq = VideoOutRequest(color: 12, eos: true, wait: true, width: width, height: height, stride: width * 4).encode()
+            guard let (rep, extra) = rpc(.output, payload: outReq) else { break }
+            if rep.status == VideoWire.statusPicture && (rep.reserved & VideoWire.encFlagConfig) == 0 {
+                #expect(extra.starts(with: [0x00, 0x00, 0x00, 0x01]))
+                gotFrame = true
+            } else if rep.status == VideoWire.statusEnd {
+                break
+            }
+        }
+        #expect(gotFrame)
+        #expect(rpc(.close, payload: Data())?.0.status == VideoWire.statusNone)
+        #expect(service.stats.directScanoutFramesEncoded == 1)
     }
 }
