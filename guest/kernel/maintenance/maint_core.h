@@ -99,13 +99,39 @@ struct StageOptions {
     bool upgrade_in_place = false;
 };
 
+struct ResultFields {
+    bool ok = false;
+    std::string op;
+    std::optional<std::string> runtime_version;
+    std::optional<uint64_t> trimmed_bytes;
+    std::optional<std::string> firmware_version;
+    std::optional<std::string> firmware_version_code;
+    std::optional<std::string> model;
+    std::string error;
+};
+
+struct OperationMetadata {
+    std::string runtime_version;
+    std::string firmware_version;
+    std::string firmware_version_code;
+    std::string model;
+};
+
 using ProgressCallback = std::function<void(std::string_view phase, int percent, std::string_view detail)>;
 
 // ---- Structured serial protocol formatting ----
 std::string format_progress_line(std::string_view phase, int percent, std::string_view detail);
 std::string format_result_line(bool ok, std::string_view op, std::string_view runtime_version, std::string_view error);
+std::string format_result_line(const ResultFields& fields);
 void emit_progress(std::string_view phase, int percent, std::string_view detail);
 void emit_result(bool ok, std::string_view op, std::string_view runtime_version, std::string_view error);
+void emit_result(const ResultFields& fields);
+
+bool write_operation_metadata(const std::filesystem::path& path, const OperationMetadata& meta, std::string& err);
+bool read_operation_metadata(const std::filesystem::path& path, OperationMetadata& out, std::string& err);
+
+// ---- fstrim output parsing ----
+bool parse_fstrim_output(std::string_view output, uint64_t& trimmed_bytes_out, std::string& err);
 
 // ---- SHA-256 ----
 class Sha256 {
@@ -159,6 +185,7 @@ bool unpack_ramdisk(const std::filesystem::path& image_path,
 std::string generate_serial();
 bool validate_serial(std::string_view serial);
 bool validate_model(std::string_view model);
+bool is_supported_pc_model(std::string_view model);
 std::map<std::string, std::string> parse_para_text(std::string_view text);
 std::string detect_devicetype(const std::filesystem::path& root);
 std::map<std::string, std::string> discover_variants(const std::filesystem::path& root);
@@ -242,7 +269,18 @@ bool run_provision(const std::filesystem::path& mnt_dir,
                    const std::filesystem::path& image_bin,
                    const std::filesystem::path& tar_bin,
                    std::string& runtime_version_out,
-                   std::string& err);
+                   std::string& err,
+                   OperationMetadata* meta_out = nullptr);
+
+bool run_upgrade_firmware(const std::filesystem::path& mnt_dir,
+                          const std::filesystem::path& firmware_dir,
+                          const std::filesystem::path& payload_zst,
+                          const std::filesystem::path& manifest_path,
+                          const std::filesystem::path& config_path,
+                          const std::filesystem::path& image_bin,
+                          const std::filesystem::path& tar_bin,
+                          OperationMetadata& meta_out,
+                          std::string& err);
 
 bool run_upgrade_runtime(const std::filesystem::path& mnt_dir,
                          const std::filesystem::path& payload_zst,

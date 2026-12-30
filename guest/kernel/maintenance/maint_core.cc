@@ -722,21 +722,60 @@ std::string format_progress_line(std::string_view phase, int percent, std::strin
     return out;
 }
 
-std::string format_result_line(bool ok, std::string_view op, std::string_view runtime_version, std::string_view error) {
+std::string format_result_line(const ResultFields& fields) {
     std::string out = "MACMONY_MAINT_RESULT {\"ok\":";
-    out += ok ? "true" : "false";
+    out += fields.ok ? "true" : "false";
     out += ",\"op\":\"";
-    out += json_escape(op);
-    out += "\",\"runtime_version\":\"";
-    out += json_escape(runtime_version);
-    out += "\",\"error\":\"";
-    out += json_escape(error);
+    out += json_escape(fields.op);
+    out += "\"";
+    if (fields.runtime_version.has_value()) {
+        out += ",\"runtime_version\":\"";
+        out += json_escape(*fields.runtime_version);
+        out += "\"";
+    }
+    if (fields.trimmed_bytes.has_value()) {
+        out += ",\"trimmed_bytes\":";
+        out += std::to_string(*fields.trimmed_bytes);
+    }
+    if (fields.firmware_version.has_value()) {
+        out += ",\"firmware_version\":\"";
+        out += json_escape(*fields.firmware_version);
+        out += "\"";
+    }
+    if (fields.firmware_version_code.has_value()) {
+        out += ",\"firmware_version_code\":\"";
+        out += json_escape(*fields.firmware_version_code);
+        out += "\"";
+    }
+    if (fields.model.has_value()) {
+        out += ",\"model\":\"";
+        out += json_escape(*fields.model);
+        out += "\"";
+    }
+    out += ",\"error\":\"";
+    out += json_escape(fields.error);
     out += "\"}";
     return out;
 }
 
+std::string format_result_line(bool ok, std::string_view op, std::string_view runtime_version, std::string_view error) {
+    ResultFields fields;
+    fields.ok = ok;
+    fields.op = std::string(op);
+    fields.runtime_version = std::string(runtime_version);
+    fields.error = std::string(error);
+    return format_result_line(fields);
+}
+
 void emit_progress(std::string_view phase, int percent, std::string_view detail) {
     std::string line = format_progress_line(phase, percent, detail);
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
+void emit_result(const ResultFields& fields) {
+    std::string line = format_result_line(fields);
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
@@ -747,6 +786,107 @@ void emit_result(bool ok, std::string_view op, std::string_view runtime_version,
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+}
+
+bool write_operation_metadata(const fs::path& path, const OperationMetadata& meta, std::string& err) {
+    JsonValue doc = JsonValue::make_object();
+    doc.set("runtime_version", meta.runtime_version);
+    doc.set("firmware_version", meta.firmware_version);
+    doc.set("firmware_version_code", meta.firmware_version_code);
+    doc.set("model", meta.model);
+    return write_file_text(path, doc.dump(-1, true) + "\n", 0644, err);
+}
+
+bool read_operation_metadata(const fs::path& path, OperationMetadata& out, std::string& err) {
+    out = OperationMetadata{};
+    std::string text;
+    if (!read_all_text(path, text, err)) return false;
+    JsonValue doc;
+    if (!parse_json(text, doc, err) || !doc.is_object()) {
+        err = "invalid operation metadata JSON";
+        return false;
+    }
+    if (const auto* v = doc.find("runtime_version"); v && v->is_string()) out.runtime_version = v->as_string();
+    if (const auto* v = doc.find("firmware_version"); v && v->is_string()) out.firmware_version = v->as_string();
+    if (const auto* v = doc.find("firmware_version_code"); v && v->is_string()) out.firmware_version_code = v->as_string();
+    if (const auto* v = doc.find("model"); v && v->is_string()) out.model = v->as_string();
+    return true;
+}
+
+bool parse_fstrim_output(std::string_view output, uint64_t& trimmed_bytes_out, std::string& err) {
+    auto extract_from_line = [](std::string_view line, bool require_trimmed, uint64_t& out) -> bool {
+        static constexpr std::string_view kBytes = "bytes";
+        size_t search_end = line.size();
+        while (search_end >= kBytes.size()) {
+            size_t pos = line.rfind(kBytes, search_end - kBytes.size());
+            if (pos == std::string_view::npos) break;
+
+            size_t after = pos + kBytes.size();
+            bool right_ok = (after == line.size()) ||
+                            std::isspace(static_cast<unsigned char>(line[after])) ||
+                            line[after] == ')' || line[after] == ',' || line[after] == '.';
+            if (right_ok && require_trimmed) {
+                if (line.find("trimmed", after) == std::string_view::npos) {
+                    right_ok = false;
+                }
+            }
+            if (right_ok && pos > 0) {
+                size_t ws = pos;
+                while (ws > 0 && (line[ws - 1] == ' ' || line[ws - 1] == '\t')) --ws;
+                if (ws < pos && ws > 0 && std::isdigit(static_cast<unsigned char>(line[ws - 1]))) {
+                    size_t d_end = ws;
+                    size_t d_start = d_end;
+                    while (d_start > 0 && std::isdigit(static_cast<unsigned char>(line[d_start - 1]))) {
+                        --d_start;
+                    }
+                    bool left_ok = (d_start == 0);
+                    if (!left_ok) {
+                        unsigned char prev = static_cast<unsigned char>(line[d_start - 1]);
+                        left_ok = std::isspace(prev) || prev == '(' || prev == ':' || prev == '=' ||
+                                  prev == ',' || prev == '[';
+                    }
+                    if (left_ok) {
+                        std::string num_str(line.substr(d_start, d_end - d_start));
+                        char* endp = nullptr;
+                        errno = 0;
+                        unsigned long long v = std::strtoull(num_str.c_str(), &endp, 10);
+                        if (errno == 0 && endp && *endp == '\0') {
+                            out = static_cast<uint64_t>(v);
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (pos == 0) break;
+            search_end = pos;
+        }
+        return false;
+    };
+
+    std::vector<std::string_view> lines;
+    size_t start = 0;
+    while (start <= output.size()) {
+        size_t nl = output.find('\n', start);
+        if (nl == std::string_view::npos) nl = output.size();
+        std::string_view ln = output.substr(start, nl - start);
+        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+        if (!ln.empty()) lines.push_back(ln);
+        if (nl == output.size()) break;
+        start = nl + 1;
+    }
+
+    for (bool req_trimmed : {true, false}) {
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+            uint64_t parsed = 0;
+            if (extract_from_line(*it, req_trimmed, parsed)) {
+                trimmed_bytes_out = parsed;
+                return true;
+            }
+        }
+    }
+
+    err = "unable to parse trimmed byte count from fstrim output";
+    return false;
 }
 
 // ---- SHA-256 ----
@@ -1754,6 +1894,10 @@ bool validate_model(std::string_view model) {
         if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
     }
     return true;
+}
+
+bool is_supported_pc_model(std::string_view model) {
+    return model.find(kMatebookVariant) != std::string_view::npos;
 }
 
 std::map<std::string, std::string> parse_para_text(std::string_view text) {
@@ -3630,45 +3774,141 @@ bool verify_provisioned_rootfs(const fs::path& mnt_dir, bool include_llm, std::s
     return true;
 }
 
-bool run_provision(const fs::path& mnt_dir,
-                   const fs::path& firmware_dir,
-                   const fs::path& payload_zst,
-                   const fs::path& manifest_path,
-                   const fs::path& config_path,
-                   const fs::path& image_bin,
-                   const fs::path& tar_bin,
-                   std::string& runtime_version_out,
-                   std::string& err) {
-    auto t0 = std::chrono::steady_clock::now();
+namespace {
 
-    MaintConfig cfg;
-    if (!load_maint_config(config_path, cfg, err)) return false;
+bool remove_tree_safe(const fs::path& target, std::string& err) {
+    struct stat st {};
+    if (::lstat(target.c_str(), &st) != 0) {
+        if (errno == ENOENT) return true;
+        err = "lstat(" + target.string() + "): " + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (::unlink(target.c_str()) != 0 && errno != ENOENT) {
+            err = "unlink(" + target.string() + "): " + std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
+    std::error_code ec;
+    fs::remove_all(target, ec);
+    if (ec) {
+        // Retry after making directories owner-writable (guards read-only mode bits on non-root hosts).
+        ::chmod(target.c_str(), 0700);
+        std::error_code walk_ec;
+        for (const auto& entry : fs::recursive_directory_iterator(
+                 target, fs::directory_options::skip_permission_denied, walk_ec)) {
+            struct stat est {};
+            if (::lstat(entry.path().c_str(), &est) == 0 && S_ISDIR(est.st_mode)) {
+                ::chmod(entry.path().c_str(), (est.st_mode & 07777) | 0700);
+            }
+        }
+        ec.clear();
+        fs::remove_all(target, ec);
+        if (ec) {
+            err = "remove_all(" + target.string() + "): " + ec.message();
+            return false;
+        }
+    }
+    if (path_exists_no_follow(target)) {
+        err = "failed to completely remove " + target.string();
+        return false;
+    }
+    return true;
+}
 
-    RuntimeManifest manifest;
-    if (path_exists_no_follow(manifest_path)) {
-        if (!load_runtime_manifest(manifest_path, manifest, err)) return false;
-        runtime_version_out = manifest.runtime_version;
+bool preflight_update_bin_partitions(const fs::path& zip_path,
+                                     const PackInfo& pack,
+                                     std::vector<PartitionEntry>& all_parts_out,
+                                     std::string& err) {
+    all_parts_out.clear();
+    int zfd = ::open(zip_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (zfd < 0) {
+        err = "open(" + zip_path.string() + "): " + std::strerror(errno);
+        return false;
+    }
+    if (::lseek(zfd, static_cast<off_t>(pack.update_bin_offset), SEEK_SET) < 0) {
+        err = "lseek(" + zip_path.string() + "): " + std::strerror(errno);
+        ::close(zfd);
+        return false;
     }
 
-    fs::path zip_path = firmware_dir / cfg.zip_filename;
-    emit_progress("inspect", 6, "Inspecting firmware package " + cfg.zip_filename);
-    PackInfo pack;
-    if (!look_zip_file(zip_path, pack, err)) return false;
-    emit_progress("inspect", 8, "Verified HOTA archive (" + pack.model + " " + pack.version + ")");
+    z_stream zs {};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+        err = "inflateInit2 failed";
+        ::close(zfd);
+        return false;
+    }
 
-    fs::path root_dir = mnt_dir / "root";
-    fs::path tmp_dir = mnt_dir / ".maint-tmp";
-    if (!ensure_dirs(root_dir, err) || !ensure_dirs(tmp_dir, err)) return false;
+    std::vector<uint8_t> in_buf(65536);
+    std::vector<uint8_t> out_buf(65536);
+    std::vector<uint8_t> head_buf;
+    head_buf.reserve(131072);
+    uint64_t remaining_packed = pack.update_bin_packed;
+    bool stream_eof = false;
 
-    auto cleanup_tmp = [&]() {
-        std::error_code ec;
-        fs::remove_all(tmp_dir, ec);
-    };
+    while (head_buf.size() < 65536 && !stream_eof) {
+        if (zs.avail_in == 0) {
+            if (remaining_packed == 0) break;
+            size_t to_read = static_cast<size_t>(std::min<uint64_t>(in_buf.size(), remaining_packed));
+            ssize_t n = ::read(zfd, in_buf.data(), to_read);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err = "read(" + zip_path.string() + "): " + std::strerror(errno);
+                inflateEnd(&zs);
+                ::close(zfd);
+                return false;
+            }
+            if (n == 0) break;
+            remaining_packed -= static_cast<uint64_t>(n);
+            zs.next_in = in_buf.data();
+            zs.avail_in = static_cast<uInt>(n);
+        }
 
-    JsonValue unpacked_parts = JsonValue::make_array();
-    std::set<std::string> wanted(kWantedPartitions.begin(), kWantedPartitions.end());
+        zs.next_out = out_buf.data();
+        zs.avail_out = static_cast<uInt>(out_buf.size());
+        int ret = inflate(&zs, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            err = "update.bin header inflate failed (zlib code " + std::to_string(ret) + ")";
+            inflateEnd(&zs);
+            ::close(zfd);
+            return false;
+        }
+        size_t produced = out_buf.size() - zs.avail_out;
+        if (produced > 0) {
+            head_buf.insert(head_buf.end(), out_buf.data(), out_buf.data() + produced);
+        }
+        if (ret == Z_STREAM_END) {
+            stream_eof = true;
+        } else if (produced == 0 && zs.avail_in == 0 && remaining_packed == 0) {
+            break;
+        }
+    }
 
-    auto on_part = [&](const PartitionEntry& part, const fs::path& img_path, std::string& perr) -> bool {
+    inflateEnd(&zs);
+    ::close(zfd);
+
+    if (!parse_update_bin_parts(head_buf.data(), head_buf.size(), pack.update_bin_size, all_parts_out, err)) {
+        return false;
+    }
+    std::set<std::string> present;
+    for (const auto& p : all_parts_out) present.insert(p.name);
+    for (const auto& req : kRequiredPartitions) {
+        if (present.find(req) == present.end()) {
+            err = "update.bin is missing required partition: " + req;
+            return false;
+        }
+    }
+    return true;
+}
+
+PartitionHandler make_partition_unpack_handler(const fs::path& mnt_dir,
+                                               const fs::path& root_dir,
+                                               const fs::path& image_bin,
+                                               bool include_llm,
+                                               JsonValue& unpacked_parts) {
+    return [mnt_dir, root_dir, image_bin, include_llm, &unpacked_parts](
+               const PartitionEntry& part, const fs::path& img_path, std::string& perr) -> bool {
         if (part.name.rfind("updater_ramdisk", 0) == 0) {
             size_t count = 0;
             if (!unpack_ramdisk(img_path, mnt_dir / "recovery", count, perr)) return false;
@@ -3691,7 +3931,7 @@ bool run_provision(const fs::path& mnt_dir,
             as_dir,
             root_dir.string(),
         };
-        if (!cfg.include_llm) {
+        if (!include_llm) {
             args.emplace_back(kDefaultLlmSkipPath);
         }
         int rc = 0;
@@ -3710,12 +3950,61 @@ bool run_provision(const fs::path& mnt_dir,
         item.set("unpack_output", trimmed);
         size_t sp = trimmed.find(' ');
         std::string first_tok = (sp == std::string::npos) ? trimmed : trimmed.substr(0, sp);
-        if (!first_tok.empty() && std::all_of(first_tok.begin(), first_tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        if (!first_tok.empty() &&
+            std::all_of(first_tok.begin(), first_tok.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
             item.set("reported_bytes", static_cast<int64_t>(std::strtoull(first_tok.c_str(), nullptr, 10)));
         }
         unpacked_parts.as_array_mut().push_back(std::move(item));
         return true;
     };
+}
+
+}  // namespace
+
+bool run_provision(const fs::path& mnt_dir,
+                   const fs::path& firmware_dir,
+                   const fs::path& payload_zst,
+                   const fs::path& manifest_path,
+                   const fs::path& config_path,
+                   const fs::path& image_bin,
+                   const fs::path& tar_bin,
+                   std::string& runtime_version_out,
+                   std::string& err,
+                   OperationMetadata* meta_out) {
+    auto t0 = std::chrono::steady_clock::now();
+
+    MaintConfig cfg;
+    if (!load_maint_config(config_path, cfg, err)) return false;
+
+    RuntimeManifest manifest;
+    if (path_exists_no_follow(manifest_path)) {
+        if (!load_runtime_manifest(manifest_path, manifest, err)) return false;
+        runtime_version_out = manifest.runtime_version;
+    }
+
+    fs::path zip_path = firmware_dir / cfg.zip_filename;
+    emit_progress("inspect", 6, "Inspecting firmware package " + cfg.zip_filename);
+    PackInfo pack;
+    if (!look_zip_file(zip_path, pack, err)) return false;
+    if (!pack.model.empty() && !is_supported_pc_model(pack.model)) {
+        err = "unsupported firmware model '" + pack.model +
+              "' (HarmonyOS PC provisioning requires model containing HAD-W24)";
+        return false;
+    }
+    emit_progress("inspect", 8, "Verified HOTA archive (" + pack.model + " " + pack.version + ")");
+
+    fs::path root_dir = mnt_dir / "root";
+    fs::path tmp_dir = mnt_dir / ".maint-tmp";
+    if (!ensure_dirs(root_dir, err) || !ensure_dirs(tmp_dir, err)) return false;
+
+    auto cleanup_tmp = [&]() {
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+    };
+
+    JsonValue unpacked_parts = JsonValue::make_array();
+    std::set<std::string> wanted(kWantedPartitions.begin(), kWantedPartitions.end());
+    auto on_part = make_partition_unpack_handler(mnt_dir, root_dir, image_bin, cfg.include_llm, unpacked_parts);
 
     std::vector<PartitionEntry> all_parts;
     if (!stream_extract_partitions(zip_path, pack, tmp_dir, wanted, on_part,
@@ -3773,7 +4062,7 @@ bool run_provision(const fs::path& mnt_dir,
 
     // Stage runtime from payload.tar.zst
     emit_progress("stage_runtime", 85, "Extracting guest runtime payload");
-    fs::path payload_tmp = "/tmp/macmony-payload";
+    fs::path payload_tmp = fs::path("/tmp") / ("macmony-payload." + std::to_string(::getpid()));
     std::error_code ec;
     fs::remove_all(payload_tmp, ec);
     if (!extract_payload_tar_zst(payload_zst, payload_tmp, tar_bin,
@@ -3793,6 +4082,348 @@ bool run_provision(const fs::path& mnt_dir,
 
     emit_progress("stage_runtime", 94, "Verifying staged rootfs integrity");
     if (!verify_provisioned_rootfs(mnt_dir, cfg.include_llm, err)) return false;
+
+    if (meta_out) {
+        meta_out->runtime_version = runtime_version_out;
+        meta_out->firmware_version = pack.version;
+        meta_out->firmware_version_code = pack.version_code;
+        meta_out->model = pack.model;
+    }
+    return true;
+}
+
+bool run_upgrade_firmware(const fs::path& mnt_dir,
+                          const fs::path& firmware_dir,
+                          const fs::path& payload_zst,
+                          const fs::path& manifest_path,
+                          const fs::path& config_path,
+                          const fs::path& image_bin,
+                          const fs::path& tar_bin,
+                          OperationMetadata& meta_out,
+                          std::string& err) {
+    auto t0 = std::chrono::steady_clock::now();
+    meta_out = OperationMetadata{};
+
+    MaintConfig cfg;
+    if (!load_maint_config(config_path, cfg, err)) return false;
+
+    RuntimeManifest manifest;
+    if (path_exists_no_follow(manifest_path)) {
+        if (!load_runtime_manifest(manifest_path, manifest, err)) return false;
+        meta_out.runtime_version = manifest.runtime_version;
+    }
+
+    // 1. Pre-flight verification of existing container preservation invariants BEFORE mutating anything.
+    fs::path root_dir = mnt_dir / "root";
+    fs::path data_dir = root_dir / "data";
+    struct stat data_st_before {};
+    if (::lstat(data_dir.c_str(), &data_st_before) != 0 || !S_ISDIR(data_st_before.st_mode)) {
+        err = "upgrade-firmware requires existing /root/data directory";
+        return false;
+    }
+    const ino_t data_ino_before = data_st_before.st_ino;
+
+    {
+        struct stat pay_st {};
+        if (::stat(payload_zst.c_str(), &pay_st) != 0 || !S_ISREG(pay_st.st_mode) || pay_st.st_size == 0) {
+            err = "payload.tar.zst is missing or unreadable: " + payload_zst.string();
+            return false;
+        }
+        if (manifest.payload_bytes > 0 && static_cast<uint64_t>(pay_st.st_size) != manifest.payload_bytes) {
+            err = "payload.tar.zst size mismatch before upgrade: got " +
+                  std::to_string(static_cast<uint64_t>(pay_st.st_size)) +
+                  ", expected " + std::to_string(manifest.payload_bytes);
+            return false;
+        }
+        if (!manifest.payload_sha256.empty()) {
+            std::string pre_sha;
+            if (!sha256_file_hex(payload_zst, pre_sha, nullptr, err)) {
+                err = "failed to verify payload.tar.zst before upgrade: " + err;
+                return false;
+            }
+            if (pre_sha != manifest.payload_sha256) {
+                err = "payload.tar.zst SHA-256 mismatch before upgrade: got " + pre_sha +
+                      ", expected " + manifest.payload_sha256;
+                return false;
+            }
+        }
+    }
+
+    fs::path tee_root_path = root_dir / "dev" / "msh_tee" / "huks" / "root";
+    bool has_tee_root_before = false;
+    std::string tee_root_sha_before;
+    if (path_exists_no_follow(tee_root_path)) {
+        if (!sha256_file_hex(tee_root_path, tee_root_sha_before, nullptr, err)) {
+            err = "failed to hash existing /root/dev/msh_tee/huks/root: " + err;
+            return false;
+        }
+        has_tee_root_before = true;
+    }
+
+    fs::path identity_path = mnt_dir / "identity.json";
+    bool has_identity_before = false;
+    std::string identity_sha_before;
+    std::string preserved_devmodel;
+    std::string preserved_vendorcountry;
+    std::string preserved_zone;
+    if (path_exists_no_follow(identity_path)) {
+        if (!sha256_file_hex(identity_path, identity_sha_before, nullptr, err)) {
+            err = "failed to hash existing identity.json: " + err;
+            return false;
+        }
+        has_identity_before = true;
+        std::string id_txt, ignore_err;
+        JsonValue id_doc;
+        if (read_all_text(identity_path, id_txt, ignore_err) && parse_json(id_txt, id_doc, ignore_err)) {
+            if (const auto* v = id_doc.find("devmodel"); v && v->is_string()) preserved_devmodel = v->as_string();
+            if (const auto* v = id_doc.find("vendorcountry"); v && v->is_string()) preserved_vendorcountry = v->as_string();
+            if (const auto* v = id_doc.find("ohos.boot.msh_zone"); v && v->is_string()) preserved_zone = v->as_string();
+        }
+    }
+
+    fs::path cmdline_path = mnt_dir / "cmdline";
+    bool has_cmdline_before = false;
+    std::string cmdline_sha_before;
+    if (path_exists_no_follow(cmdline_path)) {
+        if (!sha256_file_hex(cmdline_path, cmdline_sha_before, nullptr, err)) {
+            err = "failed to hash existing cmdline: " + err;
+            return false;
+        }
+        has_cmdline_before = true;
+    }
+
+    fs::path fake_cmdline_path = root_dir / ".fake" / "proc" / "cmdline";
+    bool has_fake_cmdline_before = false;
+    std::string fake_cmdline_sha_before;
+    if (path_exists_no_follow(fake_cmdline_path)) {
+        if (!sha256_file_hex(fake_cmdline_path, fake_cmdline_sha_before, nullptr, err)) {
+            err = "failed to hash existing .fake/proc/cmdline: " + err;
+            return false;
+        }
+        has_fake_cmdline_before = true;
+    }
+
+    fs::path zone_path = root_dir / "dev" / "msh" / "zone";
+    bool has_zone_before = false;
+    std::string zone_sha_before;
+    if (path_exists_no_follow(zone_path)) {
+        if (!sha256_file_hex(zone_path, zone_sha_before, nullptr, err)) {
+            err = "failed to hash existing /root/dev/msh/zone: " + err;
+            return false;
+        }
+        has_zone_before = true;
+    }
+
+    JsonValue existing_meta = JsonValue::make_object();
+    if (path_exists_no_follow(mnt_dir / "container.json")) {
+        std::string meta_txt, ignore_err;
+        JsonValue parsed;
+        if (read_all_text(mnt_dir / "container.json", meta_txt, ignore_err) &&
+            parse_json(meta_txt, parsed, ignore_err) && parsed.is_object()) {
+            existing_meta = std::move(parsed);
+        }
+    }
+
+    // 2. Inspect firmware ZIP64 + update.bin TLV type-5 and enforce HAD-W24 PC model BEFORE any mutation!
+    fs::path zip_path = firmware_dir / cfg.zip_filename;
+    emit_progress("inspect", 6, "Inspecting firmware package " + cfg.zip_filename);
+    PackInfo pack;
+    if (!look_zip_file(zip_path, pack, err)) return false;
+    if (!is_supported_pc_model(pack.model)) {
+        err = "unsupported firmware model '" + pack.model +
+              "' (HarmonyOS PC upgrade requires model containing HAD-W24)";
+        return false;
+    }
+
+    std::vector<PartitionEntry> preflight_parts;
+    if (!preflight_update_bin_partitions(zip_path, pack, preflight_parts, err)) {
+        return false;
+    }
+    emit_progress("inspect", 8, "Verified HOTA archive (" + pack.model + " " + pack.version + ")");
+
+    // 3. Remove ONLY old read-only firmware subtrees and stale original backups.
+    //    NEVER touch root/data, root/dev/msh_tee, identity.json, cmdline, root/.fake, or run.
+    emit_progress("inspect", 9, "Replacing previous read-only firmware partitions");
+    const std::array<fs::path, 7> removable_subtrees = {
+        root_dir / "system",
+        root_dir / "vendor",
+        root_dir / "chip_prod",
+        root_dir / "sys_prod",
+        root_dir / "cust",
+        mnt_dir / "recovery",
+        mnt_dir / "original",
+    };
+    for (const auto& sub : removable_subtrees) {
+        if (!remove_tree_safe(sub, err)) return false;
+    }
+
+    // 4. Stream-inflate, SHA-256 verify, and unpack all wanted partitions from the new firmware.
+    fs::path tmp_dir = mnt_dir / ".maint-tmp";
+    if (!ensure_dirs(tmp_dir, err)) return false;
+    auto cleanup_tmp = [&]() {
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+    };
+
+    JsonValue unpacked_parts = JsonValue::make_array();
+    std::set<std::string> wanted(kWantedPartitions.begin(), kWantedPartitions.end());
+    auto on_part = make_partition_unpack_handler(mnt_dir, root_dir, image_bin, cfg.include_llm, unpacked_parts);
+
+    std::vector<PartitionEntry> all_parts;
+    if (!stream_extract_partitions(zip_path, pack, tmp_dir, wanted, on_part,
+                                   [](std::string_view phase, int pct, std::string_view detail) {
+                                       emit_progress(phase, pct, detail);
+                                   },
+                                   all_parts, err)) {
+        cleanup_tmp();
+        return false;
+    }
+    cleanup_tmp();
+
+    // 5. Verify newly unpacked firmware is HarmonyOS PC (2in1).
+    std::string dt = detect_devicetype(root_dir);
+    if (dt != kMatebookDeviceType) {
+        err = "upgraded firmware is not a HarmonyOS PC (2in1) build: expected const.product.devicetype=2in1, found '" + dt + "'";
+        return false;
+    }
+
+    // 6. Re-ensure top-level symlinks & standard runtime dirs without disturbing root/data.
+    if (!prepare_rootfs_skeleton(root_dir, mnt_dir, err)) return false;
+
+    // Preserve existing identity.json / cmdline / oemSn / zone; only refresh .fake/proc/dsmm/dsl if missing.
+    if (!path_exists_no_follow(fake_cmdline_path) && path_exists_no_follow(cmdline_path)) {
+        if (!copy_file_with_mode(cmdline_path, fake_cmdline_path, 0644, err)) return false;
+    }
+    fs::path fake_dsl = root_dir / ".fake" / "proc" / "dsmm" / "dsl";
+    if (!path_exists_no_follow(fake_dsl)) {
+        std::string fw_para_text;
+        auto variants = discover_variants(root_dir);
+        std::string variant = resolve_variant(variants, preserved_devmodel, kMatebookVariant);
+        if (auto it = variants.find(variant); it != variants.end()) {
+            fw_para_text += it->second;
+            fw_para_text.push_back('\n');
+        }
+        std::string sys_hw_defaults, ignore_err;
+        if (read_all_text(root_dir / "sys_prod" / "etc" / "param" / "hw_defaults.para", sys_hw_defaults, ignore_err)) {
+            fw_para_text += sys_hw_defaults;
+        }
+        std::string dsl = build_dsl_params(fw_para_text, "0", {{std::string(kDeviceTypeParam), dt}});
+        if (!write_file_text(fake_dsl, dsl, 0644, err)) return false;
+    }
+
+    // 7. Stage payload.tar.zst (fresh original/ backups from new firmware, vendor/etc/init -> init.hw,
+    //    msh.para, oobe_page.json, config amendments, fresh patch_musl, msh, drivers, chip, Mesa, daemons).
+    emit_progress("stage_runtime", 85, "Extracting guest runtime payload");
+    fs::path payload_tmp = fs::path("/tmp") / ("macmony-payload." + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(payload_tmp, ec);
+    if (!extract_payload_tar_zst(payload_zst, payload_tmp, tar_bin,
+                                 manifest.payload_sha256, manifest.payload_bytes, err)) {
+        fs::remove_all(payload_tmp, ec);
+        return false;
+    }
+
+    emit_progress("stage_runtime", 89, "Staging HarmonyOS drivers, Mesa, and musl patches");
+    StageOptions sopts;
+    sopts.zone = !preserved_zone.empty() ? preserved_zone : cfg.zone;
+    sopts.runtime_version = meta_out.runtime_version;
+    sopts.upgrade_in_place = true;
+    bool staged = stage_rootfs(mnt_dir, payload_tmp, sopts, err);
+    fs::remove_all(payload_tmp, ec);
+    if (!staged) return false;
+
+    // 8. Verify staged rootfs integrity AND 100% preservation of user data, TEE secrets, and identity.
+    emit_progress("stage_runtime", 93, "Verifying preserved data and staged rootfs integrity");
+    if (!verify_provisioned_rootfs(mnt_dir, cfg.include_llm, err)) return false;
+
+    struct stat data_st_after {};
+    if (::lstat(data_dir.c_str(), &data_st_after) != 0 || !S_ISDIR(data_st_after.st_mode) ||
+        data_st_after.st_ino != data_ino_before) {
+        err = "/root/data inode changed during upgrade-firmware";
+        return false;
+    }
+    if (has_tee_root_before) {
+        std::string tee_root_sha_after;
+        if (!sha256_file_hex(tee_root_path, tee_root_sha_after, nullptr, err) ||
+            tee_root_sha_after != tee_root_sha_before) {
+            err = "/root/dev/msh_tee/huks/root changed during upgrade-firmware";
+            return false;
+        }
+    }
+    if (has_identity_before) {
+        std::string identity_sha_after;
+        if (!sha256_file_hex(identity_path, identity_sha_after, nullptr, err) ||
+            identity_sha_after != identity_sha_before) {
+            err = "identity.json changed during upgrade-firmware";
+            return false;
+        }
+    }
+    if (has_cmdline_before) {
+        std::string cmdline_sha_after;
+        if (!sha256_file_hex(cmdline_path, cmdline_sha_after, nullptr, err) ||
+            cmdline_sha_after != cmdline_sha_before) {
+            err = "cmdline changed during upgrade-firmware";
+            return false;
+        }
+    }
+    if (has_fake_cmdline_before) {
+        std::string fake_cmdline_sha_after;
+        if (!sha256_file_hex(fake_cmdline_path, fake_cmdline_sha_after, nullptr, err) ||
+            fake_cmdline_sha_after != fake_cmdline_sha_before) {
+            err = ".fake/proc/cmdline changed during upgrade-firmware";
+            return false;
+        }
+    }
+    if (has_zone_before) {
+        std::string zone_sha_after;
+        if (!sha256_file_hex(zone_path, zone_sha_after, nullptr, err) ||
+            zone_sha_after != zone_sha_before) {
+            err = "/root/dev/msh/zone changed during upgrade-firmware";
+            return false;
+        }
+    }
+
+    // 9. Update container.json while retaining prior provisioning metadata (e.g. provisioned_at).
+    struct stat zst_stat {};
+    uint64_t zip_size = (::stat(zip_path.c_str(), &zst_stat) == 0) ? static_cast<uint64_t>(zst_stat.st_size) : 0;
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    JsonValue all_parts_json = JsonValue::make_array();
+    for (const auto& p : all_parts) {
+        JsonValue po = JsonValue::make_object();
+        po.set("name", p.name);
+        po.set("sha256", p.sha256);
+        po.set("size", static_cast<int64_t>(p.size));
+        all_parts_json.as_array_mut().push_back(std::move(po));
+    }
+    JsonValue skipped = JsonValue::make_array();
+    if (!cfg.include_llm) skipped.as_array_mut().emplace_back(std::string(kDefaultLlmSkipPath));
+
+    existing_meta.set("all_manifest_partitions", std::move(all_parts_json));
+    existing_meta.set("devicetype", dt);
+    if (!existing_meta.find("devmodel")) {
+        existing_meta.set("devmodel", preserved_devmodel.empty() ? std::string(kMatebookVariant) : preserved_devmodel);
+    }
+    existing_meta.set("elapsed_seconds", elapsed);
+    existing_meta.set("host_case_sensitive_fs", true);
+    existing_meta.set("kind", "pc");
+    existing_meta.set("model", pack.model);
+    existing_meta.set("skipped_paths", std::move(skipped));
+    existing_meta.set("source_zip", cfg.zip_filename);
+    existing_meta.set("source_zip_size", static_cast<int64_t>(zip_size));
+    existing_meta.set("unpacked_partitions", std::move(unpacked_parts));
+    existing_meta.set("upgraded_at", utc_now_iso8601());
+    if (!existing_meta.find("vendorcountry")) {
+        std::string vc = !preserved_vendorcountry.empty() ? preserved_vendorcountry : detect_vendorcountry(root_dir);
+        existing_meta.set("vendorcountry", vc.empty() ? std::string(kMatebookCountry) : vc);
+    }
+    existing_meta.set("version", pack.version);
+    existing_meta.set("version_code", pack.version_code);
+    if (!write_file_text(mnt_dir / "container.json", existing_meta.dump(2, true) + "\n", 0644, err)) return false;
+
+    meta_out.firmware_version = pack.version;
+    meta_out.firmware_version_code = pack.version_code;
+    meta_out.model = pack.model;
     return true;
 }
 
@@ -3809,7 +4440,7 @@ bool run_upgrade_runtime(const fs::path& mnt_dir,
     }
 
     emit_progress("stage_runtime", 25, "Extracting guest runtime payload");
-    fs::path payload_tmp = "/tmp/macmony-payload";
+    fs::path payload_tmp = fs::path("/tmp") / ("macmony-payload." + std::to_string(::getpid()));
     std::error_code ec;
     fs::remove_all(payload_tmp, ec);
     if (!extract_payload_tar_zst(payload_zst, payload_tmp, tar_bin,

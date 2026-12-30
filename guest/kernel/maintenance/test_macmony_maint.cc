@@ -935,6 +935,493 @@ void test_zstd_payload_extract_and_sha_check() {
     CHECK(err.find("SHA-256 mismatch") != std::string::npos);
 }
 
+void test_fstrim_output_parsing_and_result_protocol() {
+    uint64_t trimmed = 0;
+    std::string err;
+
+    // BusyBox fstrim -v format
+    CHECK(parse_fstrim_output("/mnt/rootfs: 1234567890 bytes trimmed\n", trimmed, err));
+    CHECK(trimmed == 1234567890ull);
+
+    CHECK(parse_fstrim_output("/mnt/rootfs: 0 bytes trimmed\n", trimmed, err));
+    CHECK(trimmed == 0ull);
+
+    // util-linux fstrim -v format
+    CHECK(parse_fstrim_output("/mnt/rootfs: 12.3 GiB (13207024435 bytes) trimmed\n", trimmed, err));
+    CHECK(trimmed == 13207024435ull);
+
+    CHECK(parse_fstrim_output("/mnt/rootfs: 0 B (0 bytes) trimmed\r\n", trimmed, err));
+    CHECK(trimmed == 0ull);
+
+    // Standalone "<n> bytes" and multiline output with preceding warning
+    CHECK(parse_fstrim_output("9876543210 bytes", trimmed, err));
+    CHECK(trimmed == 9876543210ull);
+
+    CHECK(parse_fstrim_output("fstrim: note 4096 bytes minlen\n/mnt/rootfs: 524288000 bytes trimmed\n", trimmed, err));
+    CHECK(trimmed == 524288000ull);
+
+    // Large uint64 values including > 32-bit and UINT64_MAX
+    CHECK(parse_fstrim_output("/mnt/rootfs: 549755813888 bytes trimmed", trimmed, err));
+    CHECK(trimmed == 549755813888ull);
+
+    CHECK(parse_fstrim_output("/mnt/rootfs: 18446744073709551615 bytes trimmed", trimmed, err));
+    CHECK(trimmed == UINT64_MAX);
+
+    // Invalid inputs must be rejected
+    CHECK(!parse_fstrim_output("", trimmed, err));
+    CHECK(!parse_fstrim_output("fstrim: /mnt/rootfs: FITRIM ioctl failed: Operation not supported\n", trimmed, err));
+    CHECK(!parse_fstrim_output("/mnt/rootfs: -4096 bytes trimmed\n", trimmed, err));
+    CHECK(!parse_fstrim_output("/mnt/rootfs: 1.5 bytes trimmed\n", trimmed, err));
+    CHECK(!parse_fstrim_output("/mnt/rootfs: 18446744073709551616 bytes trimmed\n", trimmed, err));
+    CHECK(!parse_fstrim_output("/mnt/rootfs: abc123 bytes trimmed\n", trimmed, err));
+
+    // Model support helper
+    CHECK(is_supported_pc_model("HAD-W24"));
+    CHECK(is_supported_pc_model("HUAWEI HAD-W24"));
+    CHECK(is_supported_pc_model("HAD-W24-W09"));
+    CHECK(!is_supported_pc_model("ALN-AL00"));
+    CHECK(!is_supported_pc_model("MNA-AL00"));
+    CHECK(!is_supported_pc_model(""));
+
+    // Structured result formatting for trim & upgrade-firmware & provision
+    JsonValue doc;
+    ResultFields trim_ok;
+    trim_ok.ok = true;
+    trim_ok.op = "trim";
+    trim_ok.trimmed_bytes = 549755813888ull;
+    std::string trim_line = format_result_line(trim_ok);
+    CHECK(trim_line == "MACMONY_MAINT_RESULT {\"ok\":true,\"op\":\"trim\",\"trimmed_bytes\":549755813888,\"error\":\"\"}");
+    CHECK(parse_json(trim_line.substr(std::strlen("MACMONY_MAINT_RESULT ")), doc, err));
+    CHECK(doc.find("ok")->as_bool() == true);
+    CHECK(doc.find("op")->as_string() == "trim");
+    CHECK(doc.find("trimmed_bytes")->as_int() == 549755813888ll);
+    CHECK(doc.find("runtime_version") == nullptr);
+
+    ResultFields trim_fail;
+    trim_fail.ok = false;
+    trim_fail.op = "trim";
+    trim_fail.error = "fstrim failed";
+    std::string trim_fail_line = format_result_line(trim_fail);
+    CHECK(trim_fail_line == "MACMONY_MAINT_RESULT {\"ok\":false,\"op\":\"trim\",\"error\":\"fstrim failed\"}");
+
+    ResultFields up_ok;
+    up_ok.ok = true;
+    up_ok.op = "upgrade-firmware";
+    up_ok.runtime_version = "8fbf0407ee835491";
+    up_ok.firmware_version = "7.0.0.105";
+    up_ok.firmware_version_code = "20700105";
+    up_ok.model = "HAD-W24";
+    std::string up_line = format_result_line(up_ok);
+    CHECK(up_line ==
+          "MACMONY_MAINT_RESULT {\"ok\":true,\"op\":\"upgrade-firmware\",\"runtime_version\":\"8fbf0407ee835491\","
+          "\"firmware_version\":\"7.0.0.105\",\"firmware_version_code\":\"20700105\",\"model\":\"HAD-W24\",\"error\":\"\"}");
+    CHECK(parse_json(up_line.substr(std::strlen("MACMONY_MAINT_RESULT ")), doc, err));
+    CHECK(doc.find("firmware_version")->as_string() == "7.0.0.105");
+    CHECK(doc.find("firmware_version_code")->as_string() == "20700105");
+    CHECK(doc.find("model")->as_string() == "HAD-W24");
+
+    // OperationMetadata write/read round-trip
+    TempDirGuard tmp("maint-meta");
+    OperationMetadata meta_in{"abcd1234abcd1234", "7.0.0.130", "20700130", "HAD-W24"};
+    fs::path meta_path = tmp.path / "meta.json";
+    CHECK(write_operation_metadata(meta_path, meta_in, err));
+    OperationMetadata meta_out;
+    CHECK(read_operation_metadata(meta_path, meta_out, err));
+    CHECK(meta_out.runtime_version == meta_in.runtime_version);
+    CHECK(meta_out.firmware_version == meta_in.firmware_version);
+    CHECK(meta_out.firmware_version_code == meta_in.firmware_version_code);
+    CHECK(meta_out.model == meta_in.model);
+}
+
+void build_test_payload_zst(const fs::path& work_dir,
+                            const std::string& runtime_version,
+                            const std::string& msh_tag,
+                            fs::path& zst_out,
+                            fs::path& manifest_out) {
+    fs::path payload = work_dir / ("pay_src_" + runtime_version);
+    write_text(payload / "msh", "MSH_" + msh_tag);
+    write_text(payload / "msh.entry", "0x2000010000\n");
+    write_text(payload / "macmony-boot.sh", "#!/bin/sh\necho " + msh_tag + "\n");
+    write_text(payload / "macmony_inputd", "INPUTD_" + msh_tag);
+    write_text(payload / "macmony_sideloadd", "SIDELOADD_" + msh_tag);
+    write_text(payload / "runtime/calls.h", "#define CALLS(X) X(56)X(172)\n");
+    write_text(payload / "overlay/vendor_etc/fstab.msh", "/dev/msh/misc /misc none none nofail\n");
+    write_text(payload / "overlay/vendor_etc/init.msh.cfg",
+               R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]},{"name":"param:bootevent.boot.completed=true","cmds":["start msh_awake"]}],"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]}]})");
+    write_text(payload / "overlay/masked", "/system/etc/init/teecd.cfg\n/system/lib64/remove_me.so\n");
+    write_text(payload / "overlay/empty.cfg", "{\"jobs\":[],\"services\":[]}\n");
+    write_text(payload / "overlay/multimodalinput/ptr.json", "{}\n");
+    for (const char* b : {"hdfload", "msh_zone", "msh_follow", "libteec.so", "libmsh_recovery.so"}) {
+        write_text(payload / "drivers/bin" / b, "BIN_" + msh_tag);
+    }
+    write_text(payload / "drivers/vendor/lib64/passthrough/vulkan.msh.so", "VK_" + msh_tag);
+    write_text(payload / "chip/out/libpin_auth_interface_service_3.0.z.so", "PIN");
+    write_text(payload / "chip/out/libuser_auth_interface_service_4.1.z.so", "UA");
+    write_text(payload / "chip/out/libhuks_ca_hdi.z.so", "HUKS");
+    write_text(payload / "mesa/out/libvulkan_virtio.so", "VENUS_" + msh_tag);
+    write_text(payload / "mesa/out/gles/libEGL_impl.so", "EGL");
+    write_text(payload / "mesa/out/gles/libgallium-27.0.0-devel.so", "GAL");
+
+    fs::path tar_path = work_dir / ("payload_" + runtime_version + ".tar");
+    std::string tar_cmd = "COPYFILE_DISABLE=1 tar --format ustar -cf '" + tar_path.string() +
+                          "' -C '" + payload.string() + "' .";
+    assert(std::system(tar_cmd.c_str()) == 0);
+
+    auto tar_bytes = read_bytes(tar_path);
+    std::vector<uint8_t> zst_bytes(ZSTD_compressBound(tar_bytes.size()));
+    size_t csz = ZSTD_compress(zst_bytes.data(), zst_bytes.size(), tar_bytes.data(), tar_bytes.size(), 3);
+    assert(!ZSTD_isError(csz));
+    zst_bytes.resize(csz);
+
+    zst_out = work_dir / ("payload_" + runtime_version + ".tar.zst");
+    write_bytes(zst_out, zst_bytes);
+    std::string sha = sha256_bytes_hex(zst_bytes.data(), zst_bytes.size());
+
+    manifest_out = work_dir / ("runtime-manifest_" + runtime_version + ".json");
+    JsonValue mf = JsonValue::make_object();
+    mf.set("schemaVersion", 1);
+    mf.set("runtimeVersion", runtime_version);
+    mf.set("payloadSha256", sha);
+    mf.set("payloadBytes", static_cast<int64_t>(zst_bytes.size()));
+    write_text(manifest_out, mf.dump(2, false) + "\n");
+}
+
+fs::path create_mock_image_script(const fs::path& script_path,
+                                  const fs::path& musl_elf_path,
+                                  const fs::path& init_elf_path,
+                                  const std::string& devicetype,
+                                  const std::string& composer_host_id,
+                                  const std::string& fw_tag) {
+    std::ostringstream sh;
+    sh << "#!/bin/sh\n"
+       << "set -eu\n"
+       << "IMG=\"$1\"; FROM=\"$2\"; AS=\"$3\"; OUT=\"$4\"\n"
+       << "BASE=\"$(basename \"$IMG\" .image)\"\n"
+       << "case \"$BASE\" in\n"
+       << "  system)\n"
+       << "    mkdir -p \"$OUT/system/lib\" \"$OUT/system/bin\" \"$OUT/system/etc/init\" \"$OUT/system/etc/storage_daemon\"\n"
+       << "    cp '" << musl_elf_path.string() << "' \"$OUT/system/lib/ld-musl-aarch64.so.1\"\n"
+       << "    cp '" << init_elf_path.string() << "' \"$OUT/system/bin/init\"\n"
+       << "    cp '" << init_elf_path.string() << "' \"$OUT/system/bin/render_service\"\n"
+       << "    printf '%s\\n' '" << fw_tag << "' > \"$OUT/system/fw_marker.txt\"\n"
+       << "    printf 'sysPattern /a label disk flag 0\\n' > \"$OUT/system/etc/storage_daemon/disk_config\"\n"
+       << "    printf '{}' > \"$OUT/system/etc/init/teecd.cfg\"\n"
+       << "    echo '123456 bytes'\n"
+       << "    ;;\n"
+       << "  vendor)\n"
+       << "    mkdir -p \"$OUT/vendor/etc/init\" \"$OUT/vendor/etc/audio\"\n"
+       << "    printf '{}\\n' > \"$OUT/vendor/etc/init/hw_" << fw_tag << ".cfg\"\n"
+       << "    printf '<adapter name=\"primary\" supportPipes=\"p,f\"><pipe name=\"p\"></pipe><pipe name=\"f\">FLAG_FAST</pipe></adapter>' > \"$OUT/vendor/etc/audio/audio_policy_config.xml\"\n"
+       << "    echo '65432 bytes'\n"
+       << "    ;;\n"
+       << "  sys_prod)\n"
+       << "    mkdir -p \"$OUT/sys_prod/etc/param\" \"$OUT/sys_prod/variant/hw_oem/HAD-W24/etc/param\" \"$OUT/sys_prod/etc/xml\" \"$OUT/sys_prod/etc/window/resources\"\n"
+       << "    printf 'const.product.devicetype=\"" << devicetype << "\"\\nconst.hds.immersive_material_level=1\\n' > \"$OUT/sys_prod/etc/param/hw_defaults.para\"\n"
+       << "    printf 'const.product.name=\"HUAWEI MateBook Pro\"\\nconst.product.model=\"HAD-W24\"\\n' > \"$OUT/sys_prod/variant/hw_oem/HAD-W24/etc/param/hw_defaults.para\"\n"
+       << "    printf '<tag><x>yes</x></tag>' > \"$OUT/sys_prod/etc/xml/compose_package_content.xml\"\n"
+       << "    printf '<Configs><dpi>304</dpi></Configs>' > \"$OUT/sys_prod/etc/window/resources/display_manager_config.xml\"\n"
+       << "    echo '54321 bytes'\n"
+       << "    ;;\n"
+       << "  chip_prod)\n"
+       << "    mkdir -p \"$OUT/chip_prod/etc/init\"\n"
+       << "    printf '{\"services\":[{\"name\":\"composer_host\",\"path\":[\"/vendor/bin/hdf_devhost\",\"-i\",\"" << composer_host_id << "\",\"-n\",\"composer_host\"]}]}\\n' > \"$OUT/chip_prod/etc/init/hdf_devhost.cfg\"\n"
+       << "    echo '11111 bytes'\n"
+       << "    ;;\n"
+       << "  cust)\n"
+       << "    mkdir -p \"$OUT/cust/hw/cn\"\n"
+       << "    printf '%s\\n' '" << fw_tag << "' > \"$OUT/cust/hw/cn/cust_marker.txt\"\n"
+       << "    echo '4096 bytes'\n"
+       << "    ;;\n"
+       << "  *)\n"
+       << "    echo \"unexpected partition $BASE\" >&2\n"
+       << "    exit 1\n"
+       << "    ;;\n"
+       << "esac\n";
+    write_text(script_path, sh.str());
+    ::chmod(script_path.c_str(), 0755);
+    return script_path;
+}
+
+void test_upgrade_firmware_model_mismatch_and_preflight_rejection() {
+    TempDirGuard tmp("maint-upfw-reject");
+    fs::path mnt = tmp.path / "mnt";
+    fs::path root = mnt / "root";
+    fs::path fw_dir = tmp.path / "firmware";
+    fs::path cfg_path = tmp.path / "maint_config.json";
+
+    // Seed existing container
+    write_text(root / "data/user_note.txt", "do not lose me");
+    write_text(root / "system/old_marker.txt", "v1_system_intact");
+    write_text(mnt / "identity.json", "{\"devmodel\":\"HAD-W24\",\"oemSn\":\"DRMY23456789ABCD\"}\n");
+    write_text(mnt / "container.json", "{\"version\":\"7.0.0.105\",\"version_code\":\"20700105\",\"model\":\"HAD-W24\"}\n");
+    std::string err;
+    CHECK(provision_msh_tee(root, err));
+
+    std::string tee_sha_before, id_sha_before;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_before, nullptr, err));
+    struct stat data_before {};
+    CHECK(::lstat((root / "data").c_str(), &data_before) == 0);
+
+    fs::path payload_zst, manifest_path;
+    build_test_payload_zst(tmp.path, "aaaabbbbccccdddd", "V2", payload_zst, manifest_path);
+
+    std::vector<FakePart> full_parts = {
+        {"system", {'S', 'Y', 'S'}, ""},
+        {"vendor", {'V', 'E', 'N'}, ""},
+        {"sys_prod", {'S', 'P'}, ""},
+        {"chip_prod", {'C', 'P'}, ""},
+        {"cust", {'C', 'U'}, ""},
+    };
+
+    // 1. Phone firmware model (ALN-AL00) must be rejected BEFORE mutating anything.
+    make_fake_hota_zip(fw_dir / "phone.zip", full_parts, true, "ALN-AL00", "20700199");
+    write_text(cfg_path, R"({"zip_filename":"phone.zip","include_llm":false})");
+    OperationMetadata meta;
+    CHECK(!run_upgrade_firmware(mnt, fw_dir, payload_zst, manifest_path, cfg_path, "/bin/false", "/usr/bin/tar", meta, err));
+    CHECK(err.find("HAD-W24") != std::string::npos);
+    CHECK(read_text(root / "system/old_marker.txt") == "v1_system_intact");
+    CHECK(read_text(root / "data/user_note.txt") == "do not lose me");
+
+    // 2. Empty model must be rejected BEFORE mutating anything.
+    make_fake_hota_zip(fw_dir / "empty_model.zip", full_parts, true, "", "20700199");
+    write_text(cfg_path, R"({"zip_filename":"empty_model.zip","include_llm":false})");
+    CHECK(!run_upgrade_firmware(mnt, fw_dir, payload_zst, manifest_path, cfg_path, "/bin/false", "/usr/bin/tar", meta, err));
+    CHECK(err.find("HAD-W24") != std::string::npos);
+    CHECK(read_text(root / "system/old_marker.txt") == "v1_system_intact");
+
+    // 3. Missing required partition (vendor) in TLV must be rejected BEFORE mutating anything.
+    std::vector<FakePart> missing_vendor = {
+        {"system", {'S', 'Y', 'S'}, ""},
+        {"sys_prod", {'S', 'P'}, ""},
+        {"chip_prod", {'C', 'P'}, ""},
+    };
+    make_fake_hota_zip(fw_dir / "incomplete.zip", missing_vendor, true, "HAD-W24", "20700130");
+    write_text(cfg_path, R"({"zip_filename":"incomplete.zip","include_llm":false})");
+    CHECK(!run_upgrade_firmware(mnt, fw_dir, payload_zst, manifest_path, cfg_path, "/bin/false", "/usr/bin/tar", meta, err));
+    CHECK(err.find("missing required partition: vendor") != std::string::npos);
+    CHECK(read_text(root / "system/old_marker.txt") == "v1_system_intact");
+
+    // 4. Corrupted payload manifest SHA-256 must be rejected BEFORE mutating anything.
+    make_fake_hota_zip(fw_dir / "good_model.zip", full_parts, true, "HAD-W24", "20700130");
+    write_text(cfg_path, R"({"zip_filename":"good_model.zip","include_llm":false})");
+    fs::path bad_manifest = tmp.path / "bad-manifest.json";
+    write_text(bad_manifest, R"({"schemaVersion":1,"runtimeVersion":"deadbeef12345678","payloadSha256":"0000000000000000000000000000000000000000000000000000000000000000","payloadBytes":0})");
+    CHECK(!run_upgrade_firmware(mnt, fw_dir, payload_zst, bad_manifest, cfg_path, "/bin/false", "/usr/bin/tar", meta, err));
+    CHECK(err.find("SHA-256 mismatch") != std::string::npos);
+    CHECK(read_text(root / "system/old_marker.txt") == "v1_system_intact");
+
+    // Confirm invariants remained untouched across all rejections.
+    std::string tee_sha_after, id_sha_after;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_after, nullptr, err));
+    struct stat data_after {};
+    CHECK(::lstat((root / "data").c_str(), &data_after) == 0);
+    CHECK(data_after.st_ino == data_before.st_ino);
+    CHECK(tee_sha_after == tee_sha_before);
+    CHECK(id_sha_after == id_sha_before);
+
+    // 5. Missing /root/data must be rejected.
+    fs::path mnt_nodata = tmp.path / "mnt_nodata";
+    fs::create_directories(mnt_nodata / "root");
+    CHECK(!run_upgrade_firmware(mnt_nodata, fw_dir, payload_zst, manifest_path, cfg_path, "/bin/false", "/usr/bin/tar", meta, err));
+    CHECK(err.find("/root/data") != std::string::npos);
+}
+
+void test_upgrade_firmware_and_provision_end_to_end() {
+    TempDirGuard tmp("maint-upfw-e2e");
+    fs::path mnt = tmp.path / "mnt";
+    fs::path root = mnt / "root";
+    fs::path fw_dir = tmp.path / "firmware";
+    fs::path cfg_path = tmp.path / "maint_config.json";
+
+    // Build v1 and v2 ELF binaries (v2 has an additional intercepted syscall site to prove fresh musl re-patch!)
+    auto init_elf = build_minimal_elf64_aarch64({0xD503201Fu, 0xD65F03C0u});
+    auto musl_v1 = build_minimal_elf64_aarch64({
+        0xD2800008u | (56u << 5), 0xD4000001u,  // 1 intercepted site
+    });
+    auto musl_v2 = build_minimal_elf64_aarch64({
+        0xD2800008u | (56u << 5), 0xD4000001u,
+        0xD2800008u | (172u << 5), 0xD4000001u, // 2 intercepted sites
+    });
+    write_bytes(tmp.path / "init.elf", init_elf);
+    write_bytes(tmp.path / "musl_v1.so", musl_v1);
+    write_bytes(tmp.path / "musl_v2.so", musl_v2);
+
+    fs::path img_v1 = create_mock_image_script(
+        tmp.path / "image_v1.sh", tmp.path / "musl_v1.so", tmp.path / "init.elf", "2in1", "42", "FW_V1");
+    fs::path img_v2 = create_mock_image_script(
+        tmp.path / "image_v2.sh", tmp.path / "musl_v2.so", tmp.path / "init.elf", "2in1", "77", "FW_V2");
+
+    // Build recovery ramdisks for v1 and v2
+    auto make_ramdisk = [](const std::string& marker) {
+        std::string body = "#!/bin/sh\necho " + marker + "\n";
+        auto cpio_raw = make_cpio_newc({
+            {"bin", 0040755u, {}},
+            {"bin/updater", 0100755u, std::vector<uint8_t>(body.begin(), body.end())},
+        });
+        auto gz = gzip_compress(cpio_raw);
+        std::vector<uint8_t> img(1024, 0);
+        img.insert(img.end(), gz.begin(), gz.end());
+        return img;
+    };
+
+    make_fake_hota_zip(fw_dir / "v1.zip",
+                       {
+                           {"system", {'S', '1'}, ""},
+                           {"vendor", {'V', '1'}, ""},
+                           {"sys_prod", {'P', '1'}, ""},
+                           {"chip_prod", {'C', '1'}, ""},
+                           {"cust", {'U', '1'}, ""},
+                           {"updater_ramdisk_a", make_ramdisk("REC_V1"), ""},
+                       },
+                       true, "HAD-W24", "20700105");
+
+    make_fake_hota_zip(fw_dir / "v2.zip",
+                       {
+                           {"system", {'S', '2'}, ""},
+                           {"vendor", {'V', '2'}, ""},
+                           {"sys_prod", {'P', '2'}, ""},
+                           {"chip_prod", {'C', '2'}, ""},
+                           {"cust", {'U', '2'}, ""},
+                           {"updater_ramdisk_a", make_ramdisk("REC_V2"), ""},
+                       },
+                       true, "HAD-W24", "20700130");
+
+    fs::path pay_v1, mf_v1, pay_v2, mf_v2;
+    build_test_payload_zst(tmp.path, "1111222233334444", "V1", pay_v1, mf_v1);
+    build_test_payload_zst(tmp.path, "fedcba9876543210", "V2", pay_v2, mf_v2);
+
+    // 1. Provision v1 container and verify enriched provision metadata!
+    write_text(cfg_path, R"({"zip_filename":"v1.zip","serial":"DRMY23456789ABCD","zone":"Asia/Shanghai","include_llm":false})");
+    std::string rver, err;
+    OperationMetadata prov_meta;
+    CHECK(run_provision(mnt, fw_dir, pay_v1, mf_v1, cfg_path, img_v1, "/usr/bin/tar", rver, err, &prov_meta));
+    CHECK(prov_meta.runtime_version == "1111222233334444");
+    CHECK(prov_meta.firmware_version == "7.0.0.105");
+    CHECK(prov_meta.firmware_version_code == "20700105");
+    CHECK(prov_meta.model == "HAD-W24");
+    CHECK(read_text(root / "system/fw_marker.txt") == "FW_V1\n");
+    CHECK(read_text(mnt / "recovery/bin/updater").find("REC_V1") != std::string::npos);
+
+    // Plant precious user data, custom display input size, and stale v1 markers in all 7 replaceable subtrees.
+    write_text(root / "data/user_app/db.sqlite", "user-database-payload-v1");
+    write_text(root / "sys/devices/virtual/input/input0/size", "2560 1600");
+    write_text(root / "system/stale_v1.txt", "stale");
+    write_text(root / "vendor/stale_v1.txt", "stale");
+    write_text(root / "chip_prod/stale_v1.txt", "stale");
+    write_text(root / "sys_prod/stale_v1.txt", "stale");
+    write_text(root / "cust/stale_v1.txt", "stale");
+    write_text(mnt / "recovery/stale_v1.txt", "stale");
+    write_text(mnt / "original/stale_v1.txt", "stale");
+    // Delete .fake/proc/dsmm/dsl to verify upgrade-firmware restores it when missing.
+    fs::remove(root / ".fake/proc/dsmm/dsl");
+
+    // Capture pre-upgrade invariants & v1 patched musl stubs.
+    struct stat data_before {};
+    CHECK(::lstat((root / "data").c_str(), &data_before) == 0);
+    std::string tee_sha_before, id_sha_before, cmdline_sha_before, fake_cmd_sha_before, zone_sha_before;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "cmdline", cmdline_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(root / ".fake/proc/cmdline", fake_cmd_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(root / "dev/msh/zone", zone_sha_before, nullptr, err));
+    auto stubs_v1 = read_bytes(root / "system/lib/ld-musl-aarch64.so.1.stubs");
+
+    JsonValue cjson_v1;
+    CHECK(parse_json(read_text(mnt / "container.json"), cjson_v1, err));
+    std::string provisioned_at_v1 = cjson_v1.find("provisioned_at")->as_string();
+    CHECK(!provisioned_at_v1.empty());
+
+    // 2. Run upgrade-firmware to v2 (7.0.0.130 / 20700130 + runtime V2)
+    write_text(cfg_path, R"({"zip_filename":"v2.zip","include_llm":false})");
+    OperationMetadata up_meta;
+    CHECK(run_upgrade_firmware(mnt, fw_dir, pay_v2, mf_v2, cfg_path, img_v2, "/usr/bin/tar", up_meta, err));
+    CHECK(up_meta.runtime_version == "fedcba9876543210");
+    CHECK(up_meta.firmware_version == "7.0.0.130");
+    CHECK(up_meta.firmware_version_code == "20700130");
+    CHECK(up_meta.model == "HAD-W24");
+
+    // Verify all 7 stale subtrees were cleanly replaced.
+    CHECK(!fs::exists(root / "system/stale_v1.txt"));
+    CHECK(!fs::exists(root / "vendor/stale_v1.txt"));
+    CHECK(!fs::exists(root / "chip_prod/stale_v1.txt"));
+    CHECK(!fs::exists(root / "sys_prod/stale_v1.txt"));
+    CHECK(!fs::exists(root / "cust/stale_v1.txt"));
+    CHECK(!fs::exists(mnt / "recovery/stale_v1.txt"));
+    CHECK(!fs::exists(mnt / "original/stale_v1.txt"));
+
+    // Verify new firmware & runtime contents.
+    CHECK(read_text(root / "system/fw_marker.txt") == "FW_V2\n");
+    CHECK(read_text(root / "cust/hw/cn/cust_marker.txt") == "FW_V2\n");
+    CHECK(fs::is_regular_file(root / "vendor/etc/init.hw/hw_FW_V2.cfg"));
+    CHECK(read_text(mnt / "recovery/bin/updater").find("REC_V2") != std::string::npos);
+    CHECK(read_text(mnt / "msh") == "MSH_V2");
+    CHECK(read_text(mnt / ".macmony-runtime-version") == "fedcba9876543210\n");
+
+    // Verify fresh original/ backup & fresh musl re-patch on NEW v2 ld-musl (2 sites vs v1's 1 site).
+    CHECK(read_bytes(mnt / "original/system/lib/ld-musl-aarch64.so.1") == musl_v2);
+    auto stubs_v2 = read_bytes(root / "system/lib/ld-musl-aarch64.so.1.stubs");
+    CHECK(stubs_v2.size() > stubs_v1.size());
+    PatchMuslResult expected_v2_patch;
+    CHECK(patch_musl(musl_v2, 0x2000010000ull, {56, 172}, expected_v2_patch, err));
+    CHECK(read_bytes(root / "system/lib/ld-musl-aarch64.so.1") == expected_v2_patch.patched);
+    CHECK(stubs_v2 == expected_v2_patch.stubs);
+
+    // Verify init.msh.cfg amended from NEW v2 hdf_devhost.cfg (composer_host -i 77).
+    JsonValue init_cfg_v2;
+    CHECK(parse_json(read_text(root / "vendor/etc/init.msh.cfg"), init_cfg_v2, err));
+    bool found_composer_77 = false;
+    for (const auto& s : init_cfg_v2.find("services")->as_array()) {
+        if (s.find("name")->as_string() == "composer_host" &&
+            s.find("path")->as_array()[2].as_string() == "77") {
+            found_composer_77 = true;
+        }
+    }
+    CHECK(found_composer_77);
+
+    // Verify 100% preservation of /root/data inode, user files, TEE secrets, identity, cmdline, zone, input0/size!
+    struct stat data_after {};
+    CHECK(::lstat((root / "data").c_str(), &data_after) == 0);
+    CHECK(data_after.st_ino == data_before.st_ino);
+    CHECK(read_text(root / "data/user_app/db.sqlite") == "user-database-payload-v1");
+
+    std::string tee_sha_after, id_sha_after, cmdline_sha_after, fake_cmd_sha_after, zone_sha_after;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "cmdline", cmdline_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(root / ".fake/proc/cmdline", fake_cmd_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(root / "dev/msh/zone", zone_sha_after, nullptr, err));
+    CHECK(tee_sha_after == tee_sha_before);
+    CHECK(id_sha_after == id_sha_before);
+    CHECK(cmdline_sha_after == cmdline_sha_before);
+    CHECK(fake_cmd_sha_after == fake_cmd_sha_before);
+    CHECK(zone_sha_after == zone_sha_before);
+    CHECK(read_text(root / "sys/devices/virtual/input/input0/size") == "2560 1600");
+
+    // Verify missing .fake/proc/dsmm/dsl was regenerated.
+    std::string dsl_text = read_text(root / ".fake/proc/dsmm/dsl");
+    CHECK(dsl_text.find("const.product.devicetype=2in1\n") != std::string::npos);
+    CHECK(dsl_text.find("const.hds.immersive_material_level=0\n") != std::string::npos);
+
+    // Verify updated container.json metadata.
+    JsonValue cjson_v2;
+    CHECK(parse_json(read_text(mnt / "container.json"), cjson_v2, err));
+    CHECK(cjson_v2.find("model")->as_string() == "HAD-W24");
+    CHECK(cjson_v2.find("version")->as_string() == "7.0.0.130");
+    CHECK(cjson_v2.find("version_code")->as_string() == "20700130");
+    CHECK(cjson_v2.find("provisioned_at")->as_string() == provisioned_at_v1);
+    CHECK(cjson_v2.find("upgraded_at") != nullptr && !cjson_v2.find("upgraded_at")->as_string().empty());
+    CHECK(cjson_v2.find("unpacked_partitions")->as_array().size() == 6);
+
+    // 3. Reject firmware whose unpacked devicetype is NOT "2in1" even if zip model claimed HAD-W24.
+    fs::path img_phone = create_mock_image_script(
+        tmp.path / "image_phone.sh", tmp.path / "musl_v2.so", tmp.path / "init.elf", "phone", "77", "FW_PHONE");
+    OperationMetadata bad_meta;
+    CHECK(!run_upgrade_firmware(mnt, fw_dir, pay_v2, mf_v2, cfg_path, img_phone, "/usr/bin/tar", bad_meta, err));
+    CHECK(err.find("2in1") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -949,6 +1436,9 @@ int main() {
     RUN_TEST(test_xml_and_json_amenders);
     RUN_TEST(test_stage_rootfs_fresh_and_upgrade_preserves_data);
     RUN_TEST(test_zstd_payload_extract_and_sha_check);
+    RUN_TEST(test_fstrim_output_parsing_and_result_protocol);
+    RUN_TEST(test_upgrade_firmware_model_mismatch_and_preflight_rejection);
+    RUN_TEST(test_upgrade_firmware_and_provision_end_to_end);
     std::printf("Results: %d/%d passed (%d failed)\n",
                 g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

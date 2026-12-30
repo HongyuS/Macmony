@@ -1,11 +1,15 @@
 #include "maint_core.h"
 
+#include <errno.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -19,12 +23,17 @@ void print_usage() {
         "Usage: macmony_maint <command> [args]\n"
         "Commands:\n"
         "  progress <phase> <percent> <detail>\n"
-        "  result <0|1> <op> <runtime_version> <error>\n"
+        "  result <0|1> <op> <runtime_version> <error> [--trimmed-bytes <n>] \\\n"
+        "         [--firmware-version <v>] [--firmware-version-code <c>] [--model <m>] \\\n"
+        "         [--meta-file <file>] [--omit-runtime-version]\n"
+        "  parse-fstrim [output]\n"
         "  read-label <config.json>\n"
         "  read-runtime-version <runtime-manifest.json>\n"
         "  unzstd <src.zst> [--sha256 <hex>] [--bytes <n>]\n"
         "  provision --mnt <dir> --firmware-dir <dir> --payload-file <file> \\\n"
-        "            [--manifest <file>] [--config <file>] [--image-bin <path>] [--tar-bin <path>]\n"
+        "            [--manifest <file>] [--config <file>] [--image-bin <path>] [--tar-bin <path>] [--meta-out <file>]\n"
+        "  upgrade-firmware --mnt <dir> --firmware-dir <dir> --payload-file <file> \\\n"
+        "                   [--manifest <file>] [--config <file>] [--image-bin <path>] [--tar-bin <path>] [--meta-out <file>]\n"
         "  upgrade-runtime --mnt <dir> --payload-file <file> [--manifest <file>] [--tar-bin <path>]\n",
         stderr);
 }
@@ -66,8 +75,77 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
-        bool ok = (std::string_view(argv[2]) == "1" || std::string_view(argv[2]) == "true");
-        emit_result(ok, argv[3], argv[4], argv[5]);
+        ResultFields fields;
+        fields.ok = (std::string_view(argv[2]) == "1" || std::string_view(argv[2]) == "true");
+        fields.op = argv[3];
+        std::string rver = argv[4];
+        fields.error = argv[5];
+        bool omit_runtime_version = false;
+        fs::path meta_file;
+
+        for (int i = 6; i < argc; ++i) {
+            std::string_view a = argv[i];
+            if (a == "--trimmed-bytes") {
+                std::string val = require_arg(argc, argv, i, "--trimmed-bytes");
+                if (val.empty() || !std::all_of(val.begin(), val.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    std::fprintf(stderr, "Invalid --trimmed-bytes value: %s\n", val.c_str());
+                    return 2;
+                }
+                char* endp = nullptr;
+                errno = 0;
+                unsigned long long n = std::strtoull(val.c_str(), &endp, 10);
+                if (errno != 0 || !endp || *endp != '\0') {
+                    std::fprintf(stderr, "Out-of-range --trimmed-bytes value: %s\n", val.c_str());
+                    return 2;
+                }
+                fields.trimmed_bytes = static_cast<uint64_t>(n);
+            } else if (a == "--firmware-version") {
+                fields.firmware_version = require_arg(argc, argv, i, "--firmware-version");
+            } else if (a == "--firmware-version-code") {
+                fields.firmware_version_code = require_arg(argc, argv, i, "--firmware-version-code");
+            } else if (a == "--model") {
+                fields.model = require_arg(argc, argv, i, "--model");
+            } else if (a == "--meta-file") {
+                meta_file = require_arg(argc, argv, i, "--meta-file");
+            } else if (a == "--omit-runtime-version") {
+                omit_runtime_version = true;
+            } else {
+                std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+
+        if (!meta_file.empty()) {
+            OperationMetadata meta;
+            std::string merr;
+            if (read_operation_metadata(meta_file, meta, merr)) {
+                if (rver.empty() && !meta.runtime_version.empty()) rver = meta.runtime_version;
+                if (!fields.firmware_version.has_value()) fields.firmware_version = meta.firmware_version;
+                if (!fields.firmware_version_code.has_value()) fields.firmware_version_code = meta.firmware_version_code;
+                if (!fields.model.has_value()) fields.model = meta.model;
+            }
+        }
+        if (!omit_runtime_version) {
+            fields.runtime_version = rver;
+        }
+        emit_result(fields);
+        return 0;
+    }
+
+    if (cmd == "parse-fstrim") {
+        std::string input;
+        if (argc >= 3) {
+            input = argv[2];
+        } else {
+            input.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+        }
+        uint64_t trimmed = 0;
+        std::string err;
+        if (!parse_fstrim_output(input, trimmed, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        std::printf("%llu\n", static_cast<unsigned long long>(trimmed));
         return 0;
     }
 
@@ -142,6 +220,7 @@ int main(int argc, char** argv) {
         fs::path config_file = "/mnt/config/maint_config.json";
         fs::path image_bin = "/bin/image";
         fs::path tar_bin = "/bin/tar";
+        fs::path meta_out_file;
 
         for (int i = 2; i < argc; ++i) {
             std::string_view a = argv[i];
@@ -152,14 +231,59 @@ int main(int argc, char** argv) {
             else if (a == "--config") config_file = require_arg(argc, argv, i, "--config");
             else if (a == "--image-bin") image_bin = require_arg(argc, argv, i, "--image-bin");
             else if (a == "--tar-bin") tar_bin = require_arg(argc, argv, i, "--tar-bin");
+            else if (a == "--meta-out") meta_out_file = require_arg(argc, argv, i, "--meta-out");
             else {
                 std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
                 return 2;
             }
         }
         std::string rver, err;
+        OperationMetadata meta;
         if (!run_provision(mnt_dir, firmware_dir, payload_file, manifest_file, config_file,
-                           image_bin, tar_bin, rver, err)) {
+                           image_bin, tar_bin, rver, err, &meta)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        if (!meta_out_file.empty() && !write_operation_metadata(meta_out_file, meta, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    if (cmd == "upgrade-firmware") {
+        fs::path mnt_dir = "/mnt/rootfs";
+        fs::path firmware_dir = "/mnt/firmware";
+        fs::path payload_file = "/mnt/payload/payload.tar.zst";
+        fs::path manifest_file = "/mnt/payload/runtime-manifest.json";
+        fs::path config_file = "/mnt/config/maint_config.json";
+        fs::path image_bin = "/bin/image";
+        fs::path tar_bin = "/bin/tar";
+        fs::path meta_out_file;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string_view a = argv[i];
+            if (a == "--mnt") mnt_dir = require_arg(argc, argv, i, "--mnt");
+            else if (a == "--firmware-dir") firmware_dir = require_arg(argc, argv, i, "--firmware-dir");
+            else if (a == "--payload-file") payload_file = require_arg(argc, argv, i, "--payload-file");
+            else if (a == "--manifest") manifest_file = require_arg(argc, argv, i, "--manifest");
+            else if (a == "--config") config_file = require_arg(argc, argv, i, "--config");
+            else if (a == "--image-bin") image_bin = require_arg(argc, argv, i, "--image-bin");
+            else if (a == "--tar-bin") tar_bin = require_arg(argc, argv, i, "--tar-bin");
+            else if (a == "--meta-out") meta_out_file = require_arg(argc, argv, i, "--meta-out");
+            else {
+                std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        OperationMetadata meta;
+        std::string err;
+        if (!run_upgrade_firmware(mnt_dir, firmware_dir, payload_file, manifest_file, config_file,
+                                  image_bin, tar_bin, meta, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        if (!meta_out_file.empty() && !write_operation_metadata(meta_out_file, meta, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
         }
