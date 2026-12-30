@@ -434,6 +434,49 @@ void test_cursor_wire() {
     close(sp[1]);
 }
 
+void test_rich_clipboard_v2_wire() {
+    MacmonyClipHeader h = {kMacmonyClipMagic, kMacmonyClipVersion, MCLP_SET_IMAGE, 1024u, 0u};
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_SET_IMAGE valid");
+    h.payload_len = kMacmonyClipMaxPayload;
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_SET_IMAGE 16 MiB valid");
+    h.payload_len = kMacmonyClipMaxPayload + 1u;
+    EXPECT(mclip_validate_header(&h) == 0, "MCLP_SET_IMAGE >16 MiB rejected");
+
+    h.type = MCLP_GET_IMAGE; h.payload_len = 0u;
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_GET_IMAGE 0B valid");
+    h.payload_len = 1u;
+    EXPECT(mclip_validate_header(&h) == 0, "MCLP_GET_IMAGE non-zero rejected");
+
+    h.type = MCLP_GET_HTML; h.payload_len = 0u;
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_GET_HTML 0B valid");
+    h.payload_len = 8u;
+    EXPECT(mclip_validate_header(&h) == 0, "MCLP_GET_HTML non-zero rejected");
+
+    h.type = MCLP_SET_HTML; h.payload_len = 0u;
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_SET_HTML 0B empty reply valid");
+    h.payload_len = 4u;
+    EXPECT(mclip_validate_header(&h) == 0, "MCLP_SET_HTML truncated header rejected");
+    h.payload_len = 8u;
+    EXPECT(mclip_validate_header(&h) == 1, "MCLP_SET_HTML 8B header valid");
+
+    // HTML payload framing validation
+    const char* html = "<b>Hi</b>";
+    const char* plain = "Hi";
+    MacmonyClipHtmlHeader hh = {(uint32_t)std::strlen(html), (uint32_t)std::strlen(plain)};
+    std::vector<uint8_t> buf(sizeof(hh) + hh.html_len + hh.plain_len);
+    std::memcpy(buf.data(), &hh, sizeof(hh));
+    std::memcpy(buf.data() + sizeof(hh), html, hh.html_len);
+    std::memcpy(buf.data() + sizeof(hh) + hh.html_len, plain, hh.plain_len);
+    uint32_t got_hl = 0, got_pl = 0;
+    EXPECT(mclip_validate_html_payload(buf.data(), (uint32_t)buf.size(), &got_hl, &got_pl) == 1 &&
+           got_hl == hh.html_len && got_pl == hh.plain_len, "valid HTML payload");
+    EXPECT(mclip_validate_html_payload(buf.data(), (uint32_t)buf.size() - 1u, &got_hl, &got_pl) == 0,
+           "length mismatch HTML payload rejected");
+    EXPECT(mclip_fnv1a64(MCLP_SET_HTML, buf.data(), buf.size()) !=
+           mclip_fnv1a64(MCLP_SET_IMAGE, buf.data(), buf.size()),
+           "FNV-1a hash must domain-separate by packet type");
+}
+
 } // namespace
 
 int main() {
@@ -444,8 +487,9 @@ int main() {
     test_resize_and_clipboard_wire();
     test_display_caps_and_edr_math();
     test_cursor_wire();
+    test_rich_clipboard_v2_wire();
     if (g_failures == 0) {
-        std::printf("PASS: all 7 AF_VSOCK display, caps, cursor, input, resize & clipboard wire protocol test suites passed\n");
+        std::printf("PASS: all 8 AF_VSOCK display, caps, cursor, input, resize & rich clipboard wire protocol test suites passed\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL: %d assertion(s) failed\n", g_failures);
