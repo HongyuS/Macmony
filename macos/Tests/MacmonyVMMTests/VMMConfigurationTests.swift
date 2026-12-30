@@ -1,6 +1,8 @@
+import CoreWLAN
 import Darwin
 import Foundation
 import IOKit.ps
+import MacmonyDisplay
 import Testing
 import Virtualization
 @testable import MacmonyVMM
@@ -480,6 +482,11 @@ struct VMMConfigurationTests {
         #expect(locJSON["type"] as? String == "location")
         #expect((locJSON["ts_ms"] as? NSNumber)?.int64Value == 1735555200000)
 
+        let shutdownData = try SystemSyncWireProtocol.encodeLine(.shutdown)
+        #expect(shutdownData.last == 0x0A)
+        let shutdownJSON = try #require(try JSONSerialization.jsonObject(with: shutdownData) as? [String: Any])
+        #expect(shutdownJSON["type"] as? String == "shutdown")
+
         // 2. Live socketpair session round-trip (guest hello + location_req <-> host snapshots)
         var fds: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
@@ -598,4 +605,218 @@ struct VMMConfigurationTests {
             #expect(enKeys == zhKeys, "Mismatched keys in \(table): en-only=\(enKeys.subtracting(zhKeys)), zh-only=\(zhKeys.subtracting(enKeys))")
         }
     }
+
+    @Test("MCAM camera protocol and CameraSession enforce strict lazy on-demand lifecycle and zero LED leak")
+    func cameraWireProtocolAndLazySessionLifecycle() throws {
+        // 1. Exact wire sizes and round-trips
+        let dev = CameraDeviceInfo(
+            id: 0,
+            facing: .front,
+            maxWidth: 1280,
+            maxHeight: 720,
+            maxFps: 30,
+            rotationDeg: 0,
+            flags: 1,
+            name: "FaceTime HD Camera"
+        )
+        let devData = dev.encode()
+        #expect(devData.count == CameraWireProtocol.deviceInfoSize)
+        #expect(try CameraDeviceInfo.decode(from: devData) == dev)
+
+        let openReq = CameraOpenRequest(camId: 0, width: 640, height: 480, fps: 30, pixelFormat: .nv12, flags: 0)
+        #expect(openReq.encode().count == CameraWireProtocol.openRequestSize)
+        #expect(try CameraOpenRequest.decode(from: openReq.encode()) == openReq)
+
+        let shotResp = CameraShotResponseHeader(shotId: 7, status: 0, width: 640, height: 480, format: .jpeg, stride: 0)
+        #expect(shotResp.encode().count == CameraWireProtocol.shotResponseHeaderSize)
+        #expect(try CameraShotResponseHeader.decode(from: shotResp.encode()) == shotResp)
+
+        // 2. Live socketpair lifecycle verifying lazy start/stop and instant teardown on EOF
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let hostFD = fds[0]
+        let guestFD = fds[1]
+        var closedGuest = false
+        defer { if !closedGuest { Darwin.close(guestFD) } }
+
+        let backend = SyntheticTestCameraBackend()
+        let enabledFlag = AtomicBoolBox(true)
+        let session = CameraSession(
+            fileDescriptor: hostFD,
+            backend: backend,
+            closeFileDescriptorOnStop: true,
+            isEnabledProvider: { enabledFlag.get() }
+        )
+        session.start()
+        defer { session.stop() }
+
+        func sendGuest(_ type: CameraMessageType, payload: Data = Data()) throws {
+            let hdr = CameraPacketHeader(type: type, payloadLength: UInt32(payload.count), flags: 0, seq: 1).encode()
+            try DisplaySession.writeFully(fd: guestFD, data: hdr)
+            if !payload.isEmpty {
+                try DisplaySession.writeFully(fd: guestFD, data: payload)
+            }
+        }
+        func recvHost() throws -> (CameraPacketHeader, Data) {
+            let hdrData = try DisplaySession.readFully(fd: guestFD, count: CameraWireProtocol.headerSize)
+            let hdr = try CameraPacketHeader.decode(from: hdrData)
+            let body = hdr.payloadLength > 0
+                ? try DisplaySession.readFully(fd: guestFD, count: Int(hdr.payloadLength))
+                : Data()
+            return (hdr, body)
+        }
+
+        // LIST_REQ must NOT start capture (LED stays OFF)
+        try sendGuest(.listReq)
+        let (listHdr, listBody) = try recvHost()
+        #expect(listHdr.type == .listResp)
+        #expect(listHdr.flags == 1)
+        #expect(listBody.count == CameraWireProtocol.deviceInfoSize)
+        #expect(backend.isRunning == false)
+        #expect(backend.startCallCount == 0)
+
+        // OPEN prepares stream without starting capture (LED STILL OFF)
+        try sendGuest(.open, payload: openReq.encode())
+        let (openHdr, openBody) = try recvHost()
+        #expect(openHdr.type == .openResp)
+        let openResp = try CameraOpenResponse.decode(from: openBody)
+        #expect(openResp.status == 0 && openResp.width == 640 && openResp.height == 480 && openResp.stride == 640)
+        #expect(backend.isRunning == false)
+        #expect(backend.startCallCount == 0)
+
+        // START activates capture and delivers valid tightly-packed NV12 frames
+        try sendGuest(.start)
+        var gotAck = false
+        var gotFrame = false
+        for _ in 0..<8 {
+            let (h, b) = try recvHost()
+            if h.type == .ack && h.flags == 0 { gotAck = true }
+            if h.type == .frame {
+                let fh = try CameraFrameHeader.decode(from: b.prefix(CameraWireProtocol.frameHeaderSize))
+                #expect(fh.width == 640 && fh.height == 480 && fh.stride == 640 && fh.pixelFormat == .nv12)
+                #expect(b.count == CameraWireProtocol.frameHeaderSize + 640 * 480 * 3 / 2)
+                gotFrame = true
+                break
+            }
+        }
+        #expect(gotAck && gotFrame)
+        #expect(backend.isRunning == true)
+
+        // SHOT encodes latest NV12 frame into JPEG (SOI = FF D8)
+        try sendGuest(.shot, payload: CameraShotRequest(shotId: 42, width: 640, height: 480, quality: 85).encode())
+        var gotShot = false
+        for _ in 0..<20 {
+            let (h, b) = try recvHost()
+            if h.type == .shotResp {
+                let sh = try CameraShotResponseHeader.decode(from: b.prefix(CameraWireProtocol.shotResponseHeaderSize))
+                #expect(sh.shotId == 42 && sh.status == 0 && sh.format == .jpeg && sh.stride == 0)
+                let imgBytes = b.dropFirst(CameraWireProtocol.shotResponseHeaderSize)
+                #expect(imgBytes.count > 100 && imgBytes.first == 0xFF && imgBytes.dropFirst().first == 0xD8)
+                gotShot = true
+                break
+            }
+        }
+        #expect(gotShot)
+
+        // STOP immediately turns capture OFF (LED OFF)
+        try sendGuest(.stop)
+        var gotStopAck = false
+        for _ in 0..<20 {
+            let (h, _) = try recvHost()
+            if h.type == .ack && h.flags == 0 {
+                gotStopAck = true
+                break
+            }
+        }
+        #expect(gotStopAck)
+        #expect(backend.isRunning == false)
+        #expect(backend.stopCallCount >= 1)
+
+        // Disabling camera live hides devices on LIST_REQ without reboot
+        enabledFlag.set(false)
+        try sendGuest(.listReq)
+        let (disabledListHdr, disabledListBody) = try recvHost()
+        #expect(disabledListHdr.type == .listResp && disabledListHdr.flags == 0 && disabledListBody.isEmpty)
+
+        // Re-enable, start capture again, then abruptly drop socket -> capture MUST stop cleanly
+        enabledFlag.set(true)
+        try sendGuest(.start)
+        let deadline = Date().addingTimeInterval(2.0)
+        while !backend.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        #expect(backend.isRunning == true)
+
+        Darwin.close(guestFD)
+        closedGuest = true
+        let stopDeadline = Date().addingTimeInterval(2.0)
+        while backend.isRunning && Date() < stopDeadline { Thread.sleep(forTimeInterval: 0.02) }
+        #expect(backend.isRunning == false)
+    }
+
+    @Test("HostNetworkMonitor maps CoreWLAN security/PHY/frequency accurately and filters RF jitter")
+    func hostNetworkMonitorCoreWLANMappingAndHysteresis() {
+        #expect(HostNetworkMonitor.mapCWSecurity(.none) == 0)
+        #expect(HostNetworkMonitor.mapCWSecurity(.WEP) == 1)
+        #expect(HostNetworkMonitor.mapCWSecurity(.wpa2Personal) == 2)
+        #expect(HostNetworkMonitor.mapCWSecurity(.wpa2Enterprise) == 3)
+        #expect(HostNetworkMonitor.mapCWSecurity(.wpa3Personal) == 4)
+        #expect(HostNetworkMonitor.mapCWSecurity(.wpa3Transition) == 4)
+        #expect(HostNetworkMonitor.mapCWSecurity(.OWE) == 6)
+
+        #expect(HostNetworkMonitor.mapCWPHYMode(.mode11n) == 4)
+        #expect(HostNetworkMonitor.mapCWPHYMode(.mode11ac) == 5)
+        #expect(HostNetworkMonitor.mapCWPHYMode(.mode11ax) == 6)
+        #expect(HostNetworkMonitor.mapCWPHYMode(.mode11be) == 7)
+
+        #expect(HostNetworkMonitor.channelToFrequencyMHz(channelNumber: 6, band: .band2GHz) == 2437)
+        #expect(HostNetworkMonitor.channelToFrequencyMHz(channelNumber: 40, band: .band5GHz) == 5200)
+        #expect(HostNetworkMonitor.channelToFrequencyMHz(channelNumber: 37, band: .band6GHz) == 6135)
+
+        let base = NetworkSnapshot.wifi(
+            ssid: "Studio_5G", bssid: "aa:bb:cc:dd:ee:01", rssi: -52, freq: 5200, speed: 1200, security: 4, standard: 6
+        )
+        #expect(base.hasRealSSID == true)
+        #expect(base.bandLabel == "5 GHz")
+        #expect(NetworkSnapshot.wifi(ssid: nil, freq: 2437).hasRealSSID == false)
+        #expect(NetworkSnapshot.wifi(ssid: nil, freq: 2437).bandLabel == "2.4 GHz")
+        #expect(NetworkSnapshot.wifi(ssid: "WiFi6E", freq: 6135).bandLabel == "6 GHz")
+
+        // Minor 2 dBm RSSI / 20 Mbps noise stays quiet
+        var minor = base
+        minor.rssi = -54
+        minor.speed = 1180
+        #expect(NetworkSnapshot.shouldEmitUpdate(from: base, to: minor) == false)
+
+        // >= 3 dBm RSSI shift triggers live signal bar update
+        var rssiJump = base
+        rssiJump.rssi = -55
+        #expect(NetworkSnapshot.shouldEmitUpdate(from: base, to: rssiJump) == true)
+
+        // SSID upgrade (fallback -> real SSID after Location TCC grant) triggers immediately
+        let fallback = NetworkSnapshot.wifi(ssid: nil, bssid: nil, rssi: -52, freq: 5200, speed: 1200, security: 4, standard: 6)
+        #expect(NetworkSnapshot.shouldEmitUpdate(from: fallback, to: base) == true)
+
+        // Security / Wi-Fi standard change triggers immediately
+        var wifi7 = base
+        wifi7.standard = 7
+        #expect(NetworkSnapshot.shouldEmitUpdate(from: base, to: wifi7) == true)
+    }
+
+    @Test("AVFoundationCameraBackend filters wireless Continuity Cameras and exposes local webcams as front-facing")
+    func avFoundationCameraDiscoveryExcludesContinuityCamera() {
+        let backend = AVFoundationCameraBackend()
+        let devices = backend.listDevices()
+        // Never leak a nearby iPhone Continuity Camera as a back camera
+        for dev in devices {
+            #expect(dev.facing == .front)
+            #expect(!dev.name.localizedCaseInsensitiveContains("iPhone"))
+        }
+    }
+}
+
+private final class AtomicBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var val: Bool
+    init(_ initial: Bool) { self.val = initial }
+    func set(_ v: Bool) { lock.lock(); val = v; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return val }
 }

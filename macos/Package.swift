@@ -72,7 +72,11 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AccessoryAccess"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreImage"),
                 .linkedFramework("CoreLocation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Network"),
@@ -97,6 +101,8 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreLocation"),
                 .linkedFramework("Metal"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Virtualization"),

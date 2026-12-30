@@ -63,6 +63,7 @@ struct CLIConfig {
     var videoPort: UInt32 = 5003
     var sideloadPort: UInt32 = SideloadWire.defaultPort
     var sysdPort: UInt32 = SystemSyncWireProtocol.resolvedVsockPort()
+    var cameraPort: UInt32 = CameraWireProtocol.resolvedVsockPort()
     var width: UInt32 = 1280
     var height: UInt32 = 800
     var refreshHz: UInt32 = 60
@@ -76,6 +77,7 @@ struct CLIConfig {
     var inputActions: [HeadlessInputAction] = []
     var resizeSpec: ResizeSpec?
     var clipboardTest: Bool = false
+    var clipboardRichTest: Bool = false
     var saveStatePath: String?
     var restoreStatePath: String?
     var settleSeconds: Double = 2.0
@@ -95,6 +97,8 @@ struct CLIConfig {
     var macAddress: String = MacmonyVMOptions.defaultMACAddress
     var enableAudio: Bool = true
     var enableMicrophone: Bool = false
+    var enableCamera: Bool = false
+    var useTestCamera: Bool = false
     var enableClipboard: Bool = true
     var enableVideoToolbox: Bool = true
     var enableSideload: Bool = true
@@ -128,6 +132,7 @@ func printUsage() {
       --video-port <port>           AF_VSOCK video decode port (default: 5003)
       --sideload-port <port>        AF_VSOCK sideload RPC port (default: 5004)
       --sysd-port <port>            AF_VSOCK system sync port (default: $MACMONY_SYS_VSOCK_PORT or 5005)
+      --camera-port <port>          AF_VSOCK camera port (default: $MACMONY_CAM_VSOCK_PORT or 5006)
       --width <px>                  Virtual display width (default: 1280)
       --height <px>                 Virtual display height (default: 800)
       --hz <rate>                   Virtual display refresh rate, e.g. 60 or 120 (default: 60)
@@ -142,6 +147,7 @@ func printUsage() {
       --input-script <json>         Load a JSON list of input actions (strings or {type,x,y,code,delay} objects)
       --resize <WxH[@delay_s]>      Send dynamic MDISP_RESIZE after settle and wait for resized frame
       --clipboard-test              Run automated bidirectional clipboard round-trip check over port 5002
+      --clipboard-rich-test         Run automated PNG image + HTML + text clipboard round-trip check over port 5002
       --save-state <path>           Pause, save VM state to <path> (+ .meta.json), and resume/verify
       --restore-state <path>        Restore VM from saved state file instead of cold booting
       --capture-after-input <png>   Save a second PNG after executing input/resize/sideload steps
@@ -163,6 +169,8 @@ func printUsage() {
       --mac-address <addr>          Virtio-NET MAC address (default: 52:54:00:4d:43:01)
       --no-audio                    Disable Virtio-SND CoreAudio device
       --enable-mic                  Enable Virtio-SND CoreAudio microphone input stream
+      --enable-camera               Enable on-demand AVFoundation host camera passthrough (port 5006)
+      --test-camera                 Enable deterministic synthetic NV12 test camera stream (port 5006, no webcam LED)
       --no-clipboard                Disable AF_VSOCK clipboard/IME service (port 5002)
       --no-video                    Disable AF_VSOCK VideoToolbox hardware decode service (port 5003)
       --no-sideload                 Disable VirtioFS sideload share and AF_VSOCK sideload service (port 5004)
@@ -464,6 +472,9 @@ func parseArgs() -> CLIConfig {
         case "--sysd-port":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --sysd-port\n", stderr); exit(2) }
             cfg.sysdPort = v
+        case "--camera-port":
+            guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --camera-port\n", stderr); exit(2) }
+            cfg.cameraPort = v
         case "--width":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --width\n", stderr); exit(2) }
             cfg.width = v
@@ -489,6 +500,9 @@ func parseArgs() -> CLIConfig {
         case "--input-script": cfg.inputActions.append(contentsOf: loadInputScript(nextValue(arg)))
         case "--resize": cfg.resizeSpec = parseResizeSpec(nextValue(arg))
         case "--clipboard-test": cfg.clipboardTest = true
+        case "--clipboard-rich-test":
+            cfg.clipboardTest = true
+            cfg.clipboardRichTest = true
         case "--save-state": cfg.saveStatePath = nextValue(arg)
         case "--restore-state": cfg.restoreStatePath = nextValue(arg)
         case "--capture-after-input": cfg.captureAfterInputPath = nextValue(arg)
@@ -564,6 +578,11 @@ func parseArgs() -> CLIConfig {
             cfg.enableAudio = false
         case "--enable-mic":
             cfg.enableMicrophone = true
+        case "--enable-camera":
+            cfg.enableCamera = true
+        case "--test-camera":
+            cfg.enableCamera = true
+            cfg.useTestCamera = true
         case "--no-clipboard":
             cfg.enableClipboard = false
         case "--no-video":
@@ -609,6 +628,7 @@ final class HeadlessCaptureState: @unchecked Sendable {
     private let inputActions: [HeadlessInputAction]
     private let resizeSpec: ResizeSpec?
     private let clipboardTest: Bool
+    private let clipboardRichTest: Bool
     private let saveStatePath: String?
     private let sideloadCoordinator: SideloadCoordinator?
     private let installHapPath: String?
@@ -654,6 +674,10 @@ final class HeadlessCaptureState: @unchecked Sendable {
     private(set) var resizeObservedDims: (UInt32, UInt32)?
     private(set) var clipboardH2GOk: Bool = false
     private(set) var clipboardG2HOk: Bool = false
+    private(set) var clipboardImageH2GOk: Bool = false
+    private(set) var clipboardImageG2HOk: Bool = false
+    private(set) var clipboardHTMLH2GOk: Bool = false
+    private(set) var clipboardHTMLG2HOk: Bool = false
     private(set) var suspendResumeOk: Bool = false
     private(set) var sideloadInstallOk: Bool = false
     private(set) var sideloadDumpOk: Bool = false
@@ -672,7 +696,11 @@ final class HeadlessCaptureState: @unchecked Sendable {
 
     private let clipboardAckSem = DispatchSemaphore(value: 0)
     private let clipboardGuestTextSem = DispatchSemaphore(value: 0)
+    private let clipboardGuestImageSem = DispatchSemaphore(value: 0)
+    private let clipboardGuestHTMLSem = DispatchSemaphore(value: 0)
     private var lastGuestClipboardText: String?
+    private var lastGuestClipboardImage: Data?
+    private var lastGuestClipboardHTML: ClipboardHTMLPayload?
 
     init(
         capturePath: String?,
@@ -680,6 +708,7 @@ final class HeadlessCaptureState: @unchecked Sendable {
         inputActions: [HeadlessInputAction],
         resizeSpec: ResizeSpec?,
         clipboardTest: Bool,
+        clipboardRichTest: Bool,
         saveStatePath: String?,
         sideloadCoordinator: SideloadCoordinator?,
         installHapPath: String?,
@@ -698,6 +727,7 @@ final class HeadlessCaptureState: @unchecked Sendable {
         self.inputActions = inputActions
         self.resizeSpec = resizeSpec
         self.clipboardTest = clipboardTest
+        self.clipboardRichTest = clipboardRichTest
         self.saveStatePath = saveStatePath
         self.sideloadCoordinator = sideloadCoordinator
         self.installHapPath = installHapPath
@@ -723,6 +753,20 @@ final class HeadlessCaptureState: @unchecked Sendable {
         lastGuestClipboardText = text
         lock.unlock()
         clipboardGuestTextSem.signal()
+    }
+
+    func recordGuestClipboardImage(_ pngData: Data) {
+        lock.lock()
+        lastGuestClipboardImage = pngData
+        lock.unlock()
+        clipboardGuestImageSem.signal()
+    }
+
+    func recordGuestClipboardHTML(_ payload: ClipboardHTMLPayload) {
+        lock.lock()
+        lastGuestClipboardHTML = payload
+        lock.unlock()
+        clipboardGuestHTMLSem.signal()
     }
 
     func recordSerialOutput(_ accumulated: String) {
@@ -1206,6 +1250,61 @@ final class HeadlessCaptureState: @unchecked Sendable {
         clipboardG2HOk = g2hOk
         lock.unlock()
         print("CLIPBOARD_G2H=\(g2hOk ? "PASS" : "FAIL")")
+        fflush(stdout)
+
+        guard clipboardRichTest else { return }
+
+        // 2. HTML rich text round-trip (H2G setHTML -> G2H getHTML)
+        let probeHTML = ClipboardHTMLPayload(
+            html: "<p><b>Macmony</b> Rich <i>Clipboard</i> \(ProcessInfo.processInfo.processIdentifier)</p>",
+            plainText: "Macmony Rich Clipboard \(ProcessInfo.processInfo.processIdentifier)"
+        )
+        let sentHTMLH2G = vm?.sendClipboardHTML(probeHTML) ?? false
+        let htmlAckOk = sentHTMLH2G && (clipboardAckSem.wait(timeout: .now() + 3.0) == .success)
+        lock.lock()
+        clipboardHTMLH2GOk = htmlAckOk
+        lock.unlock()
+        print("CLIPBOARD_HTML_H2G=\(htmlAckOk ? "PASS" : "FAIL")")
+
+        let reqHTMLG2H = vm?.requestGuestClipboardHTML() ?? false
+        let gotHTMLG2H = reqHTMLG2H && (clipboardGuestHTMLSem.wait(timeout: .now() + 3.0) == .success)
+        lock.lock()
+        let returnedHTML = lastGuestClipboardHTML
+        let htmlG2HOk = gotHTMLG2H && (returnedHTML?.html.contains("Macmony") == true)
+        clipboardHTMLG2HOk = htmlG2HOk
+        lock.unlock()
+        print("CLIPBOARD_HTML_G2H=\(htmlG2HOk ? "PASS" : "FAIL")")
+
+        // 3. PNG image round-trip (H2G setImage -> G2H getImage)
+        let testFrame = DisplayFrame(
+            seq: 1,
+            width: 32,
+            height: 32,
+            stride: 32 * 4,
+            format: .rgba8888,
+            pixels: Data((0..<(32 * 32 * 4)).map { UInt8(($0 * 7) & 0xFF) })
+        )
+        let tmpPNGURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macmony-clip-probe-\(ProcessInfo.processInfo.processIdentifier).png")
+        defer { try? FileManager.default.removeItem(at: tmpPNGURL) }
+        try? testFrame.writePNG(to: tmpPNGURL)
+        let probePNG = (try? Data(contentsOf: tmpPNGURL)) ?? Data()
+        let sentImgH2G = !probePNG.isEmpty && (vm?.sendClipboardImage(probePNG) ?? false)
+        let imgAckOk = sentImgH2G && (clipboardAckSem.wait(timeout: .now() + 4.0) == .success)
+        lock.lock()
+        clipboardImageH2GOk = imgAckOk
+        lock.unlock()
+        print("CLIPBOARD_IMAGE_H2G=\(imgAckOk ? "PASS" : "FAIL") bytes=\(probePNG.count)")
+
+        let reqImgG2H = vm?.requestGuestClipboardImage() ?? false
+        let gotImgG2H = reqImgG2H && (clipboardGuestImageSem.wait(timeout: .now() + 4.0) == .success)
+        lock.lock()
+        let returnedPNG = lastGuestClipboardImage ?? Data()
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let imgG2HOk = gotImgG2H && returnedPNG.count >= 8 && Array(returnedPNG.prefix(8)) == pngSig
+        clipboardImageG2HOk = imgG2HOk
+        lock.unlock()
+        print("CLIPBOARD_IMAGE_G2H=\(imgG2HOk ? "PASS" : "FAIL") bytes=\(returnedPNG.count)")
         fflush(stdout)
     }
 
@@ -1695,6 +1794,7 @@ func runHeadless(
         inputActions: cfg.inputActions,
         resizeSpec: cfg.resizeSpec,
         clipboardTest: cfg.clipboardTest,
+        clipboardRichTest: cfg.clipboardRichTest,
         saveStatePath: cfg.saveStatePath,
         sideloadCoordinator: sideloadCoordinator,
         installHapPath: cfg.installHapPath,
@@ -1786,6 +1886,20 @@ func runHeadless(
         }
         vm.onHostClipboardRequested = {
             "macmony-host-clipboard"
+        }
+        vm.onGuestClipboardImage = { pngData in
+            state.recordGuestClipboardImage(pngData)
+        }
+        vm.onGuestClipboardHTML = { payload in
+            state.recordGuestClipboardHTML(payload)
+        }
+        vm.cameraService.onClientConnected = { port in
+            print("CAMERA_CONNECTED port=\(port)")
+            fflush(stdout)
+        }
+        vm.cameraService.onCaptureStateChanged = { active in
+            print("CAMERA_CAPTURE=\(active ? "START" : "STOP")")
+            fflush(stdout)
         }
         vm.onSideloadClientConnected = { port in
             print("SIDELOAD_CONNECTED port=\(port)")
@@ -1919,6 +2033,7 @@ func runHeadless(
         let stats = vm.displayTransportStats
         let gpuStats = vm.virtioGPUHost?.stats
         let videoStats = vm.videoDecoderStats
+        let camStats = vm.cameraTransportStats
         let frameStats = state.capturedFrameStats
         let afterStats = state.afterInputFrameStats
         let presentFPS = state.presentFPS
@@ -1957,6 +2072,16 @@ func runHeadless(
             "networkEnabled": vmOptions.enableNATNetwork,
             "audioEnabled": vmOptions.enableAudio,
             "microphoneEnabled": vmOptions.enableMicrophone,
+            "cameraEnabled": vmOptions.enableCamera,
+            "testCameraEnabled": vmOptions.useTestCamera,
+            "cameraConnectCount": camStats.connectCount,
+            "cameraListRequests": camStats.listRequests,
+            "cameraOpenRequests": camStats.openRequests,
+            "cameraStartCount": camStats.startCount,
+            "cameraStopCount": camStats.stopCount,
+            "cameraFramesSent": camStats.framesSent,
+            "cameraShotsSent": camStats.shotsSent,
+            "cameraCapturing": camStats.isCapturing,
             "clipboardEnabled": vmOptions.enableClipboard,
             "videoToolboxEnabled": vmOptions.enableVideoToolbox,
             "sideloadEnabled": vmOptions.enableSideload,
@@ -1994,6 +2119,10 @@ func runHeadless(
             "clipboardConnectCount": stats.clipboardConnectCount,
             "clipboardH2GOk": state.clipboardH2GOk,
             "clipboardG2HOk": state.clipboardG2HOk,
+            "clipboardImageH2GOk": state.clipboardImageH2GOk,
+            "clipboardImageG2HOk": state.clipboardImageG2HOk,
+            "clipboardHTMLH2GOk": state.clipboardHTMLH2GOk,
+            "clipboardHTMLG2HOk": state.clipboardHTMLG2HOk,
             "suspendResumeOk": state.suspendResumeOk,
             "sideloadConnectCount": stats.sideloadConnectCount,
             "sideloadInstallOk": state.sideloadInstallOk,
@@ -2118,7 +2247,13 @@ func runHeadless(
         let afterFramePass = (cfg.captureAfterInputPath == nil) || (state.afterInputFrameWritten && state.afterInputFrameNonBlank)
         let markerPass = (cfg.waitBootMarker == nil) || state.bootMarkerSeen
         let resizePass = (cfg.resizeSpec == nil) || (state.resizeObservedDims != nil)
-        let clipboardPass = (!cfg.clipboardTest) || (state.clipboardH2GOk && state.clipboardG2HOk)
+        let clipboardPass = (!cfg.clipboardTest) || (
+            state.clipboardH2GOk && state.clipboardG2HOk
+            && (!cfg.clipboardRichTest || (
+                state.clipboardImageH2GOk && state.clipboardImageG2HOk
+                && state.clipboardHTMLH2GOk && state.clipboardHTMLG2HOk
+            ))
+        )
         let savePass = (cfg.saveStatePath == nil) || state.suspendResumeOk
         let sideloadPass: Bool
         if cfg.installHapPath != nil {
@@ -2373,8 +2508,8 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             vm?.sendDisplayResize(newGeo)
         }
 
-        let pasteboardSync = HostPasteboardSynchronizer { [weak vm] text in
-            vm?.sendClipboardText(text)
+        let pasteboardSync = HostPasteboardSynchronizer { [weak vm] content in
+            _ = vm?.sendClipboardContent(content)
         }
         pasteboardSync.start()
         let sysMonitorHub: HostSystemMonitorHub? = {
@@ -2393,6 +2528,30 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
         }
         vm.onHostClipboardRequested = {
             NSPasteboard.general.string(forType: .string)
+        }
+        vm.onGuestClipboardImage = { pngData in
+            Task { @MainActor in
+                pasteboardSync.applyGuestImagePNG(pngData)
+            }
+        }
+        vm.onHostClipboardImageRequested = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    HostPasteboardSynchronizer.readPasteboardPNG(from: .general)
+                }
+            }
+        }
+        vm.onGuestClipboardHTML = { htmlPayload in
+            Task { @MainActor in
+                pasteboardSync.applyGuestHTML(htmlPayload)
+            }
+        }
+        vm.onHostClipboardHTMLRequested = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    HostPasteboardSynchronizer.readPasteboardHTML(from: .general)
+                }
+            }
         }
 
         vm.onVMStopped = { reason in
@@ -2654,6 +2813,8 @@ let vmOptions = MacmonyVMOptions(
     machineIdentifierData: restoredMachineID,
     enableAudio: cfg.enableAudio,
     enableMicrophone: cfg.enableMicrophone,
+    enableCamera: cfg.enableCamera,
+    useTestCamera: cfg.useTestCamera,
     enableClipboard: cfg.enableClipboard,
     enableVideoToolbox: cfg.enableVideoToolbox,
     enableSideload: cfg.enableSideload,
@@ -2665,7 +2826,8 @@ let vmOptions = MacmonyVMOptions(
     clipboardVsockPort: cfg.clipboardPort,
     videoVsockPort: cfg.videoPort,
     sideloadVsockPort: cfg.sideloadPort,
-    systemSyncVsockPort: cfg.sysdPort
+    systemSyncVsockPort: cfg.sysdPort,
+    cameraVsockPort: cfg.cameraPort
 )
 
 let geometry = DisplayGeometry(

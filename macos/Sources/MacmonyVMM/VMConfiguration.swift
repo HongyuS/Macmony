@@ -73,6 +73,8 @@ public struct MacmonyVMOptions: Sendable, Equatable {
     public var machineIdentifierData: Data?
     public var enableAudio: Bool
     public var enableMicrophone: Bool
+    public var enableCamera: Bool
+    public var useTestCamera: Bool
     public var enableClipboard: Bool
     public var enableVideoToolbox: Bool
     public var enableSideload: Bool
@@ -87,6 +89,7 @@ public struct MacmonyVMOptions: Sendable, Equatable {
     public var videoVsockPort: UInt32
     public var sideloadVsockPort: UInt32
     public var systemSyncVsockPort: UInt32
+    public var cameraVsockPort: UInt32
 
     public init(
         kernelURL: URL,
@@ -103,6 +106,8 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         machineIdentifierData: Data? = nil,
         enableAudio: Bool = true,
         enableMicrophone: Bool = false,
+        enableCamera: Bool = false,
+        useTestCamera: Bool = false,
         enableClipboard: Bool = true,
         enableVideoToolbox: Bool = true,
         enableSideload: Bool = true,
@@ -116,7 +121,8 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         clipboardVsockPort: UInt32 = ClipboardWireProtocol.defaultVsockPort,
         videoVsockPort: UInt32 = 5003,
         sideloadVsockPort: UInt32 = 5004,
-        systemSyncVsockPort: UInt32 = SystemSyncWireProtocol.defaultVsockPort
+        systemSyncVsockPort: UInt32 = SystemSyncWireProtocol.defaultVsockPort,
+        cameraVsockPort: UInt32 = CameraWireProtocol.defaultVsockPort
     ) {
         self.kernelURL = kernelURL
         self.initrdURL = initrdURL
@@ -132,6 +138,8 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         self.machineIdentifierData = machineIdentifierData
         self.enableAudio = enableAudio
         self.enableMicrophone = enableMicrophone
+        self.enableCamera = enableCamera
+        self.useTestCamera = useTestCamera
         self.enableClipboard = enableClipboard
         self.enableVideoToolbox = enableVideoToolbox
         self.enableSideload = enableSideload
@@ -146,6 +154,7 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         self.videoVsockPort = videoVsockPort
         self.sideloadVsockPort = sideloadVsockPort
         self.systemSyncVsockPort = systemSyncVsockPort
+        self.cameraVsockPort = cameraVsockPort
     }
 }
 
