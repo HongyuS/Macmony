@@ -286,6 +286,39 @@ def amend_init_msh_cfg(
                 ],
             }
         )
+    # Register macmony_sysd (AF_VSOCK port 5005) for host-to-guest battery,
+    # adaptive Wi-Fi/Ethernet, timezone, dark mode, and on-demand GNSS sync.
+    if not any(isinstance(s, dict) and s.get("name") == "macmony_sysd" for s in services):
+        services.append(
+            {
+                "name": "macmony_sysd",
+                "path": ["/vendor/bin/macmony_sysd"],
+                "uid": "root",
+                "gid": ["root", "system"],
+                "secon": "u:r:init:s0",
+                "apl": "system_basic",
+                "permission": [
+                    "ohos.permission.SET_TIME_ZONE",
+                    "ohos.permission.SET_TIME",
+                    "ohos.permission.UPDATE_CONFIGURATION",
+                    "ohos.permission.GET_WIFI_INFO",
+                    "ohos.permission.SET_WIFI_INFO",
+                    "ohos.permission.SET_WIFI_CONFIG",
+                    "ohos.permission.GET_WIFI_CONFIG",
+                    "ohos.permission.MANAGE_WIFI_CONNECTION",
+                ],
+                "permission_acls": [
+                    "ohos.permission.SET_TIME_ZONE",
+                    "ohos.permission.SET_TIME",
+                    "ohos.permission.UPDATE_CONFIGURATION",
+                    "ohos.permission.GET_WIFI_INFO",
+                    "ohos.permission.SET_WIFI_INFO",
+                    "ohos.permission.SET_WIFI_CONFIG",
+                    "ohos.permission.GET_WIFI_CONFIG",
+                    "ohos.permission.MANAGE_WIFI_CONNECTION",
+                ],
+            }
+        )
     doc["services"] = services
 
     for job in doc.get("jobs", []):

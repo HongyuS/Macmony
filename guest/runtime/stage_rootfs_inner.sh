@@ -281,9 +281,9 @@ ln -sfn "../../$G1" "$ROOT/sys/class/gadget_usb/gadget0"
 G2="devices/virtual/dual_role_pd/port0"
 mkdir -p "$ROOT/dev/bus/usb/001" "$ROOT/sys/class/dual_role_pd" "$ROOT/sys/$G2"
 printf "ufp dfp" > "$ROOT/sys/$G2/supported_modes"
-printf "ufp" > "$ROOT/sys/$G2/mode"
-printf "device" > "$ROOT/sys/$G2/data_role"
-printf "sink" > "$ROOT/sys/$G2/power_role"
+printf "dfp" > "$ROOT/sys/$G2/mode"
+printf "host" > "$ROOT/sys/$G2/data_role"
+printf "source" > "$ROOT/sys/$G2/power_role"
 ln -sfn "../../$G2" "$ROOT/sys/class/dual_role_pd/port0"
 
 cp -f /repo/overlay/multimodalinput/*.json "$ROOT/system/etc/multimodalinput/"
@@ -329,7 +329,7 @@ if [ -f /stage/drivers/bin/zink_egl_smoke ]; then
     cp -f /stage/drivers/bin/zink_egl_smoke "$ROOT/vendor/bin/zink_egl_smoke"
     chmod 0755 "$ROOT/vendor/bin/zink_egl_smoke"
 fi
-for bin in macmony_clipd macmony_pointerd audio_alsa_smoke net_smoke; do
+for bin in macmony_clipd macmony_pointerd macmony_sysd audio_alsa_smoke net_smoke; do
     if [ -f "/stage/drivers/bin/$bin" ]; then
         cp -f "/stage/drivers/bin/$bin" "$ROOT/vendor/bin/$bin"
         chmod 0755 "$ROOT/vendor/bin/$bin"
@@ -403,8 +403,10 @@ ls -lh "$MNT/msh" "$MNT/macmony-boot.sh" \
     "$ROOT/vendor/lib64/libaudio_primary_impl.z.so" \
     "$ROOT/vendor/lib64/passthrough/indirect/libOMX_Core.z.so" \
     "$ROOT/vendor/lib64/passthrough/libgralloc_priv.z.so" \
+    "$ROOT/vendor/lib64/vendorGnssAdapter.so" \
     "$ROOT/vendor/bin/macmony_clipd" \
     "$ROOT/vendor/bin/macmony_pointerd" \
+    "$ROOT/vendor/bin/macmony_sysd" \
     "$ROOT/vendor/bin/audio_alsa_smoke" \
     "$ROOT/vendor/bin/net_smoke"
 ls -lh "$ROOT/vendor/lib64/passthrough/libvulkan_lvp.so" \

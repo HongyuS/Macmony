@@ -86,6 +86,10 @@ $L -soname libdistributed_camera_host_config.z.so --no-undefined "$T/camera.o" \
     "$T/libhdf_host.z.so" "$T/libhdf_ipc_adapter.z.so" "$T/libhdf_utils.z.so" \
     "$T/libhilog.so" "$S/lib/libc.so" -o "$O/libdistributed_camera_host_config.z.so"
 
+$F -c "$REPO/drivers/gnss/vendor_gnss.cc" -o "$T/vendor_gnss.o"
+$L -soname vendorGnssAdapter.so --no-undefined "$T/vendor_gnss.o" \
+    "$T/libhilog.so" "$S/lib/libc.so" -o "$O/vendorGnssAdapter.so"
+
 printf '.text\n.globl _start\n_start: mov x29,#0\nmov x30,#0\nldr x1,[sp]\nadd x2,sp,#8\nadrp x0,main\nadd x0,x0,:lo12:main\nmov x3,#0\nmov x4,#0\nmov x5,#0\nbl __libc_start_main\n' > "$T/start.s"
 clang -target aarch64-linux-musl -c "$T/start.s" -o "$T/start.o"
 
@@ -155,6 +159,14 @@ ld.lld -pie -dynamic-linker /lib/ld-musl-aarch64.so.1 -z max-page-size=16384 \
     "$T/start.o" "$T/macmony_pointerd.o" "$S/lib/libc.so" -o "$B/macmony_pointerd"
 cp -f "$B/macmony_pointerd" "$OUT/tests/macmony_pointerd"
 
+# Compile HarmonyOS guest ecosystem sync daemon (AF_VSOCK port 5005, runs inside msh)
+clang $H -O2 -fPIC -Wall -Wextra -Werror -I"$REPO/guest/runtime" \
+    -c "$REPO/guest/runtime/macmony_sysd.c" -o "$T/macmony_sysd.o"
+ld.lld -pie -dynamic-linker /lib/ld-musl-aarch64.so.1 -z max-page-size=16384 \
+    -rpath '/system/lib64:/system/lib64/ndk:/system/lib64/platformsdk' \
+    "$T/start.o" "$T/macmony_sysd.o" "$S/lib/libc.so" -o "$B/macmony_sysd"
+cp -f "$B/macmony_sysd" "$OUT/tests/macmony_sysd"
+
 # Compile standalone guest ALSA + audio VDI smoke test (runs inside msh)
 $F -c "$REPO/guest/runtime/tests/audio_alsa_smoke.cc" -o "$T/audio_alsa_smoke.o"
 ld.lld -pie -dynamic-linker /lib/ld-musl-aarch64.so.1 -z max-page-size=16384 \
@@ -185,6 +197,14 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$REPO/drivers/vulkan" \
 clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$REPO/drivers/display" \
     "$REPO/guest/runtime/tests/test_vsock_disp.cc" -o "$OUT/tests/test_vsock_disp_musl"
 "$OUT/tests/test_vsock_disp_musl"
+
+clang -O2 -Wall -Wextra -Werror -I"$REPO/guest/runtime" \
+    "$REPO/guest/runtime/macmony_sysd.c" -lm -o "$OUT/tests/test_macmony_sysd_musl"
+"$OUT/tests/test_macmony_sysd_musl" --unit-test
+
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+    "$REPO/guest/runtime/tests/test_vendor_gnss.cc" -o "$OUT/tests/test_vendor_gnss_musl"
+"$OUT/tests/test_vendor_gnss_musl"
 
 COUNT=$(find "$O" "$B" -type f | wc -l)
 echo "[drivers] built $COUNT artifacts into $OUT/drivers"

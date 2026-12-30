@@ -151,12 +151,32 @@ sync_guest_network() {
         MSH_NET=""
         . /run/macmony-net.conf 2>/dev/null || true
         if [ -n "$MSH_NET" ]; then
-            if [ "$MSH_NET" != "$LAST_MSH_NET" ] || [ "$LAST_NET_STATE" != "online" ]; then
-                printf '%s\n' "$MSH_NET" > "$RUN/.net.tmp" 2>/dev/null && \
+            # Allow macmony_sysd (port 5005) to select host network mode:
+            # 2 = Wi-Fi (wlan0 via /dev/msh/wifi), 1 = Ethernet (eth0), 0 = Offline.
+            # Defaults to 1 (Ethernet) when /dev/msh/net_mode is not yet populated.
+            NET_KIND="1"
+            if [ -r "$ROOT/dev/msh/net_mode" ]; then
+                MODE_VAL="$(tr -dc '0-9' < "$ROOT/dev/msh/net_mode" 2>/dev/null || true)"
+                case "$MODE_VAL" in
+                    0|1|2) NET_KIND="$MODE_VAL" ;;
+                esac
+            fi
+            if [ "$NET_KIND" = "0" ]; then
+                EFF_MSH_NET="0 0 0 0 0"
+            else
+                set -- $MSH_NET
+                if [ $# -ge 4 ]; then
+                    EFF_MSH_NET="$1 $2 $3 $4 $NET_KIND"
+                else
+                    EFF_MSH_NET="$MSH_NET"
+                fi
+            fi
+            if [ "$EFF_MSH_NET" != "$LAST_MSH_NET" ] || [ "$LAST_NET_STATE" != "online" ]; then
+                printf '%s\n' "$EFF_MSH_NET" > "$RUN/.net.tmp" 2>/dev/null && \
                     mv -f "$RUN/.net.tmp" "$RUN/net" 2>/dev/null || true
-                echo "MACMONY_NET_STATE=online msh_net=$MSH_NET"
+                echo "MACMONY_NET_STATE=online kind=$NET_KIND msh_net=$EFF_MSH_NET"
                 LAST_NET_STATE="online"
-                LAST_MSH_NET="$MSH_NET"
+                LAST_MSH_NET="$EFF_MSH_NET"
             fi
             return 0
         fi
@@ -264,17 +284,41 @@ rm -f "$RUN/arena" "$RUN/rt.log" "$RUN/kmsg" "$RUN"/ns.*
 : > "$RUN/rt.log"
 : > "$RUN/kmsg"
 
-# Keep all five virtual input FIFOs and the absolute pointer FIFO open RW
-# so multimodalinput and macmony_pointerd never receive EOF.
-rm -f "$ROOT/dev/msh/pointer.fifo" "$ROOT/dev/msh/display_info" "$ROOT/dev/msh/display_info.tmp" "$ROOT/dev/msh/cursor_pos.shm"
-mkfifo "$ROOT/dev/msh/pointer.fifo" 2>/dev/null || true
-chmod 0666 "$ROOT/dev/msh/pointer.fifo" 2>/dev/null || true
+# Keep all five virtual input FIFOs, pointer FIFO, and sys_sync FIFO open RW
+# so multimodalinput, macmony_pointerd, and macmony_sysd never receive EOF.
+rm -f "$ROOT/dev/msh/pointer.fifo" "$ROOT/dev/msh/sys_sync.fifo" \
+      "$ROOT/dev/msh/display_info" "$ROOT/dev/msh/display_info.tmp" \
+      "$ROOT/dev/msh/cursor_pos.shm" "$ROOT/dev/msh/gnss.sock" \
+      "$ROOT/dev/msh/uevent.next" "$ROOT/dev/msh/net_mode" "$ROOT/dev/msh/wifi"
+mkfifo "$ROOT/dev/msh/pointer.fifo" "$ROOT/dev/msh/sys_sync.fifo" 2>/dev/null || true
+chmod 0666 "$ROOT/dev/msh/pointer.fifo" "$ROOT/dev/msh/sys_sync.fifo" 2>/dev/null || true
+exec 3<>"$ROOT/dev/msh/sys_sync.fifo" 2>/dev/null || true
 exec 4<>"$ROOT/dev/input/event4" 2>/dev/null || true
 exec 5<>"$ROOT/dev/msh/pointer.fifo" 2>/dev/null || true
 exec 6<>"$ROOT/dev/input/event0" 2>/dev/null || true
 exec 7<>"$ROOT/dev/input/event1" 2>/dev/null || true
 exec 8<>"$ROOT/dev/input/event2" 2>/dev/null || true
 exec 9<>"$ROOT/dev/input/event3" 2>/dev/null || true
+
+# Instant event-driven relay from macmony_sysd (inside msh) to $RUN/{uevent,net}
+# watched by msh -d inotify (uev_tell / net_changed). Zero idle polling CPU.
+SYS_SYNC_PID=""
+(
+    while IFS= read -r cmd <&3; do
+        case "$cmd" in
+            u*)
+                if [ -f "$ROOT/dev/msh/uevent.next" ]; then
+                    mv -f "$ROOT/dev/msh/uevent.next" "$RUN/uevent" 2>/dev/null || true
+                fi
+                ;;
+            n*)
+                LAST_MSH_NET=""
+                sync_guest_network
+                ;;
+        esac
+    done
+) &
+SYS_SYNC_PID=$!
 
 # Bind-mount host shared folder (/mnt/shared) into HarmonyOS File Manager user directory.
 SHARED_BIND_DIR=""
@@ -403,7 +447,7 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
                 tee /tmp/hilog.log | \
                 while IFS= read -r line; do
                     case "$line" in
-                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
+                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*mshsys*|*mshgnss*|*msh.wifi*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
                             echo "[HILOG] $line"
                             ;;
                     esac
@@ -443,10 +487,30 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
         fi
     fi
 
-    # Periodic heartbeat every 10s with live HarmonyOS process count
+    # Periodic heartbeat every 10s with live HarmonyOS process count + cgroup v2
+    # background indexer throttling (keeps foreground render_service/sceneboard/mmi smooth).
     if [ $((ELAPSED % 10)) -eq 0 ]; then
+        BG_CNT=0
+        if [ -w /sys/fs/cgroup/bg-throttle/cgroup.procs ]; then
+            for p in /proc/[0-9]*; do
+                [ -r "$p/cmdline" ] || continue
+                cmd="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)"
+                case "$cmd" in
+                    *render_service*|*composer_host*|*allocator_host*|*mmi_service*|*sceneboard*|*audio_host*|*codec_host*|*macmony_*)
+                        continue
+                        ;;
+                    *distributeddata*|*medialibrary*|*media_scanner*|*search_service*|*hianalytics*|*analyticsservice*|*cloudfileservice*|*file_access_service*|*datashare*|*intelligent_voice*|*fusion_search*)
+                        pid="${p#/proc/}"
+                        if echo "$pid" > /sys/fs/cgroup/bg-throttle/cgroup.procs 2>/dev/null; then
+                            BG_CNT=$((BG_CNT + 1))
+                        fi
+                        renice 10 "$pid" >/dev/null 2>&1 || true
+                        ;;
+                esac
+            done
+        fi
         ohos_cnt=$(grep -l "msh" /proc/[0-9]*/cmdline 2>/dev/null | wc -l || echo 0)
-        echo "MACMONY_HEARTBEAT t=${ELAPSED}s procs=$ohos_cnt boot_done=$BOOT_DONE rs=$RS_REPORTED comp=$COMP_REPORTED"
+        echo "MACMONY_HEARTBEAT t=${ELAPSED}s procs=$ohos_cnt bg_throttled=$BG_CNT boot_done=$BOOT_DONE rs=$RS_REPORTED comp=$COMP_REPORTED"
     fi
 done
 
@@ -469,6 +533,7 @@ fi
 
 [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null || true
 [ -n "$HILOG_PID" ] && kill "$HILOG_PID" 2>/dev/null || true
+[ -n "${SYS_SYNC_PID:-}" ] && kill "$SYS_SYNC_PID" 2>/dev/null || true
 [ -n "$SIDELOADD_PID" ] && kill "$SIDELOADD_PID" 2>/dev/null || true
 [ -n "$INPUTD_PID" ] && kill "$INPUTD_PID" 2>/dev/null || true
 kill "$TAIL_RT_PID" "$DAEMON_PID" 2>/dev/null || true
@@ -505,7 +570,7 @@ kill_rootfs_holders KILL
 kill -KILL "$INIT_PID" "$DAEMON_PID" 2>/dev/null || true
 sleep 0.2
 wait "$INIT_PID" 2>/dev/null || true
-exec 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 if [ -n "${SHARED_BIND_DIR:-}" ]; then
     umount "$SHARED_BIND_DIR" 2>/dev/null || umount -l "$SHARED_BIND_DIR" 2>/dev/null || true
 fi
