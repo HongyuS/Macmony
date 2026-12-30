@@ -85,6 +85,9 @@ typedef void (*VirglFreeCb)(void *user_data);
 
 struct VirglSymTable {
     void *dl = nullptr;
+    void *vulkan_dl = nullptr;
+    std::string loaded_virgl_path;
+    std::string loaded_vulkan_path;
     int (*init)(void *cookie, int flags, VirglCallbacks *cb) = nullptr;
     void (*cleanup)(void *cookie) = nullptr;
     void (*reset)(void) = nullptr;
@@ -254,6 +257,14 @@ struct BridgeState {
     std::unordered_map<uint32_t, ResourceRecord> resources;
     uint64_t next_resource_gen = 1;
     std::string last_error;
+    std::mutex init_log_mutex;
+    bool capturing_init_log = false;
+    std::string init_log_tail;
+    bool saved_vk_driver_env = false;
+    bool had_prev_vk_driver_files = false;
+    std::string prev_vk_driver_files;
+    bool had_prev_vk_icd_filenames = false;
+    std::string prev_vk_icd_filenames;
 
     ~BridgeState() {
         if (warmup_thread.joinable()) {
@@ -302,6 +313,78 @@ std::string executable_dir() {
     return (slash == std::string::npos) ? std::string() : s.substr(0, slash);
 }
 
+std::string parent_dir(const std::string &path) {
+    size_t slash = path.find_last_of('/');
+    return (slash == std::string::npos) ? std::string() : path.substr(0, slash);
+}
+
+void push_unique(std::vector<std::string> &list, const std::string &value) {
+    if (value.empty()) return;
+    if (std::find(list.begin(), list.end(), value) == list.end()) {
+        list.push_back(value);
+    }
+}
+
+std::string canonical_path(const std::string &path) {
+    char resolved[PATH_MAX];
+    if (realpath(path.c_str(), resolved)) {
+        return std::string(resolved);
+    }
+    return path;
+}
+
+std::vector<std::string> bundle_frameworks_dirs() {
+    std::vector<std::string> dirs;
+    std::string exe_dir = executable_dir();
+    if (!exe_dir.empty()) {
+        std::string contents_dir = parent_dir(exe_dir);
+        if (!contents_dir.empty()) {
+            push_unique(dirs, canonical_path(contents_dir + "/Frameworks"));
+        }
+    }
+    @autoreleasepool {
+        NSString *fwPath = NSBundle.mainBundle.privateFrameworksPath;
+        if (fwPath && fwPath.length > 0) {
+            const char *utf8 = fwPath.fileSystemRepresentation;
+            if (utf8 && utf8[0]) {
+                push_unique(dirs, canonical_path(utf8));
+            }
+        }
+    }
+    return dirs;
+}
+
+std::vector<std::string> bundle_resources_dirs() {
+    std::vector<std::string> dirs;
+    std::string exe_dir = executable_dir();
+    if (!exe_dir.empty()) {
+        std::string contents_dir = parent_dir(exe_dir);
+        if (!contents_dir.empty()) {
+            push_unique(dirs, canonical_path(contents_dir + "/Resources"));
+        }
+    }
+    @autoreleasepool {
+        NSString *resPath = NSBundle.mainBundle.resourcePath;
+        if (resPath && resPath.length > 0) {
+            const char *utf8 = resPath.fileSystemRepresentation;
+            if (utf8 && utf8[0]) {
+                push_unique(dirs, canonical_path(utf8));
+            }
+        }
+    }
+    return dirs;
+}
+
+const char *backend_display_name(macmony_vulkan_backend_t backend) {
+    return (backend == MACMONY_VULKAN_BACKEND_MOLTENVK) ? "MoltenVK" : "KosmicKrisp";
+}
+
+const char *backend_icd_filename(macmony_vulkan_backend_t backend) {
+    return (backend == MACMONY_VULKAN_BACKEND_MOLTENVK)
+               ? "MoltenVK_icd.json"
+               : "libkosmickrisp_icd.json";
+}
+
 bool parse_backend_env(macmony_vulkan_backend_t *out) {
     const char *env = getenv("MACMONY_VULKAN_BACKEND");
     if (!env || !env[0]) return false;
@@ -338,25 +421,62 @@ bool resolve_icd_file(macmony_vulkan_backend_t requested,
         }
     }
 
-    const char *icd_name = (target == MACMONY_VULKAN_BACKEND_MOLTENVK)
-                               ? "MoltenVK_icd.json"
-                               : "libkosmickrisp_icd.json";
+    out_resolved = target;
+    const char *icd_name = backend_icd_filename(target);
 
     std::vector<std::string> candidates;
-    if (const char *sdk = getenv("VULKAN_SDK"); sdk && sdk[0]) {
-        candidates.push_back(std::string(sdk) + "/share/vulkan/icd.d/" + icd_name);
+    // Prefer self-contained ICD manifests bundled inside Macmony.app first.
+    for (const auto &res_dir : bundle_resources_dirs()) {
+        push_unique(candidates, res_dir + "/vulkan/icd.d/" + icd_name);
     }
-    candidates.push_back(std::string("/usr/local/share/vulkan/icd.d/") + icd_name);
-    candidates.push_back(std::string("/opt/homebrew/share/vulkan/icd.d/") + icd_name);
+    // Fallback to developer/system Vulkan SDK paths (for swift test / macmony-cli).
+    if (const char *sdk = getenv("VULKAN_SDK"); sdk && sdk[0]) {
+        push_unique(candidates, std::string(sdk) + "/share/vulkan/icd.d/" + icd_name);
+    }
+    push_unique(candidates, std::string("/usr/local/share/vulkan/icd.d/") + icd_name);
+    push_unique(candidates, std::string("/opt/homebrew/share/vulkan/icd.d/") + icd_name);
+    push_unique(candidates, std::string("/opt/homebrew/etc/vulkan/icd.d/") + icd_name);
 
     for (const auto &c : candidates) {
         if (file_exists(c)) {
-            out_path = c;
-            out_resolved = target;
+            out_path = canonical_path(c);
             return true;
         }
     }
     return false;
+}
+
+void preload_vulkan_loader(VirglSymTable &syms) {
+    if (syms.vulkan_dl) return;
+
+    std::vector<std::string> candidates;
+    // 1. Prefer bundled libvulkan.1.dylib inside Macmony.app/Contents/Frameworks/.
+    for (const auto &fw_dir : bundle_frameworks_dirs()) {
+        push_unique(candidates, fw_dir + "/libvulkan.1.dylib");
+    }
+    // 2. Sibling of loaded libvirglrenderer.1.dylib.
+    if (!syms.loaded_virgl_path.empty()) {
+        std::string virgl_dir = parent_dir(syms.loaded_virgl_path);
+        if (!virgl_dir.empty()) {
+            push_unique(candidates, virgl_dir + "/libvulkan.1.dylib");
+        }
+    }
+    // 3. Developer / system Vulkan SDK fallbacks.
+    if (const char *sdk = getenv("VULKAN_SDK"); sdk && sdk[0]) {
+        push_unique(candidates, std::string(sdk) + "/lib/libvulkan.1.dylib");
+    }
+    push_unique(candidates, "/usr/local/lib/libvulkan.1.dylib");
+    push_unique(candidates, "/opt/homebrew/lib/libvulkan.1.dylib");
+
+    for (const auto &path : candidates) {
+        if (!file_exists(path)) continue;
+        void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (handle) {
+            syms.vulkan_dl = handle;
+            syms.loaded_vulkan_path = path;
+            return;
+        }
+    }
 }
 
 template <typename Fn>
@@ -371,44 +491,59 @@ bool load_sym(void *dl, const char *name, Fn &out, std::string &err) {
 }
 
 bool load_virgl_library(const char *explicit_path, VirglSymTable &syms, std::string &err) {
-    if (syms.dl) return true;
+    if (syms.dl) {
+        preload_vulkan_loader(syms);
+        return true;
+    }
 
     std::vector<std::string> candidates;
+    // Explicit argument and developer environment overrides take highest priority.
     if (explicit_path && explicit_path[0]) {
-        candidates.emplace_back(explicit_path);
+        push_unique(candidates, explicit_path);
     }
     if (const char *env_lib = getenv("MACMONY_VIRGL_LIB"); env_lib && env_lib[0]) {
-        candidates.emplace_back(env_lib);
+        push_unique(candidates, env_lib);
     }
     if (const char *env_prefix = getenv("MACMONY_VIRGL_PREFIX"); env_prefix && env_prefix[0]) {
-        candidates.push_back(std::string(env_prefix) + "/lib/libvirglrenderer.1.dylib");
+        push_unique(candidates, std::string(env_prefix) + "/lib/libvirglrenderer.1.dylib");
     }
+    // Self-contained app bundle frameworks come next.
+    for (const auto &fw_dir : bundle_frameworks_dirs()) {
+        push_unique(candidates, fw_dir + "/libvirglrenderer.1.dylib");
+    }
+    // Developer build-tree relative fallbacks.
     std::string exe_dir = executable_dir();
     if (!exe_dir.empty()) {
-        candidates.push_back(exe_dir + "/libvirglrenderer.1.dylib");
-        candidates.push_back(exe_dir + "/../lib/libvirglrenderer.1.dylib");
-        candidates.push_back(exe_dir + "/../../vendor/virglrenderer/lib/libvirglrenderer.1.dylib");
-        candidates.push_back(exe_dir + "/../../../vendor/virglrenderer/lib/libvirglrenderer.1.dylib");
+        push_unique(candidates, exe_dir + "/libvirglrenderer.1.dylib");
+        push_unique(candidates, exe_dir + "/../lib/libvirglrenderer.1.dylib");
+        push_unique(candidates, exe_dir + "/../../vendor/virglrenderer/lib/libvirglrenderer.1.dylib");
+        push_unique(candidates, exe_dir + "/../../../vendor/virglrenderer/lib/libvirglrenderer.1.dylib");
     }
-    candidates.emplace_back("/usr/local/lib/libvirglrenderer.1.dylib");
-    candidates.emplace_back("/opt/homebrew/lib/libvirglrenderer.1.dylib");
-    candidates.emplace_back("libvirglrenderer.1.dylib");
+    push_unique(candidates, "/usr/local/lib/libvirglrenderer.1.dylib");
+    push_unique(candidates, "/opt/homebrew/lib/libvirglrenderer.1.dylib");
+    push_unique(candidates, "libvirglrenderer.1.dylib");
 
     void *dl = nullptr;
+    std::string loaded_path;
     std::string last_dl_err;
     for (const auto &path : candidates) {
         dl = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (dl) break;
+        if (dl) {
+            loaded_path = path;
+            break;
+        }
         const char *e = dlerror();
         if (e) last_dl_err = e;
     }
     if (!dl) {
-        err = "failed to load libvirglrenderer.1.dylib (set MACMONY_VIRGL_LIB or run macos/Vendor/build_virglrenderer.sh): " +
+        err = "failed to load libvirglrenderer.1.dylib from app bundle or standard paths "
+              "(set MACMONY_VIRGL_LIB or run macos/Vendor/build_virglrenderer.sh): " +
               last_dl_err;
         return false;
     }
 
     syms.dl = dl;
+    syms.loaded_virgl_path = loaded_path;
     bool ok =
         load_sym(dl, "virgl_renderer_init", syms.init, err) &&
         load_sym(dl, "virgl_renderer_cleanup", syms.cleanup, err) &&
@@ -445,6 +580,7 @@ bool load_virgl_library(const char *explicit_path, VirglSymTable &syms, std::str
     syms.resource_export_metal_heap =
         reinterpret_cast<int (*)(uint32_t, void **, uint64_t *)>(
             dlsym(dl, "virgl_renderer_resource_export_metal_heap"));
+    preload_vulkan_loader(syms);
     return true;
 }
 
@@ -691,6 +827,22 @@ void configure_validation_env() {
 
 void trampoline_log(int level, const char *message, void *) {
     if (message) {
+        {
+            auto &s = state();
+            std::lock_guard<std::mutex> lk(s.init_log_mutex);
+            if (s.capturing_init_log && level >= 2) {
+                std::string line(message);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+                    line.pop_back();
+                }
+                if (!line.empty()) {
+                    if (!s.init_log_tail.empty()) s.init_log_tail += "; ";
+                    if (s.init_log_tail.size() < 512) {
+                        s.init_log_tail += line;
+                    }
+                }
+            }
+        }
         if (strstr(message, "VUID-") != nullptr ||
             strstr(message, "Validation Error") != nullptr ||
             strstr(message, "UNASSIGNED-") != nullptr) {
@@ -882,6 +1034,47 @@ void copy_from_iovecs(const std::vector<struct iovec> &iovs,
     }
 }
 
+void save_and_set_vk_driver_env_locked(BridgeState &s, const std::string &icd_path) {
+    if (!s.saved_vk_driver_env) {
+        if (const char *cur_driver = getenv("VK_DRIVER_FILES")) {
+            s.had_prev_vk_driver_files = true;
+            s.prev_vk_driver_files = cur_driver;
+        } else {
+            s.had_prev_vk_driver_files = false;
+            s.prev_vk_driver_files.clear();
+        }
+        if (const char *cur_icd = getenv("VK_ICD_FILENAMES")) {
+            s.had_prev_vk_icd_filenames = true;
+            s.prev_vk_icd_filenames = cur_icd;
+        } else {
+            s.had_prev_vk_icd_filenames = false;
+            s.prev_vk_icd_filenames.clear();
+        }
+        s.saved_vk_driver_env = true;
+    }
+    setenv("VK_DRIVER_FILES", icd_path.c_str(), 1);
+    unsetenv("VK_ICD_FILENAMES");
+}
+
+void restore_vk_driver_env_locked(BridgeState &s) {
+    if (!s.saved_vk_driver_env) return;
+    if (s.had_prev_vk_driver_files) {
+        setenv("VK_DRIVER_FILES", s.prev_vk_driver_files.c_str(), 1);
+    } else {
+        unsetenv("VK_DRIVER_FILES");
+    }
+    if (s.had_prev_vk_icd_filenames) {
+        setenv("VK_ICD_FILENAMES", s.prev_vk_icd_filenames.c_str(), 1);
+    } else {
+        unsetenv("VK_ICD_FILENAMES");
+    }
+    s.saved_vk_driver_env = false;
+    s.had_prev_vk_driver_files = false;
+    s.prev_vk_driver_files.clear();
+    s.had_prev_vk_icd_filenames = false;
+    s.prev_vk_icd_filenames.clear();
+}
+
 void configure_default_pipeline_cache_env(macmony_vulkan_backend_t backend) {
     // Respect explicit user override (including empty string to disable persistence).
     if (getenv("MACMONY_VK_PIPELINE_CACHE_PATH") != nullptr) {
@@ -972,9 +1165,15 @@ int macmony_virgl_init(const macmony_virgl_callbacks_t *callbacks,
     std::string icd_path;
     macmony_vulkan_backend_t resolved_backend = MACMONY_VULKAN_BACKEND_KOSMICKRISP;
     if (resolve_icd_file(req_backend, icd_path, resolved_backend)) {
-        setenv("VK_DRIVER_FILES", icd_path.c_str(), 1);
-    } else if (req_backend != MACMONY_VULKAN_BACKEND_AUTO) {
-        set_error_locked("requested Vulkan ICD manifest not found in standard SDK paths");
+        save_and_set_vk_driver_env_locked(s, icd_path);
+    } else {
+        std::string msg = std::string(backend_display_name(resolved_backend)) +
+                          " Vulkan ICD manifest (" + backend_icd_filename(resolved_backend) +
+                          ") was not found in Macmony.app bundle or Vulkan SDK paths.";
+        if (resolved_backend == MACMONY_VULKAN_BACKEND_KOSMICKRISP) {
+            msg += " Try switching the Vulkan backend to MoltenVK fallback.";
+        }
+        set_error_locked(msg);
         return -ENOENT;
     }
 
@@ -988,6 +1187,7 @@ int macmony_virgl_init(const macmony_virgl_callbacks_t *callbacks,
 
     std::string err;
     if (!load_virgl_library(options ? options->virgl_library_path : nullptr, s.syms, err)) {
+        restore_vk_driver_env_locked(s);
         set_error_locked(err);
         return -ENOENT;
     }
@@ -1004,9 +1204,12 @@ int macmony_virgl_init(const macmony_virgl_callbacks_t *callbacks,
     s.scanout_cache_misses.store(0, std::memory_order_relaxed);
     s.profile.reset();
 
-    if (s.user_cbs.log_message || want_validation) {
-        s.syms.set_log_callback(trampoline_log, nullptr, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(s.init_log_mutex);
+        s.init_log_tail.clear();
+        s.capturing_init_log = true;
     }
+    s.syms.set_log_callback(trampoline_log, nullptr, nullptr);
 
     const int flags = kVirglRendererVenus |
                       kVirglRendererNoVirgl |
@@ -1015,8 +1218,24 @@ int macmony_virgl_init(const macmony_virgl_callbacks_t *callbacks,
                       kVirglRendererAsyncFenceCb;
 
     int rc = s.syms.init((void *)0x1, flags, &s.virgl_cbs);
+    std::string init_diag;
+    {
+        std::lock_guard<std::mutex> lk(s.init_log_mutex);
+        s.capturing_init_log = false;
+        init_diag = s.init_log_tail;
+    }
     if (rc != 0) {
-        set_error_locked("virgl_renderer_init failed with rc=" + std::to_string(rc));
+        restore_vk_driver_env_locked(s);
+        std::string msg = std::string(backend_display_name(resolved_backend)) +
+                          " Vulkan backend failed to initialize (rc=" + std::to_string(rc) +
+                          ", icd=" + icd_path + ")";
+        if (!init_diag.empty()) {
+            msg += ": " + init_diag;
+        }
+        if (resolved_backend == MACMONY_VULKAN_BACKEND_KOSMICKRISP) {
+            msg += ". You can retry using the MoltenVK fallback backend.";
+        }
+        set_error_locked(msg);
         return rc < 0 ? rc : -rc;
     }
 
@@ -1086,6 +1305,7 @@ void macmony_virgl_destroy(void) {
     }
 
     s.syms.cleanup((void *)0x1);
+    restore_vk_driver_env_locked(s);
     s.initialized = false;
     s.validation_enabled = false;
 }

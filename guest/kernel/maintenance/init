@@ -1,0 +1,345 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /tmp /run /mnt/rootfs /mnt/firmware /mnt/payload /mnt/config
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+MAINT_OP=""
+MAINT_DISK="/dev/vda"
+RUNTIME_VERSION=""
+ROOT_MOUNTED=0
+FIRMWARE_MOUNTED=0
+PAYLOAD_MOUNTED=0
+CONFIG_MOUNTED=0
+
+if [ -r /proc/cmdline ]; then
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            macmony.maint=*)
+                MAINT_OP="${arg#macmony.maint=}"
+                ;;
+            macmony.maint_disk=*)
+                MAINT_DISK="${arg#macmony.maint_disk=}"
+                ;;
+        esac
+    done
+fi
+
+emit_progress() {
+    /bin/macmony_maint progress "$1" "$2" "$3"
+}
+
+unmount_all() {
+    sync
+    if [ "$ROOT_MOUNTED" -eq 1 ]; then
+        umount /mnt/rootfs 2>/dev/null || umount -l /mnt/rootfs 2>/dev/null || true
+        ROOT_MOUNTED=0
+    fi
+    if [ "$CONFIG_MOUNTED" -eq 1 ]; then
+        umount /mnt/config 2>/dev/null || umount -l /mnt/config 2>/dev/null || true
+        CONFIG_MOUNTED=0
+    fi
+    if [ "$PAYLOAD_MOUNTED" -eq 1 ]; then
+        umount /mnt/payload 2>/dev/null || umount -l /mnt/payload 2>/dev/null || true
+        PAYLOAD_MOUNTED=0
+    fi
+    if [ "$FIRMWARE_MOUNTED" -eq 1 ]; then
+        umount /mnt/firmware 2>/dev/null || umount -l /mnt/firmware 2>/dev/null || true
+        FIRMWARE_MOUNTED=0
+    fi
+    sync
+}
+
+fail_and_poweroff() {
+    ERR_MSG="$1"
+    unmount_all
+    if [ "$MAINT_OP" = "trim" ]; then
+        /bin/macmony_maint result 0 "trim" "" "$ERR_MSG" --omit-runtime-version
+    else
+        /bin/macmony_maint result 0 "${MAINT_OP:-unknown}" "$RUNTIME_VERSION" "$ERR_MSG"
+    fi
+    sync
+    exec /bin/poweroff -f
+}
+
+succeed_and_poweroff() {
+    unmount_all
+    /bin/macmony_maint result 1 "$MAINT_OP" "$RUNTIME_VERSION" "" "$@"
+    sync
+    exec /bin/poweroff -f
+}
+
+run_e2fsck_ro_strict() {
+    FSCK_OUT="$(/sbin/e2fsck -fn "$MAINT_DISK" 2>&1)"
+    FSCK_RC=$?
+    if [ -n "$FSCK_OUT" ]; then
+        printf '%s\n' "$FSCK_OUT"
+    fi
+    if [ "$FSCK_RC" -ne 0 ]; then
+        LAST_LINE="$(printf '%s\n' "$FSCK_OUT" | tail -n 1)"
+        fail_and_poweroff "e2fsck -fn failed (rc=${FSCK_RC}): ${LAST_LINE}"
+    fi
+    case "$FSCK_OUT" in
+        *"Fix?"*)
+            fail_and_poweroff "e2fsck -fn reported unresolved filesystem issues"
+            ;;
+    esac
+}
+
+run_e2fsck_repair() {
+    FSCK_OUT="$(/sbin/e2fsck -fy "$MAINT_DISK" 2>&1)"
+    FSCK_RC=$?
+    if [ -n "$FSCK_OUT" ]; then
+        printf '%s\n' "$FSCK_OUT"
+    fi
+    if [ "$FSCK_RC" -ne 0 ] && [ "$FSCK_RC" -ne 1 ]; then
+        LAST_LINE="$(printf '%s\n' "$FSCK_OUT" | tail -n 1)"
+        fail_and_poweroff "e2fsck -fy failed (rc=${FSCK_RC}): ${LAST_LINE}"
+    fi
+}
+
+if [ -z "$MAINT_OP" ]; then
+    fail_and_poweroff "missing macmony.maint=<op> kernel command line parameter"
+fi
+
+# Wait up to 10s for target virtio-blk device to appear.
+waited=0
+while [ ! -b "$MAINT_DISK" ] && [ "$waited" -lt 100 ]; do
+    usleep 100000 2>/dev/null || sleep 1
+    waited=$((waited + 1))
+done
+if [ ! -b "$MAINT_DISK" ]; then
+    fail_and_poweroff "target block device not found: ${MAINT_DISK}"
+fi
+
+# Mount optional read-only VirtioFS shares when attached by the host VMM.
+if mount -t virtiofs -o ro firmware /mnt/firmware 2>/dev/null; then
+    FIRMWARE_MOUNTED=1
+fi
+if mount -t virtiofs -o ro payload /mnt/payload 2>/dev/null; then
+    PAYLOAD_MOUNTED=1
+fi
+if mount -t virtiofs -o ro config /mnt/config 2>/dev/null; then
+    CONFIG_MOUNTED=1
+fi
+
+if [ "$PAYLOAD_MOUNTED" -eq 1 ] && [ -f /mnt/payload/runtime-manifest.json ]; then
+    RUNTIME_VERSION="$(/bin/macmony_maint read-runtime-version /mnt/payload/runtime-manifest.json 2>/dev/null || true)"
+fi
+
+case "$MAINT_OP" in
+    provision)
+        if [ "$FIRMWARE_MOUNTED" -ne 1 ]; then
+            fail_and_poweroff "firmware VirtioFS share is not attached"
+        fi
+        if [ "$PAYLOAD_MOUNTED" -ne 1 ] || [ ! -f /mnt/payload/payload.tar.zst ]; then
+            fail_and_poweroff "payload VirtioFS share or payload.tar.zst is missing"
+        fi
+
+        DISK_LABEL="macmony-rootfs"
+        if [ "$CONFIG_MOUNTED" -eq 1 ] && [ -f /mnt/config/maint_config.json ]; then
+            DISK_LABEL="$(/bin/macmony_maint read-label /mnt/config/maint_config.json 2>/tmp/maint.err)" || \
+                fail_and_poweroff "$(cat /tmp/maint.err 2>/dev/null || echo 'invalid maint_config.json')"
+        fi
+
+        emit_progress "format" 2 "Formatting ext4 system disk (${DISK_LABEL})"
+        MKFS_OUT="$(/sbin/mke2fs -t ext4 -q -F -b 4096 -m 1 -E nodiscard -L "$DISK_LABEL" "$MAINT_DISK" 2>&1)" || \
+            fail_and_poweroff "mkfs.ext4 failed: ${MKFS_OUT}"
+        if ! mount -t ext4 -o rw,user_xattr "$MAINT_DISK" /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "mount ext4 failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=1
+        emit_progress "format" 5 "Formatted and mounted system disk"
+
+        rm -f /tmp/maint-meta.json
+        if ! /bin/macmony_maint provision \
+                --mnt /mnt/rootfs \
+                --firmware-dir /mnt/firmware \
+                --payload-file /mnt/payload/payload.tar.zst \
+                --manifest /mnt/payload/runtime-manifest.json \
+                --config /mnt/config/maint_config.json \
+                --image-bin /bin/image \
+                --tar-bin /bin/tar \
+                --meta-out /tmp/maint-meta.json 2>/tmp/maint.err; then
+            ERR_DETAIL="$(cat /tmp/maint.err 2>/dev/null | tr '\n' ' ')"
+            fail_and_poweroff "${ERR_DETAIL:-provision failed}"
+        fi
+
+        emit_progress "verify_fsck" 95 "Unmounting and verifying ext4 filesystem"
+        /bin/fstrim /mnt/rootfs 2>/dev/null || true
+        sync
+        if ! umount /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "umount /mnt/rootfs failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=0
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "verify_fsck" 99 "Filesystem verified clean"
+        emit_progress "done" 100 "HarmonyOS PC provisioning complete"
+        succeed_and_poweroff --meta-file /tmp/maint-meta.json
+        ;;
+
+    upgrade-firmware)
+        if [ "$FIRMWARE_MOUNTED" -ne 1 ]; then
+            fail_and_poweroff "firmware VirtioFS share is not attached"
+        fi
+        if [ "$PAYLOAD_MOUNTED" -ne 1 ] || [ ! -f /mnt/payload/payload.tar.zst ]; then
+            fail_and_poweroff "payload VirtioFS share or payload.tar.zst is missing"
+        fi
+
+        emit_progress "mount" 3 "Mounting existing HarmonyOS system disk"
+        if ! mount -t ext4 -o rw,user_xattr "$MAINT_DISK" /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "mount ext4 failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=1
+        emit_progress "mount" 5 "Mounted system disk"
+
+        rm -f /tmp/maint-meta.json
+        if ! /bin/macmony_maint upgrade-firmware \
+                --mnt /mnt/rootfs \
+                --firmware-dir /mnt/firmware \
+                --payload-file /mnt/payload/payload.tar.zst \
+                --manifest /mnt/payload/runtime-manifest.json \
+                --config /mnt/config/maint_config.json \
+                --image-bin /bin/image \
+                --tar-bin /bin/tar \
+                --meta-out /tmp/maint-meta.json 2>/tmp/maint.err; then
+            ERR_DETAIL="$(cat /tmp/maint.err 2>/dev/null | tr '\n' ' ')"
+            fail_and_poweroff "${ERR_DETAIL:-upgrade-firmware failed}"
+        fi
+
+        emit_progress "verify_fsck" 95 "Unmounting and verifying ext4 filesystem"
+        /bin/fstrim /mnt/rootfs 2>/dev/null || true
+        sync
+        if ! umount /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "umount /mnt/rootfs failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=0
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "verify_fsck" 99 "Filesystem verified clean"
+        emit_progress "done" 100 "HarmonyOS PC firmware upgrade complete"
+        succeed_and_poweroff --meta-file /tmp/maint-meta.json
+        ;;
+
+    trim)
+        emit_progress "mount" 15 "Mounting system disk"
+        if ! mount -t ext4 -o rw,user_xattr "$MAINT_DISK" /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "mount ext4 failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=1
+
+        emit_progress "trim" 45 "Reclaiming unused disk blocks"
+        FSTRIM_OUT="$(/bin/fstrim -v /mnt/rootfs 2>&1)"
+        FSTRIM_RC=$?
+        if [ -n "$FSTRIM_OUT" ]; then
+            printf '%s\n' "$FSTRIM_OUT"
+        fi
+        if [ "$FSTRIM_RC" -ne 0 ]; then
+            LAST_LINE="$(printf '%s\n' "$FSTRIM_OUT" | tail -n 1)"
+            fail_and_poweroff "fstrim failed (rc=${FSTRIM_RC}): ${LAST_LINE}"
+        fi
+        TRIMMED_BYTES="$(printf '%s\n' "$FSTRIM_OUT" | /bin/macmony_maint parse-fstrim 2>/tmp/maint.err)" || \
+            fail_and_poweroff "$(cat /tmp/maint.err 2>/dev/null || echo 'failed to parse fstrim output')"
+
+        emit_progress "verify_fsck" 85 "Verifying filesystem integrity"
+        sync
+        if ! umount /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "umount /mnt/rootfs failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=0
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "done" 100 "Disk trim completed"
+        succeed_and_poweroff --trimmed-bytes "$TRIMMED_BYTES" --omit-runtime-version
+        ;;
+
+    upgrade-runtime)
+        if [ "$PAYLOAD_MOUNTED" -ne 1 ] || [ ! -f /mnt/payload/payload.tar.zst ]; then
+            fail_and_poweroff "payload VirtioFS share or payload.tar.zst is missing"
+        fi
+
+        emit_progress "mount" 5 "Mounting existing HarmonyOS system disk"
+        if ! mount -t ext4 -o rw,user_xattr "$MAINT_DISK" /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "mount ext4 failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=1
+        emit_progress "mount" 15 "Mounted system disk"
+
+        if ! /bin/macmony_maint upgrade-runtime \
+                --mnt /mnt/rootfs \
+                --payload-file /mnt/payload/payload.tar.zst \
+                --manifest /mnt/payload/runtime-manifest.json \
+                --tar-bin /bin/tar 2>/tmp/maint.err; then
+            ERR_DETAIL="$(cat /tmp/maint.err 2>/dev/null | tr '\n' ' ')"
+            fail_and_poweroff "${ERR_DETAIL:-upgrade-runtime failed}"
+        fi
+
+        emit_progress "verify_fsck" 90 "Unmounting and verifying ext4 filesystem"
+        /bin/fstrim /mnt/rootfs 2>/dev/null || true
+        sync
+        if ! umount /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "umount /mnt/rootfs failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=0
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "verify_fsck" 99 "Filesystem verified clean"
+        emit_progress "done" 100 "Guest runtime upgrade complete"
+        succeed_and_poweroff
+        ;;
+
+    expand)
+        emit_progress "pre_fsck" 10 "Checking filesystem before expansion"
+        run_e2fsck_repair
+        emit_progress "pre_fsck" 30 "Pre-expansion filesystem check passed"
+
+        emit_progress "resize" 35 "Expanding ext4 filesystem to new disk capacity"
+        RESIZE_OUT="$(/sbin/resize2fs "$MAINT_DISK" 2>&1)"
+        RESIZE_RC=$?
+        if [ -n "$RESIZE_OUT" ]; then
+            printf '%s\n' "$RESIZE_OUT"
+        fi
+        if [ "$RESIZE_RC" -ne 0 ]; then
+            LAST_LINE="$(printf '%s\n' "$RESIZE_OUT" | tail -n 1)"
+            fail_and_poweroff "resize2fs failed (rc=${RESIZE_RC}): ${LAST_LINE}"
+        fi
+        emit_progress "resize" 75 "Filesystem resized"
+
+        emit_progress "post_fsck" 80 "Verifying expanded filesystem"
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "post_fsck" 99 "Expanded filesystem verified clean"
+        emit_progress "done" 100 "Disk expansion complete"
+        succeed_and_poweroff
+        ;;
+
+    fsck)
+        emit_progress "repair_fsck" 10 "Repairing ext4 filesystem"
+        run_e2fsck_repair
+        emit_progress "repair_fsck" 70 "Filesystem repair pass complete"
+
+        emit_progress "post_fsck" 75 "Verifying repaired filesystem"
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "post_fsck" 99 "Filesystem verified clean"
+        emit_progress "done" 100 "Disk repair complete"
+        succeed_and_poweroff
+        ;;
+
+    *)
+        fail_and_poweroff "unsupported maintenance operation: ${MAINT_OP}"
+        ;;
+esac

@@ -79,6 +79,20 @@ public enum VirglBackendError: Error, LocalizedError, Sendable {
             return "Failed to initialize virglrenderer Venus backend: \(detail)"
         }
     }
+
+    /// True when initialization failed while using KosmicKrisp, indicating that
+    /// switching to the bundled MoltenVK fallback backend may recover.
+    public var isKosmicKrispFailure: Bool {
+        switch self {
+        case .initializationFailed(let detail):
+            return detail.localizedCaseInsensitiveContains("KosmicKrisp")
+        }
+    }
+
+    /// Suggested alternative Vulkan backend identifier (`"moltenvk"`) when KosmicKrisp failed.
+    public var suggestedFallbackBackend: String? {
+        isKosmicKrispFailure ? "moltenvk" : nil
+    }
 }
 
 /// Concrete `VirtioGPURendererBackend` backed by `MacmonyVirgl` (`virglrenderer` Venus -> KosmicKrisp / MoltenVK).
@@ -514,17 +528,36 @@ public final class VirglRendererBackend: VirtioGPURendererBackend, @unchecked Se
     }
 
     private static func discoverBundledVirglLibrary() -> String? {
-        if let envPath = ProcessInfo.processInfo.environment["MACMONY_VIRGL_LIB"],
+        let env = ProcessInfo.processInfo.environment
+        let fm = FileManager.default
+        if let envPath = env["MACMONY_VIRGL_LIB"],
            !envPath.isEmpty,
-           FileManager.default.fileExists(atPath: envPath)
+           fm.fileExists(atPath: envPath)
         {
             return envPath
         }
-        let fm = FileManager.default
+        if let envPrefix = env["MACMONY_VIRGL_PREFIX"], !envPrefix.isEmpty {
+            let prefixCandidate = URL(fileURLWithPath: envPrefix)
+                .appendingPathComponent("lib/libvirglrenderer.1.dylib")
+                .path
+            if fm.fileExists(atPath: prefixCandidate) {
+                return prefixCandidate
+            }
+        }
         if let frameworksURL = Bundle.main.privateFrameworksURL {
             let bundled = frameworksURL.appendingPathComponent("libvirglrenderer.1.dylib").path
             if fm.fileExists(atPath: bundled) {
                 return bundled
+            }
+        }
+        if let execURL = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+            let siblingFrameworks = execURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Frameworks/libvirglrenderer.1.dylib")
+                .path
+            if fm.fileExists(atPath: siblingFrameworks) {
+                return siblingFrameworks
             }
         }
         let anchors: [URL] = [

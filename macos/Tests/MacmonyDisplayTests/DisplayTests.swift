@@ -1386,8 +1386,9 @@ struct DisplayTests {
             #expect(formatSpecs(enVal) == formatSpecs(zhVal), "Format specifier mismatch for \(key): en=\(enVal) zh=\(zhVal)")
         }
 
-        // Spot-check key zh-Hans translations contain real Chinese characters
-        #expect(zhDict["window.display.title"] == "鸿蒙电脑")
+        // Spot-check key zh-Hans translations (window title may be "MateBook Pro" brand name)
+        #expect(zhDict["window.display.title"] == "MateBook Pro" || zhDict["window.display.title"] == "鸿蒙电脑")
+        #expect(zhDict["control.action.start"] == "启动")
         #expect(zhDict["settings.display.rememberWindowState"] == "记住上次虚拟机窗口状态")
         #expect(zhDict["menu.vm.title"] == "虚拟机")
         #expect(zhDict["settings.tab.display"] == "显示")
@@ -1675,6 +1676,358 @@ struct DisplayTests {
         #expect(syn.device == .touchpad && syn.evType == 0 && syn.evCode == 0 && syn.reserved == 83)
         let decoded = try #require(InputPacket.decode(from: syn.encode()))
         #expect(decoded == syn && decoded.reserved == 83)
+    }
+
+    @Test("Full Screen presentation options auto-hide menu bar, Dock, and toolbar without conflicting flags")
+    @MainActor
+    func fullScreenPresentationOptionsAutoHidesMenuBarAndToolbar() throws {
+        let fromEmpty = DisplayMetalView.fullScreenPresentationOptions(for: [])
+        #expect(fromEmpty.isSuperset(of: [.fullScreen, .autoHideMenuBar, .autoHideToolbar]))
+        #expect(fromEmpty.contains(.autoHideDock))
+        #expect(!fromEmpty.contains(.hideMenuBar))
+        #expect(!fromEmpty.contains(.hideDock))
+
+        // Conflicting .hideMenuBar / .hideDock flags are stripped cleanly to avoid AppKit exceptions.
+        let fromConflicting = DisplayMetalView.fullScreenPresentationOptions(for: [.fullScreen, .hideMenuBar, .hideDock])
+        #expect(fromConflicting.isSuperset(of: [.fullScreen, .autoHideDock, .autoHideMenuBar, .autoHideToolbar]))
+        #expect(!fromConflicting.contains(.hideMenuBar))
+        #expect(!fromConflicting.contains(.hideDock))
+
+        // Live DisplayWindowController & delegate proxy return the auto-hiding full-screen options.
+        let controller = try DisplayWindowController(
+            title: "MateBook Pro",
+            geometry: DisplayGeometry(width: 1440, height: 900, refreshHz: 120, dpi: 160)
+        )
+        defer { controller.metalView.stopDisplayLink() }
+        let win = try #require(controller.window)
+
+        let viaController = controller.window(win, willUseFullScreenPresentationOptions: [.fullScreen, .autoHideDock])
+        #expect(viaController.isSuperset(of: [.fullScreen, .autoHideMenuBar, .autoHideToolbar]))
+
+        let viaWindowDelegate = try #require(
+            win.delegate?.window?(win, willUseFullScreenPresentationOptions: [.fullScreen])
+        )
+        #expect(viaWindowDelegate.isSuperset(of: [.fullScreen, .autoHideMenuBar, .autoHideToolbar]))
+    }
+
+    @Test("onWindowShouldClose guards window close cleanly while forwarding SwiftUI/host NSWindowDelegate")
+    @MainActor
+    func windowShouldCloseGuardAndDelegateForwarding() throws {
+        // 1. DisplayWindowController path (CLI & tests): nil -> true, false -> false, true -> true, no double calls.
+        let controller = try DisplayWindowController(
+            title: "MateBook Pro",
+            geometry: DisplayGeometry(width: 1280, height: 800, refreshHz: 120, dpi: 160)
+        )
+        let view = controller.metalView
+        defer { view.stopDisplayLink() }
+        let ctrlWin = try #require(controller.window)
+
+        #expect(view.onWindowShouldClose == nil)
+        #expect(ctrlWin.delegate?.windowShouldClose?(ctrlWin) == true)
+
+        var callCount = 0
+        view.onWindowShouldClose = {
+            callCount += 1
+            return false
+        }
+        #expect(ctrlWin.delegate?.windowShouldClose?(ctrlWin) == false)
+        #expect(callCount == 1)
+
+        view.onWindowShouldClose = {
+            callCount += 1
+            return true
+        }
+        #expect(ctrlWin.delegate?.windowShouldClose?(ctrlWin) == true)
+        #expect(callCount == 2)
+
+        var controllerWillCloseFired = false
+        controller.onWindowWillClose = { controllerWillCloseFired = true }
+        ctrlWin.close()
+        #expect(controllerWillCloseFired == true)
+
+        // 2. Pre-existing NSWindowDelegate path (simulating SwiftUI's AppKitWindowDelegate).
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.isReleasedWhenClosed = false
+        let hostDelegate = MockHostWindowDelegate()
+        hostWindow.delegate = hostDelegate
+
+        let embeddedView = try DisplayMetalView(
+            frameRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            geometry: DisplayGeometry(width: 1280, height: 800, refreshHz: 120, dpi: 160)
+        )
+        defer { embeddedView.stopDisplayLink() }
+        hostWindow.contentView = embeddedView
+
+        // Proxy wraps hostDelegate without losing its selectors or full-screen options.
+        #expect(hostWindow.delegate != nil)
+        #expect((hostWindow.delegate as AnyObject) !== hostDelegate)
+        #expect(hostWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowDidResize(_:))) == true)
+        #expect(hostWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowWillClose(_:))) == true)
+
+        let fsOpts = try #require(
+            hostWindow.delegate?.window?(hostWindow, willUseFullScreenPresentationOptions: [.fullScreen])
+        )
+        #expect(fsOpts.isSuperset(of: [.fullScreen, .autoHideMenuBar, .autoHideToolbar]))
+        #expect(hostDelegate.fullScreenOptionsCallCount == 1)
+
+        // When onWindowShouldClose returns false, closing is aborted before consulting hostDelegate.
+        embeddedView.onWindowShouldClose = { false }
+        #expect(hostWindow.delegate?.windowShouldClose?(hostWindow) == false)
+        #expect(hostDelegate.shouldCloseCallCount == 0)
+
+        // When onWindowShouldClose returns true, hostDelegate.windowShouldClose is forwarded cleanly.
+        embeddedView.onWindowShouldClose = { true }
+        hostDelegate.allowClose = false
+        #expect(hostWindow.delegate?.windowShouldClose?(hostWindow) == false)
+        #expect(hostDelegate.shouldCloseCallCount == 1)
+
+        hostDelegate.allowClose = true
+        #expect(hostWindow.delegate?.windowShouldClose?(hostWindow) == true)
+        #expect(hostDelegate.shouldCloseCallCount == 2)
+
+        // When onWindowShouldClose is nil, hostDelegate decides (default true).
+        embeddedView.onWindowShouldClose = nil
+        #expect(hostWindow.delegate?.windowShouldClose?(hostWindow) == true)
+        #expect(hostDelegate.shouldCloseCallCount == 3)
+
+        // Removing the view restores the original host delegate cleanly.
+        hostWindow.contentView = nil
+        #expect((hostWindow.delegate as AnyObject) === hostDelegate)
+
+        // Re-attaching and closing forwards windowWillClose to hostDelegate via NotificationCenter.
+        hostWindow.contentView = embeddedView
+        hostWindow.close()
+        #expect(hostDelegate.willCloseCallCount == 1)
+
+        // 3. Regression: if the underlying forwardedDelegate deallocates while the proxy is still
+        //    installed on the NSWindow, cached NSNotificationCenter callbacks (windowDidResize:,
+        //    windowWillClose:, etc.) must safely no-op without unrecognized-selector crashes, while
+        //    responds(to:) accurately stops reporting those forwarded-only selectors.
+        let orphanWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        orphanWindow.isReleasedWhenClosed = false
+        let orphanView = try DisplayMetalView(
+            frameRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            geometry: DisplayGeometry(width: 1280, height: 800, refreshHz: 120, dpi: 160)
+        )
+        defer { orphanView.stopDisplayLink() }
+        weak var weakEphemeralDelegate: MockHostWindowDelegate?
+        autoreleasepool {
+            let ephemeralDelegate = MockHostWindowDelegate()
+            weakEphemeralDelegate = ephemeralDelegate
+            orphanWindow.delegate = ephemeralDelegate
+            orphanWindow.contentView = orphanView
+            #expect(orphanWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowWillClose(_:))) == true)
+            #expect(orphanWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowDidResize(_:))) == true)
+        }
+        #expect(weakEphemeralDelegate == nil)
+        #expect(orphanWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowWillClose(_:))) == false)
+        #expect(orphanWindow.delegate?.responds(to: #selector(NSWindowDelegate.windowDidResize(_:))) == false)
+        #expect(orphanWindow.delegate?.windowShouldClose?(orphanWindow) == true)
+        // Fire both live resize and close notifications after forwardedDelegate has deallocated.
+        orphanWindow.setContentSize(NSSize(width: 1320, height: 820))
+        orphanWindow.close()
+    }
+
+    @Test("Mac editing shortcut mapping converts ⌘C/V/X/A/Z/⌘⇧Z/S/F to Ctrl chords without hijacking system shortcuts")
+    @MainActor
+    func macEditShortcutsMappingAndEvdevSequence() throws {
+        // 1. Pure helper maps all 7 editing shortcuts when enabled with .command (and optional .shift).
+        let expectedMapped: [(UInt16, NSEvent.ModifierFlags, UInt16)] = [
+            (0x08, [.command], 46),         // ⌘C -> KEY_C
+            (0x09, [.command], 47),         // ⌘V -> KEY_V
+            (0x07, [.command], 45),         // ⌘X -> KEY_X
+            (0x00, [.command], 30),         // ⌘A -> KEY_A
+            (0x06, [.command], 44),         // ⌘Z -> KEY_Z (Undo)
+            (0x06, [.command, .shift], 44), // ⌘⇧Z -> KEY_Z (Redo)
+            (0x01, [.command], 31),         // ⌘S -> KEY_S
+            (0x03, [.command], 33),         // ⌘F -> KEY_F
+        ]
+        for (macCode, mods, linuxCode) in expectedMapped {
+            #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: macCode, modifiers: mods, enabled: true) == linuxCode)
+            // Disabled setting must never map.
+            #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: macCode, modifiers: mods, enabled: false) == nil)
+        }
+
+        // Plain keys or non-Command chords must never map.
+        #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: 0x08, modifiers: [], enabled: true) == nil)
+        #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: 0x08, modifiers: [.control], enabled: true) == nil)
+        #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: 0x08, modifiers: [.option], enabled: true) == nil)
+
+        // Forbidden macOS & VM shortcuts must NEVER be hijacked.
+        let forbidden: [(UInt16, NSEvent.ModifierFlags)] = [
+            (0x0C, [.command]),                  // ⌘Q
+            (0x0D, [.command]),                  // ⌘W
+            (0x2B, [.command]),                  // ⌘,
+            (0x04, [.command]),                  // ⌘H
+            (0x2E, [.command]),                  // ⌘M
+            (0x0F, [.command]),                  // ⌘R
+            (0x2F, [.command]),                  // ⌘.
+            (0x02, [.command, .shift]),          // ⌘⇧D
+            (0x22, [.command, .shift]),          // ⌘⇧I
+            (0x03, [.command, .control]),        // ⌘⌃F (Full Screen)
+            (0x23, [.command, .option]),         // ⌘⌥P (Pause/Resume)
+            (0x08, [.command, .option]),         // ⌘⌥C
+            (0x08, [.command, .control]),        // ⌘⌃C
+        ]
+        for (macCode, mods) in forbidden {
+            #expect(DisplayMetalView.mappedControlKeyCodeForCommandShortcut(keyCode: macCode, modifiers: mods, enabled: true) == nil)
+        }
+
+        // 2. Live performKeyEquivalent emits clean evdev sequence and releases held KEY_LEFTMETA first.
+        let controller = try DisplayWindowController(
+            title: "MateBook Pro",
+            geometry: DisplayGeometry(width: 1280, height: 800, refreshHz: 120, dpi: 160)
+        )
+        let view = controller.metalView
+        defer { view.stopDisplayLink() }
+        let win = try #require(controller.window)
+        #expect(view.mapMacEditShortcuts == true)
+        #expect(win.makeFirstResponder(view) == true)
+
+        let captured = LockedArrayBox<InputPacket>()
+        view.onInputPackets = { packets in
+            for pkt in packets {
+                _ = captured.append(pkt)
+            }
+        }
+
+        // Press Left Command first so KEY_LEFTMETA (125) is tracked in pressedKeys.
+        let cmdDown = try #require(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 1.0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 0x37
+        ))
+        view.flagsChanged(with: cmdDown)
+        let beforeCopyCount = captured.snapshot().count
+
+        // Trigger ⌘C while focused -> must release KEY_LEFTMETA (125), then Ctrl+C down/up.
+        let cmdC = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 1.1,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 0x08
+        ))
+        #expect(view.performKeyEquivalent(with: cmdC) == true)
+        let copyKeyEvents = captured.snapshot()
+            .dropFirst(beforeCopyCount)
+            .filter { $0.evType == LinuxInputEventType.key.rawValue }
+            .map { ($0.evCode, $0.evValue) }
+        #expect(copyKeyEvents.count == 5)
+        #expect(copyKeyEvents[0] == (125, 0)) // KEY_LEFTMETA up
+        #expect(copyKeyEvents[1] == (29, 1))  // KEY_LEFTCTRL down
+        #expect(copyKeyEvents[2] == (46, 1))  // KEY_C down
+        #expect(copyKeyEvents[3] == (46, 0))  // KEY_C up
+        #expect(copyKeyEvents[4] == (29, 0))  // KEY_LEFTCTRL up
+
+        // Trigger ⌘⇧Z -> Ctrl down -> Shift down -> Z down -> Z up -> Shift up -> Ctrl up.
+        let beforeRedoCount = captured.snapshot().count
+        let cmdShiftZ = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 1.2,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "Z",
+            charactersIgnoringModifiers: "z",
+            isARepeat: false,
+            keyCode: 0x06
+        ))
+        #expect(view.performKeyEquivalent(with: cmdShiftZ) == true)
+        let redoKeyEvents = captured.snapshot()
+            .dropFirst(beforeRedoCount)
+            .filter { $0.evType == LinuxInputEventType.key.rawValue }
+            .map { ($0.evCode, $0.evValue) }
+        #expect(redoKeyEvents.count == 6)
+        #expect(redoKeyEvents[0] == (29, 1)) // KEY_LEFTCTRL down
+        #expect(redoKeyEvents[1] == (42, 1)) // KEY_LEFTSHIFT down
+        #expect(redoKeyEvents[2] == (44, 1)) // KEY_Z down
+        #expect(redoKeyEvents[3] == (44, 0)) // KEY_Z up
+        #expect(redoKeyEvents[4] == (42, 0)) // KEY_LEFTSHIFT up
+        #expect(redoKeyEvents[5] == (29, 0)) // KEY_LEFTCTRL up
+
+        // Forbidden shortcuts (⌘Q, ⌘W, ⌘⌃F) pass through untouched with 0 emitted packets.
+        let beforeForbiddenCount = captured.snapshot().count
+        for (code, mods, ch) in [(UInt16(0x0C), NSEvent.ModifierFlags.command, "q"),
+                                 (UInt16(0x0D), NSEvent.ModifierFlags.command, "w"),
+                                 (UInt16(0x03), [.command, .control], "f")]
+        {
+            let ev = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: 1.3,
+                windowNumber: win.windowNumber,
+                context: nil,
+                characters: ch,
+                charactersIgnoringModifiers: ch,
+                isARepeat: false,
+                keyCode: code
+            ))
+            #expect(view.performKeyEquivalent(with: ev) == false)
+        }
+        #expect(captured.snapshot().count == beforeForbiddenCount)
+
+        // When mapMacEditShortcuts == false, ⌘C is not intercepted.
+        view.mapMacEditShortcuts = false
+        #expect(view.performKeyEquivalent(with: cmdC) == false)
+        #expect(captured.snapshot().count == beforeForbiddenCount)
+
+        // When view is not firstResponder, ⌘C is not intercepted even when enabled.
+        view.mapMacEditShortcuts = true
+        #expect(win.makeFirstResponder(nil) == true)
+        #expect(view.performKeyEquivalent(with: cmdC) == false)
+        #expect(captured.snapshot().count == beforeForbiddenCount)
+    }
+}
+
+@MainActor
+private final class MockHostWindowDelegate: NSObject, NSWindowDelegate {
+    var allowClose: Bool = true
+    var shouldCloseCallCount: Int = 0
+    var willCloseCallCount: Int = 0
+    var fullScreenOptionsCallCount: Int = 0
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        shouldCloseCallCount += 1
+        return allowClose
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        willCloseCallCount += 1
+    }
+
+    func windowDidResize(_ notification: Notification) {}
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        fullScreenOptionsCallCount += 1
+        return proposedOptions
     }
 }
 

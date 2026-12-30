@@ -1,11 +1,18 @@
 /* Macmony — 简体中文 (zh-Hans) */
 
-/* App & Window Titles */
-"app.name" = "Macmony";
+/* Window Titles */
 "window.control.title" = "Macmony";
-"window.display.title" = "鸿蒙电脑";
+"window.display.title" = "MateBook Pro";
+"window.setup.title" = "配置 Macmony";
+
+/* Common Actions */
+"common.cancel" = "取消";
+"common.close" = "关闭";
+"common.dismiss" = "忽略";
+"common.retry" = "重试";
 
 /* Menu Bar */
+"menu.app.licenses" = "开源许可协议…";
 "menu.vm.title" = "虚拟机";
 "menu.vm.start" = "启动";
 "menu.vm.showDisplay" = "显示窗口";
@@ -13,6 +20,9 @@
 "menu.vm.resume" = "继续";
 "menu.vm.stop" = "停止";
 "menu.vm.installApp" = "安装应用…";
+"menu.vm.openSharedFolder" = "打开共享文件夹";
+"menu.help.exportDiagnostics" = "导出诊断报告…";
+"menu.help.showBootLog" = "在访达中显示启动日志";
 
 /* Run States */
 "state.stopped" = "已停止";
@@ -22,87 +32,195 @@
 "state.stopping" = "正在停止";
 "state.error" = "错误";
 
+/* Accidental Shutdown Confirmation */
+"confirm.shutdown.title" = "关闭 MateBook Pro？";
+"confirm.shutdown.closeMessage" = "关闭窗口将安全关闭正在运行的 MateBook Pro。";
+"confirm.shutdown.quitMessage" = "退出 Macmony 将安全关闭正在运行的 MateBook Pro。";
+"confirm.shutdown.confirm" = "安全关机";
+"confirm.shutdown.dontAskAgain" = "下次不再提示";
+
+/* Diagnostics Export */
+"diagnostics.panel.title" = "导出诊断报告";
+"diagnostics.export.progress" = "正在导出已脱敏的诊断报告…";
+"diagnostics.export.progressShort" = "正在导出…";
+"diagnostics.export.succeeded" = "诊断报告已保存至 %@。";
+"diagnostics.export.failed" = "导出诊断报告失败：%@";
+
+/* Display Overlays */
+"overlay.stopping.caption" = "正在关机…";
+"overlay.upgrading.shortTitle" = "正在更新";
+"overlay.upgrading.caption" = "正在更新 MateBook Pro 系统组件…";
+"overlay.upgrading.failed" = "更新系统组件失败。";
+
+/* Error Recovery Actions */
+"recovery.repairAndRestart" = "修复磁盘并重新启动";
+"recovery.retryMoltenVK" = "使用 MoltenVK 重试";
+"recovery.exportDiagnostics" = "导出诊断报告…";
+"recovery.showBootLog" = "在访达中查看启动日志";
+"recovery.openSettings" = "打开设置";
+
 /* Control Window */
-"control.summary.vcpus" = "%d 核 vCPU";
-"control.summary.memory" = "%d GiB 内存";
-"control.summary.softwareGPU" = "软件渲染";
-"control.summary.retina" = "%d×%d 视网膜";
-"control.summary.standard" = "%d×%d";
-"control.summary.refreshHz" = "%d Hz";
-"control.summary.noAudio" = "静音";
-"control.chooseDataHint" = "请选择 Macmony 数据目录以开始使用。";
+"control.subtitle.versionAndDisk" = "%@ · 已占用 %@";
+"control.subtitle.stateAndVersion" = "%@ · %@";
+"control.subtitle.notConfigured" = "尚未安装系统";
 "control.action.showDisplay" = "显示窗口";
 "control.action.stop" = "停止";
 "control.action.start" = "启动";
-"control.action.chooseDataFolder" = "选择数据目录…";
+"control.action.setup" = "开始配置…";
 "control.toolbar.settings" = "设置";
 "control.toolbar.settings.help" = "打开设置 (⌘,)";
 
+/* Setup Window (2-Stage) */
+"setup.welcome.title" = "欢迎使用 Macmony";
+"setup.welcome.subtitle" = "选择 MateBook Pro 系统来源，几步完成配置。";
+"setup.card.download.title" = "在线下载官方系统";
+"setup.card.download.subtitle" = "%@ · HarmonyOS %@（%@）";
+"setup.card.import.title" = "导入本地固件包";
+"setup.card.import.subtitle" = "将鸿蒙固件包（.zip）拖放到此处，或选择本地文件";
+"setup.card.import.chooseFile" = "选择 .zip 文件…";
+"setup.card.import.panelTitle" = "选择鸿蒙固件包（.zip）";
+"setup.card.import.inspecting" = "正在解析固件包…";
+"setup.card.import.inspected" = "%@ · %@ · %@";
+"setup.card.import.officialPackage" = "官方固件包";
+"setup.card.import.onlyZip" = "请选择华为鸿蒙官方 .zip 格式固件包。";
+"setup.customURL.title" = "自定义华为官方下载链接";
+"setup.customURL.placeholder" = "华为官方 HTTPS 固件链接";
+"setup.options.dataLocation" = "数据位置";
+"setup.options.freeSpace" = "可用 %@";
+"setup.options.lowSpaceWarning" = "空间紧张（剩余 %@，建议 25 GB 以上）";
+"setup.options.change" = "更改…";
+"setup.options.chooseStorageTitle" = "选择 Macmony 数据位置";
+"setup.options.deleteArchive" = "安装完成后删除固件安装包";
+"setup.warning.runtimeUnavailable" = "自动安装需要 Macmony.app 内置的 GuestRuntime 维护镜像。您仍可点击左下角使用已有数据目录。";
+"setup.action.useExistingFolder" = "使用已有数据目录…";
+"setup.action.startInstall" = "开始安装";
+"setup.action.back" = "返回";
+"setup.action.startHarmonyOS" = "启动 MateBook Pro";
+"setup.action.finishLater" = "稍后启动";
+"setup.progress.downloading" = "正在下载官方固件…";
+"setup.progress.verifying" = "正在校验固件包…";
+"setup.progress.deploying" = "正在部署 MateBook Pro 系统…";
+"setup.progress.finalizing" = "正在校验系统完整性…";
+"setup.progress.pausedDetail" = "已暂停 · %@";
+"setup.progress.pause" = "暂停";
+"setup.progress.resume" = "继续";
+"setup.progress.genericError" = "安装未能完成。";
+"setup.ready.title" = "MateBook Pro 已准备就绪";
+"setup.eta.hoursMinutes" = "剩余约 %d 小时 %d 分钟";
+"setup.eta.minutesSeconds" = "剩余约 %d 分 %d 秒";
+"setup.eta.seconds" = "剩余约 %d 秒";
+
 /* Display Window & Toolbar */
-"display.subtitle.running" = "%@ · %.0f fps";
-"display.stopped.title" = "鸿蒙电脑已停止";
+"display.stopped.title" = "MateBook Pro 已停止";
+"display.metalError.title" = "Metal 显示渲染初始化失败";
+"display.vmError.title" = "MateBook Pro 启动失败";
 "display.toolbar.pause" = "暂停";
 "display.toolbar.resume" = "继续";
 "display.toolbar.stop" = "停止";
 "display.toolbar.installApp" = "安装应用";
 "display.toolbar.installApp.help" = "安装 .hap、.hsp 或 .app 安装包";
 "display.toolbar.status" = "状态";
-"display.toolbar.status.help" = "实时虚拟机状态与性能指标";
+"display.toolbar.status.help" = "实时状态与性能概览";
 "display.toolbar.settings" = "设置";
 "display.toolbar.settings.help" = "打开设置 (⌘,)";
 
 /* Display Status Popover */
 "status.title" = "实时状态";
-"status.frameRate" = "帧率";
-"status.frameRate.value" = "%.1f fps";
-"status.zeroCopy" = "零拷贝帧";
-"status.zeroCopy.value" = "%d 帧";
+"status.cpu" = "CPU";
+"status.cpu.value" = "%d%%";
+"status.memory" = "内存";
+"status.frameRate.integer" = "%d fps";
 "status.display" = "显示";
+"status.displayDPI" = "分辨率";
 "status.display.value" = "%@ @ %d DPI";
-"status.hdr" = "HDR / EDR";
+"status.network" = "网络";
+"status.network.sharedConnected" = "共享网络";
+"status.network.wifiNamedSpeed" = "%@ · %d Mbps";
+"status.network.wifiGenericSpeed" = "Wi-Fi · %d Mbps";
+"status.network.wifiGeneric" = "Wi-Fi";
+"status.network.ethernetGeneric" = "有线网络";
+"status.audio" = "音频";
+"status.clipboard" = "剪贴板";
+"status.clipboard.bidirectional" = "双向同步";
+"status.camera" = "摄像头";
+"status.camera.inUse" = "正在使用";
+"status.technicalDetails" = "技术详情";
 "status.gpu" = "图形加速";
 "status.gpu.software" = "软件渲染";
+"status.zeroCopy" = "零拷贝帧";
+"status.zeroCopy.value" = "%d 帧";
 "status.videoToolbox" = "硬件解码";
 "status.videoToolbox.decoded" = "已解码 %llu 帧";
-"status.network" = "网络";
-"status.audio" = "音频";
-"status.audio.coreAudio" = "CoreAudio";
+"status.hdr" = "HDR / EDR";
+"status.services" = "后台通道";
 "status.input" = "输入";
-"status.clipboard" = "剪贴板";
 "status.sideload" = "应用安装";
 "status.systemSync" = "系统同步";
-"status.camera" = "摄像头";
+"status.value.enabled" = "已开启";
 "status.value.disabled" = "已关闭";
-"status.value.connected" = "已连接";
-"status.value.synced" = "已同步";
-"status.value.ready" = "就绪";
-"status.value.capturing" = "采集中";
+"status.value.ready" = "已就绪";
 "status.value.idle" = "空闲";
 "status.edr.sdr" = "SDR · %@";
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d 尼特 · %@)";
 "status.edr.ready" = "EDR 就绪 %.1f× (%d 尼特 · %@)";
 
-/* Settings Tabs */
+/* Open-Source Licenses Window */
+"licenses.window.title" = "开源许可协议";
+"licenses.search.prompt" = "搜索组件或协议名称";
+"licenses.copy" = "复制协议全文";
+"licenses.copied" = "已复制";
+"licenses.empty.title" = "未找到匹配的许可协议";
+"licenses.empty.detail" = "请清空搜索关键词以浏览全部内置开源声明。";
+"licenses.textUnavailable" = "当前构建未包含完整协议正文。";
+"licenses.fallback.macmonyNotes" = "Macmony 为基于 GNU Affero 通用公共许可证 v3.0（AGPL-3.0）发布的自由软件。";
+"licenses.fallback.fullTextNotice" = "请通过完整应用打包流程（make app）构建 Macmony.app 以内置完整的第三方组件清单与开源协议正文。";
+
+/* Settings Shared Banner & Sidebar Panes */
+"settings.banner.restartRequired" = "部分设置需要重启 MateBook Pro 后才能生效。";
+"settings.tab.general" = "通用";
 "settings.tab.display" = "显示";
-"settings.tab.hardware" = "硬件";
-"settings.tab.devices" = "设备";
-"settings.tab.storage" = "存储";
+"settings.tab.devices" = "设备与共享";
+"settings.tab.systemStorage" = "系统与存储";
+
+/* Settings — General */
+"settings.general.section.startup" = "启动与窗口";
+"settings.general.autoStart" = "打开 Macmony 时自动启动 MateBook Pro";
+"settings.general.confirmShutdown" = "关闭运行中的 MateBook Pro 前询问确认";
+"settings.general.confirmShutdown.caption" = "关闭窗口或退出应用时先提示确认，防止误操作关机";
+"settings.general.mapMacEditShortcuts" = "将 Mac 常用编辑快捷键映射到 MateBook Pro";
+"settings.general.mapMacEditShortcuts.caption" = "窗口聚焦时自动将 ⌘C/V/X/A/Z/S/F 转换为对应 Ctrl 快捷键";
+"settings.general.section.compute" = "性能";
+"settings.general.cpuLabel" = "处理器核心";
+"settings.general.cpuCeiling" = "%d 核 · 共 %d 核";
+"settings.general.memoryLabel" = "内存容量";
+"settings.general.memoryCeiling" = "%d GiB · 共 %d GiB";
+"settings.general.computeDisabledFooter" = "关闭 MateBook Pro 后可调整处理器核心与内存容量。";
+"settings.general.section.network" = "网络";
+"settings.general.networkMode" = "网络模式";
+"settings.general.advanced.title" = "高级图形与网络选项";
+"settings.general.advanced.virtioGPU" = "硬件 Virtio-GPU";
+"settings.general.advanced.vulkanBackend" = "Vulkan 后端";
+"settings.general.advanced.gpuShm" = "GPU 共享显存";
+"settings.general.advanced.gpuShm.512m" = "512 MiB";
+"settings.general.advanced.gpuShm.1g" = "1 GiB";
+"settings.general.advanced.gpuShm.2g" = "2 GiB";
+"settings.general.advanced.gpuShm.4g" = "4 GiB";
+"settings.general.advanced.videoToolbox" = "VideoToolbox 硬件编解码";
+"settings.general.advanced.vkValidation" = "Vulkan 验证层";
+"settings.general.advanced.macAddress" = "MAC 地址";
+"settings.general.advanced.randomize" = "随机生成";
 
 /* Settings — Display */
-"settings.display.section.resolution" = "分辨率与视网膜显示";
+"settings.display.section.resolution" = "分辨率与缩放";
 "settings.display.resolution" = "默认分辨率";
-"settings.display.retinaHiDPI" = "视网膜 HiDPI（2× 像素密度）";
+"settings.display.retinaHiDPI" = "视网膜 HiDPI";
 "settings.display.dpiScaling" = "DPI 缩放";
-"settings.display.effectiveBoot" = "初始启动输出";
-"settings.display.effectiveBoot.value" = "%d × %d @ %d DPI（窗口：%d × %d）";
-"settings.display.autoAdaptFooter" = "调整显示窗口大小或进入全屏幕时，鸿蒙分辨率将实时自动适配。";
-"settings.display.section.window" = "窗口行为";
+"settings.display.autoAdaptFooter" = "调整窗口大小或进入全屏幕时，分辨率将实时自动适配。";
 "settings.display.rememberWindowState" = "记住上次虚拟机窗口状态";
-"settings.display.rememberWindowState.footer" = "关闭时，每次启动均在系统默认位置按上方选定分辨率打开显示窗口；开启时，自动记住并恢复上次的窗口位置与尺寸。";
 "settings.display.section.refresh" = "刷新率与动态范围";
 "settings.display.refreshRate" = "刷新率";
 "settings.display.refreshRate.60" = "60 Hz";
-"settings.display.refreshRate.120" = "120 Hz ProMotion 自适应高刷";
+"settings.display.refreshRate.120" = "120 Hz ProMotion";
 "settings.display.edr" = "扩展动态范围（EDR / HDR）";
 
 /* DPI Modes */
@@ -111,33 +229,16 @@
 "dpi.240" = "240 DPI (1.5×)";
 "dpi.320" = "320 DPI (2× 视网膜)";
 
-/* Settings — Hardware */
-"settings.hardware.section.compute" = "处理器与内存";
-"settings.hardware.vcpus" = "虚拟核心数：%d";
-"settings.hardware.memory" = "内存容量：%d GiB";
-"settings.hardware.section.graphics" = "图形与媒体加速";
-"settings.hardware.virtioGPU" = "硬件 Virtio-GPU（Venus）";
-"settings.hardware.vulkanBackend" = "Vulkan 后端";
-"settings.hardware.gpuShm" = "GPU 共享显存（BAR4）";
-"settings.hardware.gpuShm.512m" = "512 MiB";
-"settings.hardware.gpuShm.1g" = "1 GiB";
-"settings.hardware.gpuShm.2g" = "2 GiB";
-"settings.hardware.gpuShm.4g" = "4 GiB";
-"settings.hardware.videoToolbox" = "硬件视频解码（VideoToolbox）";
-"settings.hardware.vkValidation" = "Vulkan 验证层（诊断用）";
-"vulkan.kosmickrisp.detail" = "KosmicKrisp（Vulkan 1.4）";
-"vulkan.moltenvk.detail" = "MoltenVK（备用后端）";
-
-/* Settings — Devices */
-"settings.devices.section.network" = "网络";
-"settings.devices.networkMode" = "网络模式";
-"settings.devices.macAddress" = "MAC 地址";
-"settings.devices.randomize" = "随机生成";
-"settings.devices.section.systemSync" = "宿主机系统同步";
-"settings.devices.syncBattery" = "电池与电源状态";
-"settings.devices.syncNetwork" = "自适应 Wi-Fi 与有线网络状态";
-"settings.devices.syncTimezoneAppearance" = "时区与深色模式";
-"settings.devices.syncLocation" = "定位服务（按需开启）";
+/* Settings — Devices & Sharing */
+"settings.devices.section.systemSync" = "系统同步";
+"settings.devices.syncBattery" = "电池与电源";
+"settings.devices.syncBattery.caption" = "同步 Mac 的电池电量与充电状态";
+"settings.devices.syncNetwork" = "网络状态";
+"settings.devices.syncNetwork.caption" = "同步 Mac 当前的 Wi-Fi 与有线网络连接状态";
+"settings.devices.syncTimezoneAppearance" = "时区与外观";
+"settings.devices.syncTimezoneAppearance.caption" = "自动跟随 Mac 的时区及浅色/深色模式";
+"settings.devices.syncLocation" = "定位";
+"settings.devices.syncLocation.caption" = "仅在鸿蒙应用请求定位时按需启用，平时保持静默";
 "settings.devices.detectedNetwork" = "当前检测网络";
 "settings.devices.locationPermission" = "定位权限";
 "settings.devices.cameraPermission" = "摄像头权限";
@@ -148,25 +249,29 @@
 "settings.devices.permission.request" = "申请权限";
 "settings.devices.permission.authorizeWiFi" = "授权获取真实 Wi-Fi 名称…";
 "settings.devices.permission.openSettings" = "打开系统设置";
-"settings.devices.systemSync.footer" = "定位服务仅在鸿蒙应用主动请求定位时启用，同时允许同步您 Mac 当前连接的真实 Wi-Fi 名称。";
-"settings.devices.section.peripherals" = "外设与系统集成";
-"settings.devices.audio" = "CoreAudio 音频输出（virtio-snd）";
-"settings.devices.microphone" = "麦克风输入（virtio-snd）";
-"settings.devices.camera" = "摄像头直通（按需开启）";
-"settings.devices.clipboard" = "双向富媒体剪贴板与输入法";
-"settings.devices.sideload" = "官方 .hap 应用安装";
-"settings.devices.section.usb" = "USB 直通";
+"settings.devices.section.peripherals" = "外设与集成";
+"settings.devices.audio" = "音频输出";
+"settings.devices.audio.caption" = "通过 Mac 扬声器或耳机播放鸿蒙系统音频";
+"settings.devices.microphone" = "麦克风";
+"settings.devices.microphone.caption" = "允许鸿蒙应用进行语音通话与录音";
+"settings.devices.camera" = "摄像头";
+"settings.devices.camera.caption" = "仅在鸿蒙应用采集画面时开启，平时指示灯保持关闭";
+"settings.devices.clipboard" = "剪贴板";
+"settings.devices.clipboard.caption" = "在 Mac 与 MateBook Pro 间双向同步文字、图片与输入法";
+"settings.devices.sideload" = "应用安装";
+"settings.devices.sideload.caption" = "支持拖放或双击安装官方 .hap、.hsp 与 .app 应用包";
+"settings.devices.section.usb" = "USB 外设";
 "settings.devices.usb.autoAttach" = "自动连接分配的 USB 外设";
 "settings.devices.usb.connectedBadge" = "已连接";
 "settings.devices.usb.noDevices" = "未检测到 USB 外设";
 "settings.devices.usb.attach" = "连接";
 "settings.devices.usb.detach" = "断开";
 "settings.devices.usb.status" = "状态";
-"settings.devices.usb.profileRequired" = "需要描述文件授权";
-"settings.devices.usb.readyFooter" = "虚拟机运行时，可将已连接的 USB 外设直接透传至鸿蒙电脑。";
-"settings.devices.usb.profileFooter" = "原生 macOS USB 直通需要为 %@ 嵌入包含 com.apple.developer.accessory-access.usb 权限的 macOS 描述文件。";
+"settings.devices.usb.notAvailable" = "当前构建暂不可用";
+"settings.devices.usb.readyFooter" = "MateBook Pro 运行时，可将已连接的 USB 外设直接连接至系统内使用。";
+"settings.devices.usb.unavailableFooter" = "USB 外设直通仅在获得 Apple 授权的签名版本中可用，其余功能不受影响。";
 "network.nat.display" = "NAT（共享网络）";
-"network.disabled.display" = "已禁用（离线）";
+"network.disabled.display" = "离线";
 "network.nat.short" = "NAT";
 "network.disabled.short" = "离线";
 "network.summary.wifi" = "%@ · %d dBm · %@ · %d Mbps";
@@ -174,85 +279,171 @@
 "network.summary.ethernet" = "有线网络 · %d Mbps";
 "network.summary.offline" = "离线";
 
-/* Settings — Storage */
-"settings.storage.section.dataFolder" = "数据目录";
-"settings.storage.location" = "位置";
-"settings.storage.notSelected" = "未选择";
-"settings.storage.notSet" = "未设置";
-"settings.storage.quickSetup" = "快速配置";
-"settings.storage.autoDetect" = "自动检测";
-"settings.storage.chooseDataFolder" = "选择数据目录…";
-"settings.storage.section.systemFiles" = "系统镜像文件";
-"settings.storage.kernelImage" = "内核镜像";
-"settings.storage.initramfs" = "初始内存盘";
-"settings.storage.rootfsDisk" = "系统磁盘";
-"settings.storage.diskCapacity" = "磁盘容量";
+/* Settings — System & Storage */
+"settings.system.section.update" = "系统更新";
+"settings.system.currentVersion" = "当前版本";
+"settings.system.installedUnknownVersion" = "HarmonyOS（MateBook Pro）";
+"settings.system.notInstalled" = "未安装";
+"settings.system.checkUpdates" = "检查更新";
+"settings.system.checkingUpdates" = "正在检查…";
+"settings.system.updateFromLocal" = "从本地固件包更新…";
+"settings.system.chooseLocalPackage.title" = "选择鸿蒙系统更新固件包（.zip）";
+"settings.system.upToDate" = "当前已是最新版本。";
+"settings.system.updateAvailable.title" = "发现新版本 HarmonyOS %@";
+"settings.system.updateAvailable.meta" = "%@ · %@";
+"settings.system.downloadAndUpdate" = "下载并更新";
+"settings.system.upgrade.preparing" = "正在准备系统更新…";
+"settings.system.upgrade.downloading" = "正在下载官方系统更新…";
+"settings.system.upgrade.downloadingProgress" = "正在下载 %@ / %@ · %@";
+"settings.system.upgrade.installing" = "正在更新 MateBook Pro 系统…";
+"settings.system.upgrade.failed" = "系统更新失败，现有系统未受影响。";
+"settings.system.upgrade.succeeded" = "已更新至 %@，所有应用与文件均已完整保留。";
+"settings.system.upgradeConfirm.title" = "更新 MateBook Pro 系统？";
+"settings.system.upgradeConfirm.action" = "立即更新";
+"settings.system.upgradeConfirm.localMessage" = "将 MateBook Pro 更新至 %@（%@）？操作将保留您的所有应用、账号与文件，更新失败将自动安全回滚。";
+"settings.system.upgradeConfirm.onlineMessage" = "下载并将 MateBook Pro 更新至 %@（%@）？操作将保留您的所有应用、账号与文件，更新失败将自动安全回滚。";
+"settings.system.upgradeConfirm.sameVersionMessage" = "该固件包与当前已安装版本相同（%@，%@）。重新刷入系统分区会保留您的所有应用、账号与文件。";
+"settings.system.upgradeConfirm.downgradeMessage" = "该固件包（%@，%@）低于当前已安装版本。您的应用、账号与文件会被保留，但降级可能存在兼容性风险。";
+
+"settings.storage.section.dataAndDisk" = "存储与数据";
+"settings.storage.dataLocation" = "数据位置";
+"settings.storage.showInFinder" = "在访达中显示";
+"settings.storage.locationMenu" = "更改 / 迁移…";
+"settings.storage.moveLocation" = "迁移数据目录…";
+"settings.storage.switchExisting" = "切换已有目录…";
+"settings.storage.migrate.panelTitle" = "迁移 Macmony 数据位置";
+"settings.storage.migrate.panelMessage" = "请选择一个空的目标文件夹（支持同磁盘或外置磁盘）。";
+"settings.storage.migrate.phase.preparing" = "正在准备迁移…";
+"settings.storage.migrate.phase.moving" = "正在移动数据目录…";
+"settings.storage.migrate.phase.copying" = "正在跨卷复制数据…";
+"settings.storage.migrate.phase.verifying" = "正在校验迁移文件…";
+"settings.storage.migrate.phase.finalizing" = "正在完成迁移…";
+"settings.storage.migrate.succeeded" = "数据位置已成功迁移。";
+"settings.storage.systemDisk" = "系统磁盘";
+"settings.storage.diskUsageSummary" = "已占用 %@ / 总容量 %@";
 "settings.storage.unavailable" = "不可用";
+"settings.storage.reclaimSpace" = "回收空间";
+"settings.storage.repairAndRetry" = "修复并重试";
 "settings.storage.expandEllipsis" = "扩容…";
+"settings.storage.disabledWhileRunningFooter" = "关闭 MateBook Pro 后可迁移数据、扩容磁盘或回收空间。";
+"settings.storage.section.recovery" = "维护与重置";
+"settings.storage.diagnosticsRow.title" = "诊断报告";
+"settings.storage.diagnosticsRow.caption" = "导出已脱敏的系统配置与启动日志（.zip），用于问题排查";
+"settings.storage.exportDiagnostics" = "导出诊断报告…";
+"settings.storage.repairRow.title" = "检查并修复磁盘";
+"settings.storage.repairRow.caption" = "离线检查并修复鸿蒙系统磁盘文件系统";
+"settings.storage.repairDisk" = "修复";
+"settings.storage.resetRow.title" = "恢复初始状态";
+"settings.storage.resetRow.caption" = "恢复初始系统镜像，清除已安装应用、账号与用户文件";
 "settings.storage.resetEllipsis" = "重置…";
-"settings.storage.section.sharedDirs" = "共享目录";
-"settings.storage.sideloadFolder" = "应用安装目录";
+"settings.storage.reinstallRow.title" = "抹掉并重新安装";
+"settings.storage.reinstallRow.caption" = "删除当前鸿蒙系统磁盘并重新打开配置向导";
+"settings.storage.eraseAndReinstall" = "抹掉并重新安装…";
+"settings.storage.section.sharedFolder" = "共享文件夹";
 "settings.storage.sharedFolder" = "共享文件夹";
 "settings.storage.none" = "无";
+"settings.storage.openInFinder" = "在访达中打开";
+"settings.storage.changeEllipsis" = "更改…";
 "settings.storage.clear" = "清除";
-"settings.storage.browseEllipsis" = "浏览…";
 "settings.storage.chooseSharedFolder" = "选择共享文件夹";
-"settings.storage.chooseItem" = "选择%@";
-"settings.storage.mountReadOnly" = "以只读模式挂载共享文件夹";
-"settings.storage.resetDialog.title" = "将鸿蒙电脑重置为初始镜像？";
-"settings.storage.resetDialog.confirm" = "抹掉并重置磁盘";
-"settings.storage.resetDialog.cancel" = "取消";
-"settings.storage.resetDialog.message" = "此操作将使用 rootfs.base.ext4 的全新克隆替换 rootfs.ext4，并永久清除您的华为账号登录状态、已安装应用、已保存虚拟机状态以及鸿蒙用户数据。";
-"settings.storage.expandPopover.title" = "扩容虚拟磁盘";
-"settings.storage.expandPopover.detail" = "当前容量：%@。采用 APFS 稀疏分配与十进制 GB 档位，与 macOS 及鸿蒙存储显示一致。";
+"settings.storage.mountReadOnly" = "只读挂载";
+"settings.storage.resetDialog.title" = "将 MateBook Pro 重置为初始状态？";
+"settings.storage.resetDialog.confirm" = "抹掉并重置";
+"settings.storage.resetDialog.message" = "此操作将恢复为初始系统镜像，并永久清除您的华为账号登录状态、已安装应用以及鸿蒙用户文件。";
+"settings.storage.reinstallDialog.title" = "抹掉 MateBook Pro 并重新安装？";
+"settings.storage.reinstallDialog.confirm" = "抹掉并重新安装";
+"settings.storage.reinstallDialog.message" = "此操作将删除 MateBook Pro 系统磁盘并重新打开配置向导，您的共享文件夹不会被删除。";
+"settings.storage.expandPopover.title" = "扩容系统磁盘";
+"settings.storage.expandPopover.detail" = "当前容量：%@。采用稀疏分配技术，未使用的容量不会实际占用 Mac 磁盘空间。";
 "settings.storage.expandPopover.newSize" = "目标容量";
 "settings.storage.expandPopover.gb" = "%d GB";
-"settings.storage.expandPopover.cancel" = "取消";
 "settings.storage.expandPopover.confirm" = "扩容";
 
 /* Store Status, Panels & Banners */
 "store.status.ready" = "就绪";
 "store.status.networkConnected" = "网络已连接（NAT）";
 "store.status.networkDisconnected" = "网络已断开（离线）";
-"store.status.autoDetected" = "已自动检测到容器文件";
-"store.status.filesNotFound" = "未找到所需文件";
-"store.status.loadedDataFolder" = "已加载数据目录 %@";
-"store.status.selectedFolder" = "已选择目录";
+"store.status.loadedDataFolder" = "已切换至数据目录 %@";
 "store.status.missingPrefix" = "缺少：%@";
-"store.status.missingKernel" = "内核镜像";
-"store.status.missingRootfs" = "rootfs.ext4";
-"store.status.selectValidPaths" = "请选择有效的内核镜像与 rootfs.ext4 路径。";
-"store.status.starting" = "正在启动鸿蒙电脑…";
+"store.status.missingKernel" = "系统运行环境";
+"store.status.missingRootfs" = "鸿蒙系统磁盘";
+"store.status.selectValidPaths" = "MateBook Pro 系统文件不完整。";
+"store.status.starting" = "正在启动 MateBook Pro…";
 "store.status.running" = "运行中";
-"store.status.shuttingDown" = "正在安全关机…";
+"store.status.shuttingDown" = "正在关机…";
 "store.status.paused" = "已暂停";
 "store.status.resumed" = "已继续";
-"store.status.stoppedCleanly" = "已安全停止";
-"store.status.poweredOffCleanly" = "已正常关机";
-"store.status.rebooting" = "正在重启鸿蒙电脑…";
+"store.status.stoppedCleanly" = "已停止";
+"store.status.poweredOffCleanly" = "已关机";
+"store.status.rebooting" = "正在重启 MateBook Pro…";
 "store.disk.preparingExpand" = "正在准备扩容至 %d GB…";
 "store.disk.expandedTo" = "磁盘已扩容至 %@";
-"store.disk.cloningFactory" = "正在克隆初始镜像…";
-"store.disk.resetFactoryDone" = "已重置为初始镜像";
+"store.disk.repairDone" = "系统磁盘已检查并修复完成。";
+"store.disk.cloningFactory" = "正在恢复初始镜像…";
+"store.disk.resetFactoryDone" = "系统磁盘已重置为初始状态。";
+"store.disk.trimReclaimed" = "已回收 %@ 磁盘空间。";
+"store.disk.trimAlreadyCompact" = "磁盘空间已处于紧凑状态。";
+"store.disk.repairAndTrimReclaimed" = "已完成磁盘修复并回收 %@ 空间。";
+"store.disk.repairAndTrimCompact" = "已完成磁盘修复，空间已处于紧凑状态。";
+"store.disk.stage.checking" = "正在扩容前检查文件系统…";
+"store.disk.stage.growing" = "正在将稀疏磁盘扩容至 %d GB…";
+"store.disk.stage.resizing" = "正在调整文件系统大小…";
+"store.disk.stage.verifying" = "正在校验文件系统完整性…";
+"store.disk.stage.repairing" = "正在修复系统磁盘…";
+"store.disk.stage.trimming" = "正在回收未使用的磁盘空间…";
+
+/* Structured Errors */
+"error.boot.ext4Corrupt" = "启动失败：系统磁盘存在文件系统错误。请点击「修复磁盘并重新启动」执行离线修复并启动 MateBook Pro。";
+"error.boot.scriptFailed" = "MateBook Pro 启动脚本异常退出（退出码 %d），请在访达中查看启动日志排查原因。";
+"error.boot.exitedEarly" = "MateBook Pro 在显示画面前已于 %d 秒后异常退出，请查看启动日志排查原因。";
+"error.disk.notFound" = "未找到磁盘镜像文件（%@）。";
+"error.disk.busy" = "系统磁盘正被运行中的虚拟机或其他进程占用。";
+"error.disk.invalidSize" = "目标容量（%d GB）必须大于当前容量（%d GB）且不超过 512 GB。";
+"error.disk.toolsUnavailable" = "当前构建缺少磁盘维护工具。";
+"error.disk.commandFailed" = "%@ 执行失败（退出码 %d）：%@";
+"error.disk.baseImageMissing" = "未找到初始恢复镜像。";
+"error.dataDir.destinationInsideSource" = "目标位置不能位于当前数据目录内部。";
+"error.dataDir.sourceInsideDestination" = "当前数据目录不能位于目标位置内部。";
+"error.dataDir.sameDirectory" = "目标位置与当前数据目录相同。";
+"error.dataDir.destinationNotEmpty" = "目标文件夹「%@」非空，请选择空文件夹或新建文件夹。";
+"error.dataDir.destinationInsideGitRepo" = "不能将 Macmony 数据目录存放在 Git 仓库中。";
+"error.dataDir.invalid" = "「%@」不是有效的 Macmony 数据目录。";
+"error.dataDir.migrationFailed" = "迁移数据目录失败：%@";
+"error.firmware.invalidURL" = "请输入有效的 HTTPS 固件链接（不支持凭据或自定义端口）。";
+"error.firmware.disallowedHost" = "域名「%@」不是受信任的华为官方固件服务器。";
+"error.firmware.insufficientSpace" = "磁盘可用空间不足（当前剩余 %@，至少需要 %@）。";
+"error.firmware.httpError" = "固件服务器返回 HTTP 状态码 %d。";
+"error.firmware.sizeMismatch" = "下载的固件包大小与预期不符（预期 %@，实际 %@）。";
+"error.firmware.invalidArchive" = "无效的鸿蒙固件包：%@";
+"error.firmware.cancelled" = "下载已取消。";
+"error.firmware.networkError" = "网络错误：%@";
+"error.firmware.fileNotFound" = "文件不存在。";
+"error.maintenance.runtimeUnavailable" = "当前构建未包含内置维护运行时镜像。";
+"error.maintenance.missingFile" = "缺少安装所需文件（%@）。";
+"error.maintenance.vmStartFailed" = "维护虚拟机启动失败：%@";
+"error.maintenance.vmStoppedWithError" = "维护虚拟机异常停止：%@";
+"error.maintenance.operationFailed" = "维护任务（%@）执行失败：%@";
+"error.maintenance.missingResult" = "维护任务（%@）在报告完成前已退出。";
+"error.maintenance.cancelled" = "维护任务已取消。";
 
 /* Open Panels */
-"panel.dataFolder.title" = "选择 Macmony 数据目录";
-"panel.dataFolder.message" = "请选择包含 kernels/ 与 containers/ 的目录（例如 MacmonyData）。";
+"panel.dataFolder.title" = "选择已有 Macmony 数据目录";
+"panel.dataFolder.message" = "请选择包含 MateBook Pro 容器的已有 Macmony 数据目录。";
 "panel.installApp.title" = "安装鸿蒙应用";
-"panel.installApp.message" = "请选择要安装到鸿蒙电脑的 .hap、.hsp 或 .app 安装包。";
+"panel.installApp.message" = "请选择要安装到 MateBook Pro 的 .hap、.hsp 或 .app 安装包。";
 
 /* Sideload Banners */
 "sideload.disabled.title" = "应用安装已关闭";
-"sideload.disabled.detailRestart" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」并重启鸿蒙电脑。";
-"sideload.disabled.detail" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」。";
+"sideload.disabled.detailRestart" = "请在「设置 → 设备与共享」中开启「应用安装」并重启 MateBook Pro。";
+"sideload.disabled.detail" = "请在「设置 → 设备与共享」中开启「应用安装」。";
 "sideload.unsupported.title" = "不支持的文件格式";
-"sideload.unsupported.detail" = "请拖放鸿蒙 .hap、.hsp 或 .app 安装包进行安装。";
+"sideload.unsupported.detail" = "请拖放或打开鸿蒙 .hap、.hsp 或 .app 安装包进行安装。";
 "sideload.installing.title" = "正在安装 %@";
-"sideload.installing.preparing" = "正在为鸿蒙电脑准备安装包…";
+"sideload.installing.preparing" = "正在为 MateBook Pro 准备安装包…";
 "sideload.installed.title" = "已安装 %@";
 "sideload.installed.launched" = "已验证并启动 %@。";
 "sideload.installed.verified" = "已通过鸿蒙包管理器验证。";
 "sideload.failed.title" = "安装失败：%@";
 "sideload.staged.title" = "已暂存 %@";
-"sideload.staged.detail" = "请启动鸿蒙电脑以完成安装。";
+"sideload.staged.detail" = "请启动 MateBook Pro 以完成安装。";
 "sideload.stagingFailed.title" = "安装包暂存失败";
