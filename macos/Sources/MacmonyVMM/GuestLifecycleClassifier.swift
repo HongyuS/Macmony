@@ -15,6 +15,18 @@ public enum BootFailureKind: Equatable, Sendable {
     case exitedBeforeFirstFrame(elapsedSeconds: Int)
 }
 
+/// Recovery classification hints distilled from a boot/VM failure so UI offers only applicable
+/// recovery actions (for example, never suggesting MoltenVK fallback on a pure ext4 mount error).
+public struct FailureRecoveryHints: Equatable, Sendable {
+    public let isGPURelated: Bool
+    public let isDiskRelated: Bool
+
+    public init(isGPURelated: Bool, isDiskRelated: Bool) {
+        self.isGPURelated = isGPURelated
+        self.isDiskRelated = isDiskRelated
+    }
+}
+
 /// Detailed stop outcome carrying a structured `BootFailureKind` alongside human-readable detail.
 public enum DetailedGuestStopOutcome: Equatable, Sendable {
     case cleanStop
@@ -112,6 +124,87 @@ public enum GuestLifecycleClassifier {
         case .bootFailure(_, let detail):
             return .bootFailure(detail)
         }
+    }
+
+    /// Classifies whether an error message / serial log indicates GPU vs disk recovery actions.
+    ///
+    /// - Pure `.ext4Errors` failures are strictly disk-related and never suggest GPU fallback.
+    /// - Benign Linux kernel command-line echoes (such as `macmony.vk_icd=...` and `macmony.root=...`)
+    ///   are stripped before matching so normal boot banners never trigger false-positive GPU recovery.
+    public static func classifyRecoveryHints(
+        message: String,
+        kind: BootFailureKind?
+    ) -> FailureRecoveryHints {
+        if case .ext4Errors = kind {
+            return FailureRecoveryHints(isGPURelated: false, isDiskRelated: true)
+        }
+
+        let filteredLines = message
+            .split(whereSeparator: \.isNewline)
+            .map { String($0) }
+            .filter { line in
+                let lower = line.lowercased()
+                return !lower.contains("kernel command line:")
+                    && !lower.hasPrefix("command line:")
+            }
+            .map { line -> String in
+                // Strip benign kernel cmdline arguments if echoed inline.
+                var cleaned = line
+                for tokenPrefix in ["macmony.vk_icd=", "macmony.root="] {
+                    while let range = cleaned.range(of: tokenPrefix, options: .caseInsensitive) {
+                        let rest = cleaned[range.lowerBound...]
+                        let end = rest.firstIndex(where: { $0.isWhitespace }) ?? rest.endIndex
+                        cleaned.removeSubrange(range.lowerBound..<end)
+                    }
+                }
+                return cleaned
+            }
+
+        let lower = filteredLines.joined(separator: "\n").lowercased()
+
+        let gpuExplicitPatterns = [
+            "vk_error_",
+            "kosmickrisp",
+            "libvirglrenderer",
+            "virglrenderer",
+            "virgl_renderer",
+            "metal display",
+            "metal initialization",
+            "mtlcreate",
+            "failed to create vulkan",
+            "vulkan initialization",
+            "vulkan error",
+            "vulkan backend",
+            "vulkan icd",
+            "virtio-gpu error",
+            "virtio_gpu error",
+        ]
+        let gpuContextKeywords = ["vulkan", "virgl", "metal", "virtio-gpu"]
+        let failureContextKeywords = ["fail", "error", "unavailable", "abort", "crash", "cannot open", "dlopen", "missing"]
+
+        let isGPUExplicit = gpuExplicitPatterns.contains { lower.contains($0) }
+        let isGPUContextual = filteredLines.contains { line in
+            let l = line.lowercased()
+            return gpuContextKeywords.contains(where: { l.contains($0) })
+                && failureContextKeywords.contains(where: { l.contains($0) })
+        }
+
+        let diskPatterns = [
+            "ext4-fs error",
+            "ext4",
+            "e2fsck",
+            "fsck",
+            "filesystem",
+            "superblock",
+            "macmony_root_mount_fail",
+            "corrupt",
+        ]
+        let isDisk = diskPatterns.contains { lower.contains($0) }
+
+        return FailureRecoveryHints(
+            isGPURelated: isGPUExplicit || isGPUContextual,
+            isDiskRelated: isDisk
+        )
     }
 
     private static func lastMarkerValue(in text: String, prefix: String) -> String? {

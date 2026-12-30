@@ -42,19 +42,20 @@ struct VMMTelemetryAndDiagnosticsTests {
         #expect(VMBootPhase.pacedBootProgress(phase: .ready, secondsInWaitingPhase: 0, hasReceivedFirstFrame: false) == 0.94)
         #expect(VMBootPhase.pacedBootProgress(phase: .ready, secondsInWaitingPhase: 60, hasReceivedFirstFrame: false) == 0.94)
 
-        // 3. Pre-display phases return their exact base fraction regardless of waiting seconds.
-        let preDisplayPhases: [VMBootPhase] = [
-            .startingVM, .bootingKernel, .mountingRootfs, .startingRuntime, .startingHarmonyOS,
+        // 3. Pre-HarmonyOS kernel/runtime phases return their exact base fraction.
+        let preHarmonyPhases: [VMBootPhase] = [
+            .startingVM, .bootingKernel, .mountingRootfs, .startingRuntime,
         ]
-        for phase in preDisplayPhases {
+        for phase in preHarmonyPhases {
             #expect(
                 VMBootPhase.pacedBootProgress(phase: phase, secondsInWaitingPhase: 10.0, hasReceivedFirstFrame: false)
                     == phase.progressFraction
             )
         }
 
-        // 4. `.startingDisplay` and `.waitingFirstFrame` ease smoothly from base toward 0.94 via exp(-t / 5.5).
-        for phase in [VMBootPhase.startingDisplay, VMBootPhase.waitingFirstFrame] {
+        // 4. `.startingHarmonyOS`, `.startingDisplay`, and `.waitingFirstFrame` ease smoothly
+        //    from base toward 0.94 via exp(-t / 7.0) and never move backward on phase transitions.
+        for phase in [VMBootPhase.startingHarmonyOS, VMBootPhase.startingDisplay, VMBootPhase.waitingFirstFrame] {
             let base = phase.progressFraction
             let atZero = VMBootPhase.pacedBootProgress(phase: phase, secondsInWaitingPhase: 0, hasReceivedFirstFrame: false)
             let atNeg = VMBootPhase.pacedBootProgress(phase: phase, secondsInWaitingPhase: -5.0, hasReceivedFirstFrame: false)
@@ -66,11 +67,11 @@ struct VMMTelemetryAndDiagnosticsTests {
             #expect(abs(atNaN - base) < 1e-12)
             #expect(abs(atNegInf - base) < 1e-12)
 
-            let sampleTimes: [TimeInterval] = [0.0, 1.0, 2.5, 5.5, 11.0, 25.0, 120.0]
+            let sampleTimes: [TimeInterval] = [0.0, 1.0, 2.0, 6.5, 7.5, 11.5, 25.0, 120.0]
             var last = -1.0
             for t in sampleTimes {
                 let p = VMBootPhase.pacedBootProgress(phase: phase, secondsInWaitingPhase: t, hasReceivedFirstFrame: false)
-                let expected = min(0.94, max(base, base + (0.94 - base) * (1.0 - Foundation.exp(-t / 5.5))))
+                let expected = min(0.94, max(base, base + (0.94 - base) * (1.0 - Foundation.exp(-t / 7.0))))
                 #expect(p.isFinite)
                 #expect(p >= base && p <= 0.94)
                 #expect(abs(p - expected) < 1e-12)
@@ -81,6 +82,55 @@ struct VMMTelemetryAndDiagnosticsTests {
             let atInf = VMBootPhase.pacedBootProgress(phase: phase, secondsInWaitingPhase: .infinity, hasReceivedFirstFrame: false)
             #expect(abs(atInf - 0.94) < 1e-12)
         }
+
+        // 5. Realistic timeline check: t=2.5s (~46%), t=7.0s (~69%), phase transition at t=8.0s
+        //    strictly advances forward, t=14.0s stays below 1.0 until first frame arrives.
+        let tEarly = VMBootPhase.pacedBootProgress(phase: .startingHarmonyOS, secondsInWaitingPhase: 2.0, hasReceivedFirstFrame: false)
+        let tMid = VMBootPhase.pacedBootProgress(phase: .startingHarmonyOS, secondsInWaitingPhase: 6.5, hasReceivedFirstFrame: false)
+        let tBeforeDisplay = VMBootPhase.pacedBootProgress(phase: .startingHarmonyOS, secondsInWaitingPhase: 7.5, hasReceivedFirstFrame: false)
+        let tAtDisplay = VMBootPhase.pacedBootProgress(phase: .startingDisplay, secondsInWaitingPhase: 7.5, hasReceivedFirstFrame: false)
+        let tAtHandshake = VMBootPhase.pacedBootProgress(phase: .waitingFirstFrame, secondsInWaitingPhase: 8.0, hasReceivedFirstFrame: false)
+        let tLate = VMBootPhase.pacedBootProgress(phase: .waitingFirstFrame, secondsInWaitingPhase: 13.5, hasReceivedFirstFrame: false)
+        #expect(tEarly >= 0.35 && tEarly <= 0.50)
+        #expect(tMid >= 0.62 && tMid <= 0.76)
+        #expect(tAtDisplay > tBeforeDisplay)
+        #expect(tAtHandshake > tAtDisplay)
+        #expect(tLate >= 0.85 && tLate <= 0.94)
+    }
+
+    @Test("GuestLifecycleClassifier.classifyRecoveryHints ignores kernel cmdline macmony.vk_icd on ext4 failures")
+    func recoveryHintsDoNotFalseTriggerGPUOnExt4OrCmdline() {
+        let ext4Serial = """
+        [    0.000000] Kernel command line: console=hvc0 rdinit=/init macmony.root=/dev/vda macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_virtio.so
+        [    0.412000] EXT4-fs error (device vda): ext4_fill_super: bad geometry
+        MACMONY_ROOT_MOUNT_FAIL
+        MACMONY_BOOT_EXIT=1
+        """
+        let ext4Hints = GuestLifecycleClassifier.classifyRecoveryHints(
+            message: "Boot failed (exit 1): rootfs.ext4 has filesystem errors.\n" + ext4Serial,
+            kind: .ext4Errors(exitCode: 1)
+        )
+        #expect(ext4Hints.isDiskRelated == true)
+        #expect(ext4Hints.isGPURelated == false)
+
+        // Even without explicit ext4 kind, benign cmdline macmony.vk_icd must not trigger GPU fallback.
+        let earlyExitSerial = """
+        Command line: console=hvc0 macmony.root=/dev/vda macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_virtio.so
+        MACMONY_INIT_START
+        """
+        let earlyHints = GuestLifecycleClassifier.classifyRecoveryHints(
+            message: "VM exited unexpectedly after 3s before displaying a frame.\n" + earlyExitSerial,
+            kind: .exitedBeforeFirstFrame(elapsedSeconds: 3)
+        )
+        #expect(earlyHints.isGPURelated == false)
+
+        // Genuine KosmicKrisp / VirglRenderer / Vulkan failure DOES trigger GPU recovery.
+        let gpuHints = GuestLifecycleClassifier.classifyRecoveryHints(
+            message: "VirglRenderer initialization failed: KosmicKrisp VK_ERROR_INITIALIZATION_FAILED",
+            kind: nil
+        )
+        #expect(gpuHints.isGPURelated == true)
+        #expect(gpuHints.isDiskRelated == false)
     }
 
     // MARK: - 2. HostPerformanceSampler & VMPerformanceSnapshot

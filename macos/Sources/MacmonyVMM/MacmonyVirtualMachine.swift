@@ -256,7 +256,8 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
 
         if let gpuHost = self.virtioGPUHost {
             gpuHost.onScanoutFrame = { [weak self] frame in
-                self?.bootProgressTracker.advance(to: .ready)
+                // Do not advance bootProgressTracker here: Linux virtio-gpu fbcon flushes a blank
+                // console scanout ~0.3s into kernel boot long before HarmonyOS composes its first frame.
                 self?.onVirtioGPUScanoutFrame?(frame)
             }
         }

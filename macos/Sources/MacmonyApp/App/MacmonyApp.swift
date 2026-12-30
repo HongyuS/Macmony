@@ -185,7 +185,7 @@ struct MacmonyApplication: App {
 
         Settings {
             ContainerSettingsView(store: store)
-                .frame(width: 740, height: 580)
+                .frame(width: 740, height: 630)
                 .modifier(SceneRouterRegistrar(store: store, appDelegate: appDelegate))
         }
     }

@@ -110,6 +110,7 @@ struct ContainerSettingsView: View {
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 215, ideal: 215, max: 215)
+            .toolbar(removing: .sidebarToggle)
         } detail: {
             Group {
                 switch activePane {
@@ -124,20 +125,13 @@ struct ContainerSettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    Text(activePane.title)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.leading, 4)
-                }
-                .sharedBackgroundVisibility(.hidden)
-            }
+            .navigationTitle(activePane.title)
+            .toolbar(removing: .sidebarToggle)
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbar(removing: .title)
+        .navigationTitle(activePane.title)
         .toolbar(removing: .sidebarToggle)
-        .background(SettingsWindowConfigurator())
+        .background(SettingsWindowConfigurator(paneTitle: activePane.title))
         .confirmationDialog(
             L10n.tr("settings.storage.resetDialog.title"),
             isPresented: $showingResetConfirmation,
@@ -382,6 +376,7 @@ struct ContainerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     // MARK: - 2. Display Pane
@@ -433,6 +428,7 @@ struct ContainerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     // MARK: - 3. Devices & Sharing Pane
@@ -664,6 +660,7 @@ struct ContainerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .onAppear {
             store.refreshSystemPermissions()
         }
@@ -811,18 +808,18 @@ struct ContainerSettingsView: View {
                         }
                         .buttonStyle(.bordered)
 
-                        Menu(L10n.tr("settings.storage.locationMenu")) {
-                            Button(L10n.tr("settings.storage.moveLocation")) {
-                                store.chooseDestinationAndMigrateDataDirectory()
-                            }
-                            Button(L10n.tr("settings.storage.switchExisting")) {
-                                _ = store.chooseExistingDataDirectory()
-                            }
-                        }
-                        .menuStyle(.button)
-                        .buttonStyle(.bordered)
-                        .fixedSize()
-                        .disabled(maintenanceDisabled)
+                        NativeBorderedMenuButton(
+                            title: L10n.tr("settings.storage.locationMenu"),
+                            disabled: maintenanceDisabled,
+                            items: [
+                                .init(id: "move", title: L10n.tr("settings.storage.moveLocation")) {
+                                    store.chooseDestinationAndMigrateDataDirectory()
+                                },
+                                .init(id: "switch", title: L10n.tr("settings.storage.switchExisting")) {
+                                    _ = store.chooseExistingDataDirectory()
+                                },
+                            ]
+                        )
 
                         Spacer()
                     }
@@ -1042,6 +1039,7 @@ struct ContainerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .onAppear {
             store.refreshDiskUsage()
             store.refreshInstalledFirmware()
@@ -1180,36 +1178,193 @@ struct ContainerSettingsView: View {
     }
 }
 
+/// Bordered macOS push button opening a native `NSMenu` directly below it so grouped-form
+/// styling never degrades pull-down menus into borderless text controls.
+private struct NativeBorderedMenuButton: View {
+    struct Entry: Identifiable {
+        let id: String
+        let title: String
+        let action: @MainActor () -> Void
+    }
+
+    let title: String
+    let disabled: Bool
+    let items: [Entry]
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button {
+            presentMenu()
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .disabled(disabled)
+        .background(MenuAnchorView { view in
+            anchorView = view
+        })
+    }
+
+    @MainActor
+    private func presentMenu() {
+        guard let anchorView else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for entry in items {
+            let proxy = MenuActionTarget(action: entry.action)
+            let item = NSMenuItem(title: entry.title, action: #selector(MenuActionTarget.invoke(_:)), keyEquivalent: "")
+            item.target = proxy
+            item.representedObject = proxy
+            item.isEnabled = true
+            menu.addItem(item)
+        }
+        let origin = anchorView.isFlipped
+            ? NSPoint(x: 0, y: anchorView.bounds.height + 4)
+            : NSPoint(x: 0, y: -4)
+        menu.popUp(positioning: nil, at: origin, in: anchorView)
+    }
+
+    @MainActor
+    private final class MenuActionTarget: NSObject {
+        private let action: @MainActor () -> Void
+
+        init(action: @escaping @MainActor () -> Void) {
+            self.action = action
+        }
+
+        @objc func invoke(_ sender: Any?) {
+            action()
+        }
+    }
+
+    private struct MenuAnchorView: NSViewRepresentable {
+        let onResolve: @MainActor (NSView) -> Void
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            DispatchQueue.main.async { [weak view] in
+                if let view { onResolve(view) }
+            }
+            return view
+        }
+
+        func updateNSView(_ nsView: NSView, context: Context) {
+            DispatchQueue.main.async {
+                onResolve(nsView)
+            }
+        }
+    }
+}
+
 /// Configures the SwiftUI `Settings` hosting `NSWindow` to match native macOS 27 System Settings:
-/// hides `"Macmony Settings"` / `"Macmony 设置"` from the titlebar, makes the titlebar transparent,
-/// and enables `fullSizeContentView` so traffic lights sit natively inside the translucent sidebar.
+/// - Keeps native unified titlebar scroll-edge masking (`titlebarAppearsTransparent = false`) so
+///   scrolled grouped-form content never collides over the active pane title.
+/// - Displays ONLY the active pane title (never `"Macmony Settings"` / `"Macmony 设置"`).
+/// - Disables sidebar collapse on the hosting `NSSplitViewController` and strips any orphan
+///   `.toggleSidebar` toolbar item both initially and whenever SwiftUI mutates toolbar items.
 private struct SettingsWindowConfigurator: NSViewRepresentable {
+    let paneTitle: String
+
+    @MainActor
+    final class Coordinator {
+        private var toolbarObservation: NSKeyValueObservation?
+        private weak var observedWindow: NSWindow?
+
+        func configure(_ window: NSWindow, paneTitle: String) {
+            window.title = paneTitle
+            window.titleVisibility = .visible
+            window.titlebarAppearsTransparent = false
+            window.subtitle = ""
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
+            window.toolbarStyle = .unified
+
+            Self.lockSidebarNonCollapsible(in: window.contentViewController)
+            if let toolbar = window.toolbar {
+                toolbar.allowsUserCustomization = false
+                Self.stripSidebarToggleItems(from: toolbar)
+                if observedWindow !== window {
+                    observedWindow = window
+                    toolbarObservation = toolbar.observe(\.items, options: [.new]) { [weak toolbar] _, _ in
+                        Task { @MainActor in
+                            guard let toolbar else { return }
+                            Self.stripSidebarToggleItems(from: toolbar)
+                        }
+                    }
+                }
+            }
+        }
+
+        private static func lockSidebarNonCollapsible(in viewController: NSViewController?) {
+            guard let viewController else { return }
+            if let splitVC = viewController as? NSSplitViewController,
+               let sidebarItem = splitVC.splitViewItems.first
+            {
+                sidebarItem.canCollapse = false
+                sidebarItem.canCollapseFromWindowResize = false
+                sidebarItem.allowsFullHeightLayout = true
+                sidebarItem.minimumThickness = 215
+                sidebarItem.maximumThickness = 215
+            }
+            for child in viewController.children {
+                lockSidebarNonCollapsible(in: child)
+            }
+        }
+
+        private static func stripSidebarToggleItems(from toolbar: NSToolbar) {
+            let toggleSelector = #selector(NSSplitViewController.toggleSidebar(_:))
+            for idx in stride(from: toolbar.items.count - 1, through: 0, by: -1) {
+                let item = toolbar.items[idx]
+                if item.itemIdentifier == .sidebarTrackingSeparator { continue }
+                let rawID = item.itemIdentifier.rawValue.lowercased()
+                let matchesID = item.itemIdentifier == .toggleSidebar
+                    || rawID.contains("togglesidebar")
+                    || rawID.contains("sidebar.toggle")
+                    || rawID.contains("sidebar_toggle")
+                let matchesAction = item.action == toggleSelector
+                    || (item.view as? NSControl)?.action == toggleSelector
+                if matchesID || matchesAction {
+                    toolbar.removeItem(at: idx)
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        let coordinator = context.coordinator
+        let title = paneTitle
         DispatchQueue.main.async { [weak view] in
             if let window = view?.window {
-                Self.configure(window)
+                coordinator.configure(window, paneTitle: title)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak view] in
+            if let window = view?.window {
+                coordinator.configure(window, paneTitle: title)
             }
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        if let window = nsView.window {
-            DispatchQueue.main.async {
-                Self.configure(window)
+        let coordinator = context.coordinator
+        let title = paneTitle
+        DispatchQueue.main.async { [weak nsView] in
+            if let window = nsView?.window {
+                coordinator.configure(window, paneTitle: title)
             }
         }
-    }
-
-    @MainActor
-    private static func configure(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.subtitle = ""
-        if !window.styleMask.contains(.fullSizeContentView) {
-            window.styleMask.insert(.fullSizeContentView)
-        }
-        window.toolbarStyle = .unified
     }
 }

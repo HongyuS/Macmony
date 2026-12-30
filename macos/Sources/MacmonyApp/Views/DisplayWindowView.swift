@@ -249,83 +249,85 @@ struct DisplayWindowView: View {
             )
             .ignoresSafeArea()
 
-            ScrollView(.vertical) {
-                VStack(spacing: 22) {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 42, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .symbolRenderingMode(.multicolor)
+            GeometryReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 22) {
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 42, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .symbolRenderingMode(.multicolor)
 
-                        Text(title)
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
+                            Text(title)
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
 
-                        Text(detail)
-                            .font(.callout)
-                            .foregroundStyle(Color.white.opacity(0.74))
-                            .lineSpacing(4)
-                            .multilineTextAlignment(.center)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: 420)
-                    }
-
-                    if store.diskOperationInProgress {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(store.diskOperationStatus)
-                                .font(.caption)
-                                .foregroundStyle(Color.white.opacity(0.78))
+                            Text(detail)
+                                .font(.callout)
+                                .foregroundStyle(Color.white.opacity(0.74))
+                                .lineSpacing(4)
+                                .multilineTextAlignment(.center)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: 420)
                         }
-                    } else if store.isExportingDiagnostics {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n.tr("diagnostics.export.progress"))
-                                .font(.caption)
-                                .foregroundStyle(Color.white.opacity(0.78))
-                        }
-                    } else if let diagMsg = store.diagnosticsExportMessage {
-                        Label(diagMsg, systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    } else if let diagErr = store.diagnosticsExportError {
-                        Label(diagErr, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                    } else if let diskErr = store.diskOperationError {
-                        Label(diskErr, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                    }
 
-                    VMErrorRecoveryStack(
-                        store: store,
-                        compact: false,
-                        onRetry: {
-                            store.clearErrorDiagnostics()
-                            store.startVM()
-                        },
-                        onClose: {
-                            store.clearErrorDiagnostics()
-                            if store.profile.isReadyToBoot {
-                                store.beginWindowTransition()
-                                openWindow(id: "control")
+                        if store.diskOperationInProgress {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(store.diskOperationStatus)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.white.opacity(0.78))
                             }
-                            dismiss()
-                        },
-                        onRepairedAndStarted: nil
-                    )
+                        } else if store.isExportingDiagnostics {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(L10n.tr("diagnostics.export.progress"))
+                                    .font(.caption)
+                                    .foregroundStyle(Color.white.opacity(0.78))
+                            }
+                        } else if let diagMsg = store.diagnosticsExportMessage {
+                            Label(diagMsg, systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        } else if let diagErr = store.diagnosticsExportError {
+                            Label(diagErr, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        } else if let diskErr = store.diskOperationError {
+                            Label(diskErr, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        }
+
+                        VMErrorRecoveryStack(
+                            store: store,
+                            compact: false,
+                            onRetry: {
+                                store.clearErrorDiagnostics()
+                                store.startVM()
+                            },
+                            onClose: {
+                                store.clearErrorDiagnostics()
+                                if store.profile.isReadyToBoot {
+                                    store.beginWindowTransition()
+                                    openWindow(id: "control")
+                                }
+                                dismiss()
+                            },
+                            onRepairedAndStarted: nil
+                        )
+                    }
+                    .padding(.horizontal, 32)
+                    .padding(.vertical, 36)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
                 }
-                .padding(.horizontal, 32)
-                .padding(.vertical, 36)
-                .frame(maxWidth: .infinity)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .preferredColorScheme(.dark)
     }

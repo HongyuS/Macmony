@@ -1755,7 +1755,7 @@ public final class MacmonyAppStore {
                     if newPhase > self.bootPhase {
                         self.bootPhase = newPhase
                     }
-                    if newPhase >= .startingDisplay && self.bootWaitingPhaseEnteredAt == nil {
+                    if newPhase >= .startingHarmonyOS && self.bootWaitingPhaseEnteredAt == nil {
                         self.bootWaitingPhaseEnteredAt = Date()
                     }
                 }
@@ -2091,19 +2091,12 @@ public final class MacmonyAppStore {
     private func classifyErrorForRecovery(message: String, kind: OOBEBootFailureKind? = nil) {
         if let kind {
             lastBootFailureKind = kind
-            if case .ext4Errors = kind {
-                lastErrorIsDiskRelated = true
-            }
         }
-        let lower = message.lowercased()
-        if lower.contains("vulkan") || lower.contains("kosmickrisp") || lower.contains("virgl")
-            || lower.contains("icd") || lower.contains("metal") || lower.contains("gpu")
-        {
+        let hints = GuestLifecycleClassifier.classifyRecoveryHints(message: message, kind: kind)
+        if hints.isGPURelated {
             lastErrorIsGPURelated = true
         }
-        if lower.contains("ext4") || lower.contains("filesystem") || lower.contains("fsck")
-            || lower.contains("rootfs") || lower.contains("corrupt")
-        {
+        if hints.isDiskRelated {
             lastErrorIsDiskRelated = true
         }
     }

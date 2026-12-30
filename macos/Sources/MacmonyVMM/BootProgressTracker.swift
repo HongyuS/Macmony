@@ -42,8 +42,10 @@ public enum VMBootPhase: Int, CaseIterable, Equatable, Sendable, Comparable {
     ///
     /// - Returns `1.0` only once `hasReceivedFirstFrame` is `true`.
     /// - Caps `.ready` without a rendered frame at `0.94`.
-    /// - Smoothly eases `.startingDisplay` and `.waitingFirstFrame` asymptotically from their
-    ///   phase base fraction toward `0.94` over `secondsInWaitingPhase`.
+    /// - Smoothly eases `.startingHarmonyOS`, `.startingDisplay`, and `.waitingFirstFrame`
+    ///   asymptotically from their phase base fraction toward `0.94` over `secondsInWaitingPhase`
+    ///   with a shared time constant (`tau = 7.0s`), guaranteeing strict forward progress across
+    ///   phase transitions without jumping prematurely or stalling during HarmonyOS bringup.
     public static func pacedBootProgress(
         phase: VMBootPhase,
         secondsInWaitingPhase: TimeInterval,
@@ -60,14 +62,14 @@ public enum VMBootPhase: Int, CaseIterable, Equatable, Sendable, Comparable {
 
         let base = phase.progressFraction
         switch phase {
-        case .startingDisplay, .waitingFirstFrame:
+        case .startingHarmonyOS, .startingDisplay, .waitingFirstFrame:
             let elapsed = secondsInWaitingPhase.isNaN ? 0.0 : max(0.0, secondsInWaitingPhase)
-            let eased = base + (ceiling - base) * (1.0 - Foundation.exp(-elapsed / 5.5))
+            let eased = base + (ceiling - base) * (1.0 - Foundation.exp(-elapsed / 7.0))
             guard eased.isFinite else {
                 return ceiling
             }
             return min(ceiling, max(base, eased))
-        case .startingVM, .bootingKernel, .mountingRootfs, .startingRuntime, .startingHarmonyOS, .ready:
+        case .startingVM, .bootingKernel, .mountingRootfs, .startingRuntime, .ready:
             return base
         }
     }
