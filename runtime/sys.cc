@@ -102,7 +102,7 @@ static const char*const gf[]={"cgroup.procs","tasks","memory.app_score","memory.
  "cgroup.event_control","memory.pressure_level","memory.avail_buffers","memory.avail_lru_anon_wmark","memory.eswap_info","memory.force_soft_limit_reclaim","memory.gpu_reclaimed","memory.ledger_pressure","memory.psi_health_info","memory.psi_report_dynamic_param","memory.reclaim_wmark_swap","memory.soft_limit_param","memory.space_info","memory.total_info_per_app","memory.zswapd_adaptive_enable","memory.zswapd_pressure","memory.zswapd_presure_show"};
 static i64 group(long nr,const char*p,u64 fl,i64 r){ int l=strlen(p); if(l>400||(nr==34?(r&&r!=-17)||!pre(p+rootlen,"/dev/memcg"):!(fl&0x200)||r!=-39))return r; char b[480]; memcpy(b,p,l); b[l++]='/'; int n=0; for(const char*f:gf){ if(nr==34&&n++==25&&p[rootlen+10]&&p[rootlen+11])break; memcpy(b+l,f,strlen(f)+1); if(nr==34){ i64 d=sc(N_openat,-100,(u64)b,0101|02000000,0666); if(d>=0)sc(N_close,d); } else sc(N_unlinkat,-100,(u64)b,0); } return nr==34?r:sc(35,-100,(u64)p,fl); }
 static bool passcred;
-static bool is_storage_mgr;
+extern bool storage_manager;
 #define P(n) Path p##n; if(int e=tr((const char*)x[n],p##n))return e
 // An app's "/" is only a table (see "mounts"): its working directory is the nearly empty folder below it. So a name without a leading slash is looked up from the
 // directory's name in that tree, not by the kernel: the UI framework loads the material of its glass as "system/lib64/libhdsmaterialimpl.z.so".
@@ -118,6 +118,11 @@ static u64 profile_mode(i64 dirfd,const char*p,const char*orig,u64 m,bool must_b
   if((m&0700)==0700||!is_profile_target(dirfd,p,orig))return m;
   if(must_be_dir){ u8 sb[128]; if(sc(79,dirfd,(u64)p,(u64)sb,0x100)||(((St*)sb)->mode&0170000)!=0040000)return m; }
   return m|0700;
+}
+// StorageTotalStatusService adds the sizes of /data and /. A shared filesystem contributes only once.
+static bool shares_data(const char*dir){
+  Path data; u64 a[16],b[16]; // arm64 struct stat starts with st_dev
+  return !tr("/data",data)&&!sc(79,-100,(u64)dir,(u64)a,0)&&!sc(79,-100,(u64)data.p,(u64)b,0)&&a[0]==b[0];
 }
 static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15:{ P(0); if(pre((const char*)x[1],"security."))return label(nr,(u64)p0.p,x);  return sc(nr,(u64)p0.p,x[1],x[2],x[3],x[4]); }
@@ -137,33 +142,34 @@ static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   case 37: case 38: case 276:{ P(1); P(3); return sc(nr,x[0],(u64)p1.p,x[2],(u64)p3.p,x[4]); }
   case 39:{ char d[512]; if(clean((char*)x[0],d)&&msh_usb::is_ext_mnt(d)){ if(keeper()){ lock_mounts(); g_del(&A->gm,d); __atomic_store_n(&A->gm_l,0,__ATOMIC_RELEASE); } Path pb; if(!tr(d,pb))return sc(39,(u64)pb.p,x[1]); } if(keeper()){ if(clean((char*)x[0],d)){ lock_mounts(); g_del(&A->gm,d); __atomic_store_n(&A->gm_l,0,__ATOMIC_RELEASE); } return 0; } return umount((char*)x[0]); }
   case 40:{ const char*src=(const char*)x[0],*dst=(const char*)x[1],*type=(const char*)x[2],*opt=(const char*)x[4]; u64 fl=x[3]; if(!(fl&0x1000)&&dst&&type&&!eq(type,"hmdfs")&&!eq(type,"sharefs")){ i64 er=ext_mount(src,dst,type,fl,opt); if(er!=-ENOSYS)return er; } return keeper()?g_mount(src,dst,type,fl,opt):mount(src,dst,type,fl); } case 41: return pivot((char*)x[0]); case 51: case 97: case 161: case 162: return 0; case 268: if(!ns&&(!x[1]||(x[1]&0x20000)))sc(49,(u64)root); return 0;
-  case 43: if(x[0]&&eq((char*)x[0],"/sys/fs/selinux")&&arena_have()){ memset((void*)x[1],0,120); *(u64*)x[1]=0xf97cff8c; ((u64*)x[1])[1]=4096; return 0; }
-    if(is_storage_mgr&&x[0]&&eq((char*)x[0],"/")){ P(0); i64 r=sc(nr,(u64)p0.p,x[1]); if(!r){ u64*s=(u64*)x[1]; s[2]=0; s[3]=0; s[4]=0; } return r; }
-    if(is_storage_mgr&&x[0]&&eq((char*)x[0],"/data")){
-      P(0); i64 r=sc(nr,(u64)p0.p,x[1]);
-      if(!r){
-        u64*s=(u64*)x[1]; u64 bsz=s[1];
-        if(bsz){
-          u64 total=s[2]*bsz;
-          // Binary GiB disks (e.g. 128 GiB = 137.44 GB) slightly exceed decimal GB
-          // tiers and cause storage_manager's decimal RoundSize() to jump up 2x.
-          static const u64 tiers[]={32000000000ull,64000000000ull,128000000000ull,256000000000ull,512000000000ull,1024000000000ull};
-          for(u64 t:tiers){
-            if(total>t&&total<=t+(t*75ull/1000ull)){
-              u64 nb=t/bsz;
-              u64 used_f=s[2]>s[3]?s[2]-s[3]:0;
-              u64 used_a=s[2]>s[4]?s[2]-s[4]:0;
-              s[2]=nb;
-              s[3]=nb>used_f?nb-used_f:0;
-              s[4]=nb>used_a?nb-used_a:0;
-              break;
-            }
+  case 43:{ // statfs
+    if(x[0]&&eq((char*)x[0],"/sys/fs/selinux")&&arena_have()){ memset((void*)x[1],0,120); *(u64*)x[1]=0xf97cff8c; ((u64*)x[1])[1]=4096; return 0; }
+    P(0); i64 r=sc(nr,(u64)p0.p,x[1]);
+    if(!r&&storage_manager&&x[0]){
+      struct Fs{ u64 type,bsize,blocks,bfree,bavail; };
+      Fs*fs=(Fs*)x[1];
+      if(eq((const char*)x[0],"/")&&shares_data(p0.p)){
+        fs->blocks=fs->bfree=fs->bavail=0;
+      } else if(eq((const char*)x[0],"/data")&&fs->bsize&&fs->blocks<=(~0ull)/fs->bsize){
+        u64 total=fs->blocks*fs->bsize;
+        // Binary GiB disks (e.g. 128 GiB = 137.44 GB) slightly exceed decimal GB
+        // tiers and cause storage_manager's decimal RoundSize() to jump up 2x.
+        static const u64 tiers[]={32000000000ull,64000000000ull,128000000000ull,256000000000ull,512000000000ull,1024000000000ull};
+        for(u64 t:tiers){
+          if(total>t&&total<=t+(t*75ull/1000ull)){
+            u64 nb=t/fs->bsize;
+            u64 used_f=fs->blocks>fs->bfree?fs->blocks-fs->bfree:0;
+            u64 used_a=fs->blocks>fs->bavail?fs->blocks-fs->bavail:0;
+            fs->blocks=nb;
+            fs->bfree=nb>used_f?nb-used_f:0;
+            fs->bavail=nb>used_a?nb-used_a:0;
+            break;
           }
         }
       }
-      return r;
     }
-    [[fallthrough]]; case 45: case 49:{ P(0); return sc(nr,(u64)p0.p,x[1]); }
+    return r; }
+  case 45: case 49:{ P(0); return sc(nr,(u64)p0.p,x[1]); }
   // HarmonyOS storage_daemon queries per-UID/GID/PRJ disk quotas on /dev/block/by-name/userdata;
   // in the VM all rootfs files live under host UID 0 on ext4 without a separate userdata partition.
   case 60:{ u32 c=(u32)x[0]>>8; if((c==0x800007||c==0x800009)&&x[3]){ memset((void*)x[3],0,72); ((u32*)x[3])[16]=0x3f; if(c==0x800009)((u32*)x[3])[17]=(u32)x[2]; return 0; } if(c==0x800001||c==0x800008)return 0; return -ENOSYS; }
@@ -193,7 +199,7 @@ static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   case 160:{ i64 r=sc(160,x[0]); char*u=(char*)x[0]; if(!r)memcpy(u+130,"5.10.0",7); return r; }
   // A program's own seccomp filter is accepted but not installed: it would judge this runtime's calls instead of the program's. Asking without a filter must fail like
   // Linux does (EFAULT = "available"); ArkWeb's page process ends itself at once when the sandbox looks unavailable.
-  case 167:{ int o=(int)x[0]; if(o==15&&x[1]&&(pre((const char*)x[1],"storage_manager")||pre((const char*)x[1],"storage_space_m")))is_storage_mgr=true; if(o==22)return x[1]==2&&!x[2]?-14:0; if(o==38)return 0; if(o==23||o==24||o==47||o==28||o==8||o==35)return o==23?1:0; if(o==27)return 0; return sc(167,x[0],x[1],x[2],x[3],x[4]); } case 277: return x[0]==1&&!x[2]?-14:0;
+  case 167:{ int o=(int)x[0]; if(o==15&&x[1]&&(pre((const char*)x[1],"storage_manager")||pre((const char*)x[1],"StorageSpaceMgr")||pre((const char*)x[1],"storage_space_m")))storage_manager=true; if(o==22)return x[1]==2&&!x[2]?-14:0; if(o==38)return 0; if(o==23||o==24||o==47||o==28||o==8||o==35)return o==23?1:0; if(o==27)return 0; return sc(167,x[0],x[1],x[2],x[3],x[4]); } case 277: return x[0]==1&&!x[2]?-14:0;
   // Virtualized netlink route sockets stay silent for kernel multicast groups while answering HarmonyOS queries in net.cc
   case 200:{ i64 q; if(net_bind(x,false,q))return q; q=with_sun(nr,x,1,2); if(q==-13||q==-1){ int dom=0; u32 l=4; if(!sc(209,x[0],1,39,(u64)&dom,(u64)&l)&&dom==16)return 0; } return q; } case 203:{ i64 r; if(net_bind(x,true,r))return r; return with_sun(nr,x,1,2); } case 206:{ i64 r; if(net_send(x,r))return r; } return x[4]?with_sun(nr,x,4,5):sc(206,x[0],x[1],x[2],x[3],0,0);
   case 204: case 205:{ i64 r=sc(nr,x[0],x[1],x[2]); if(!r&&x[1]){ unsun(x[1],(u32*)x[2]); net_name(x[0],x[1],(u32*)x[2],nr==204); } return r; }
