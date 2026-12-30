@@ -74,6 +74,11 @@ final class MacmonyAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let store else { return .terminateNow }
+        if store.runState.isActive && !store.hasConfirmedCurrentShutdown {
+            guard store.confirmShutdownIfNeeded(reason: .quitApp) else {
+                return .terminateCancel
+            }
+        }
         store.isTerminating = true
         guard store.runState.isActive || store.runState == .stopping || store.isUpgradingRuntime else {
             return .terminateNow
@@ -133,6 +138,7 @@ struct MacmonyApplication: App {
             )
         }
         .commands {
+            CommandGroup(replacing: .newItem) {}
             AppLicenseCommands()
             VirtualMachineCommands(store: store)
             HelpDiagnosticCommands(store: store)
@@ -179,7 +185,7 @@ struct MacmonyApplication: App {
 
         Settings {
             ContainerSettingsView(store: store)
-                .frame(width: 716, height: 560)
+                .frame(width: 740, height: 580)
                 .modifier(SceneRouterRegistrar(store: store, appDelegate: appDelegate))
         }
     }
@@ -294,6 +300,11 @@ private struct HelpDiagnosticCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .help) {
             Divider()
+            Button(L10n.tr("menu.help.exportDiagnostics")) {
+                store.exportDiagnosticsReport()
+            }
+            .disabled(store.isExportingDiagnostics)
+
             Button(L10n.tr("menu.help.showBootLog")) {
                 store.revealBootLogInFinder()
             }

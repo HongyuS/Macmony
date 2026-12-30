@@ -144,8 +144,10 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public var sharedFolderPath: String
     public var sharedFolderReadOnly: Bool
 
-    // Launch behavior
+    // Launch & Interaction Behavior
     public var autoStartOnLaunch: Bool
+    public var confirmBeforeShutdown: Bool
+    public var mapMacEditShortcuts: Bool
 
     // Hardware & Graphics
     public var cpuCount: Int
@@ -193,6 +195,8 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         sharedFolderPath: String = "",
         sharedFolderReadOnly: Bool = false,
         autoStartOnLaunch: Bool = false,
+        confirmBeforeShutdown: Bool = true,
+        mapMacEditShortcuts: Bool = true,
         cpuCount: Int = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount),
         memoryMB: Int = 6144,
         enableHardwareGPU: Bool = true,
@@ -231,6 +235,8 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         self.sharedFolderPath = sharedFolderPath
         self.sharedFolderReadOnly = sharedFolderReadOnly
         self.autoStartOnLaunch = autoStartOnLaunch
+        self.confirmBeforeShutdown = confirmBeforeShutdown
+        self.mapMacEditShortcuts = mapMacEditShortcuts
         self.cpuCount = cpuCount
         self.memoryMB = memoryMB
         self.enableHardwareGPU = enableHardwareGPU
@@ -273,6 +279,8 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         sharedFolderPath = try c.decodeIfPresent(String.self, forKey: .sharedFolderPath) ?? d.sharedFolderPath
         sharedFolderReadOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedFolderReadOnly) ?? d.sharedFolderReadOnly
         autoStartOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartOnLaunch) ?? d.autoStartOnLaunch
+        confirmBeforeShutdown = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeShutdown) ?? d.confirmBeforeShutdown
+        mapMacEditShortcuts = try c.decodeIfPresent(Bool.self, forKey: .mapMacEditShortcuts) ?? d.mapMacEditShortcuts
         cpuCount = try c.decodeIfPresent(Int.self, forKey: .cpuCount) ?? d.cpuCount
         memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? d.memoryMB
         enableHardwareGPU = try c.decodeIfPresent(Bool.self, forKey: .enableHardwareGPU) ?? d.enableHardwareGPU
@@ -365,6 +373,8 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         var profile = ContainerProfile(
             name: Self.defaultContainerName,
             autoStartOnLaunch: false,
+            confirmBeforeShutdown: true,
+            mapMacEditShortcuts: true,
             cpuCount: cpuCount,
             memoryMB: memoryMB,
             enableHardwareGPU: true,

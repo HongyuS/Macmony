@@ -48,6 +48,7 @@ struct DisplaySurfaceView: NSViewRepresentable {
         metalView.rememberWindowState = store.profile.rememberWindowState
         metalView.enableRetinaHiDPI = store.profile.enableRetinaHiDPI
         metalView.enableEDR = store.profile.enableEDR
+        OOBEBridge.configureMacEditShortcuts(on: metalView, enabled: store.profile.mapMacEditShortcuts)
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {

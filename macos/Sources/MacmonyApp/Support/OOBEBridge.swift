@@ -1,4 +1,5 @@
 import Foundation
+import MacmonyDisplay
 import MacmonyVMM
 
 // ============================================================================
@@ -35,6 +36,9 @@ public typealias OOBEDataDirectoryError = DataDirectoryError
 public typealias OOBEVMBootPhase = VMBootPhase
 public typealias OOBEBootFailureKind = BootFailureKind
 public typealias OOBEDetailedGuestStopOutcome = DetailedGuestStopOutcome
+public typealias OOBEVMPerformanceSnapshot = VMPerformanceSnapshot
+public typealias OOBEPerformanceSampler = HostPerformanceSampler
+public typealias OOBEDiagnosticsExportInput = DiagnosticsExportInput
 
 /// Value wrapper around `FirmwareCatalog.inspectUpgradeCandidate` for SwiftUI confirmation state.
 public struct OOBEFirmwareUpgradeCandidate: Equatable, Sendable {
@@ -69,14 +73,6 @@ public extension DiskProgressStage {
         case .cloningFactory:
             return L10n.tr("store.disk.cloningFactory")
         }
-    }
-}
-
-public extension VMBootPhase {
-    var progressFraction: Double {
-        let total = Double(Self.ready.rawValue)
-        guard total > 0 else { return 0.0 }
-        return min(1.0, max(0.06, Double(rawValue) / total))
     }
 }
 
@@ -305,7 +301,57 @@ public enum OOBEBridge {
         )
     }
 
-    // MARK: Boot Phase & Lifecycle Helpers
+    // MARK: Boot Phase, Performance, Diagnostics & Display Bridge Hooks
+
+    public static func pacedBootProgress(
+        phase: VMBootPhase,
+        secondsInWaitingPhase: TimeInterval,
+        hasReceivedFirstFrame: Bool
+    ) -> Double {
+        VMBootPhase.pacedBootProgress(
+            phase: phase,
+            secondsInWaitingPhase: secondsInWaitingPhase,
+            hasReceivedFirstFrame: hasReceivedFirstFrame
+        )
+    }
+
+    public static func isFilesystemCheckFailure(_ error: Error) -> Bool {
+        if let maintErr = error as? MaintenanceError {
+            return maintErr.isFilesystemCheckFailure
+        }
+        if let diskErr = error as? DiskImageError {
+            return diskErr.isFilesystemCheckFailure
+        }
+        return false
+    }
+
+    public static func makePerformanceSampler() -> HostPerformanceSampler {
+        HostPerformanceSampler()
+    }
+
+    public static func defaultDiagnosticsFilename(date: Date = Date()) -> String {
+        DiagnosticsExporter.defaultArchiveFilename(date: date)
+    }
+
+    public static func exportDiagnostics(
+        input: DiagnosticsExportInput,
+        to destinationZipURL: URL
+    ) throws -> URL {
+        try DiagnosticsExporter.exportArchive(input: input, to: destinationZipURL)
+    }
+
+    @MainActor
+    public static func configureMacEditShortcuts(on view: DisplayMetalView, enabled: Bool) {
+        view.mapMacEditShortcuts = enabled
+    }
+
+    @MainActor
+    public static func attachWindowCloseGuard(
+        to view: DisplayMetalView,
+        shouldClose: @escaping @MainActor () -> Bool
+    ) {
+        view.onWindowShouldClose = shouldClose
+    }
 
     public static func attachBootPhaseTracker(
         to vm: MacmonyVirtualMachine,

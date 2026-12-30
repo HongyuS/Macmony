@@ -1,4 +1,4 @@
 "NSLocationUsageDescription" = "当鸿蒙应用按需请求定位服务或需要同步当前 Wi-Fi 网络名称时，Macmony 会使用您 Mac 的位置信息。";
 "NSLocationWhenInUseUsageDescription" = "当鸿蒙应用按需请求定位服务或需要同步当前 Wi-Fi 网络名称时，Macmony 会使用您 Mac 的位置信息。";
-"NSMicrophoneUsageDescription" = "在设置中开启麦克风输入后，Macmony 会将您 Mac 的麦克风音频传递至鸿蒙电脑。";
+"NSMicrophoneUsageDescription" = "在设置中开启麦克风输入后，Macmony 会将您 Mac 的麦克风音频传递至 MateBook Pro。";
 "NSCameraUsageDescription" = "仅当您在设置中开启摄像头直通且鸿蒙应用主动启动相机采集时，Macmony 才会按需访问您 Mac 的摄像头。";

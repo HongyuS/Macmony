@@ -2,7 +2,7 @@
 
 /* Window Titles */
 "window.control.title" = "Macmony";
-"window.display.title" = "HarmonyOS PC";
+"window.display.title" = "MateBook Pro";
 "window.setup.title" = "Set Up Macmony";
 
 /* Common Actions */
@@ -21,6 +21,7 @@
 "menu.vm.stop" = "Stop";
 "menu.vm.installApp" = "Install App…";
 "menu.vm.openSharedFolder" = "Open Shared Folder";
+"menu.help.exportDiagnostics" = "Export Diagnostics…";
 "menu.help.showBootLog" = "Show Boot Log in Finder";
 
 /* Run States */
@@ -31,17 +32,32 @@
 "state.stopping" = "Stopping";
 "state.error" = "Error";
 
+/* Accidental Shutdown Confirmation */
+"confirm.shutdown.title" = "Shut Down MateBook Pro?";
+"confirm.shutdown.closeMessage" = "Closing this window will safely shut down your running MateBook Pro.";
+"confirm.shutdown.quitMessage" = "Quitting Macmony will safely shut down your running MateBook Pro.";
+"confirm.shutdown.confirm" = "Shut Down Safely";
+"confirm.shutdown.dontAskAgain" = "Don't ask again";
+
+/* Diagnostics Export */
+"diagnostics.panel.title" = "Export Diagnostics Report";
+"diagnostics.export.progress" = "Exporting sanitized diagnostics report…";
+"diagnostics.export.progressShort" = "Exporting…";
+"diagnostics.export.succeeded" = "Saved diagnostics to %@.";
+"diagnostics.export.failed" = "Failed to export diagnostics: %@";
+
 /* Display Overlays */
 "overlay.stopping.caption" = "Shutting down…";
 "overlay.upgrading.shortTitle" = "Updating";
-"overlay.upgrading.caption" = "Updating system components…";
+"overlay.upgrading.caption" = "Updating MateBook Pro system components…";
 "overlay.upgrading.failed" = "Failed to update system components.";
 
 /* Error Recovery Actions */
-"recovery.showBootLog" = "Show Boot Log in Finder";
+"recovery.repairAndRestart" = "Repair Disk & Restart";
 "recovery.retryMoltenVK" = "Retry with MoltenVK";
-"recovery.repairDisk" = "Repair System Disk";
-"recovery.settings" = "Settings";
+"recovery.exportDiagnostics" = "Export Diagnostics…";
+"recovery.showBootLog" = "Show Boot Log in Finder";
+"recovery.openSettings" = "Open Settings";
 
 /* Control Window */
 "control.subtitle.versionAndDisk" = "%@ · %@ used";
@@ -56,7 +72,7 @@
 
 /* Setup Window (2-Stage) */
 "setup.welcome.title" = "Welcome to Macmony";
-"setup.welcome.subtitle" = "Choose a HarmonyOS PC system package to get started.";
+"setup.welcome.subtitle" = "Choose a HarmonyOS system package for MateBook Pro to get started.";
 "setup.card.download.title" = "Download Official System";
 "setup.card.download.subtitle" = "%@ · HarmonyOS %@ (%@)";
 "setup.card.import.title" = "Import Local Firmware Package";
@@ -79,61 +95,70 @@
 "setup.action.useExistingFolder" = "Use Existing Data Folder…";
 "setup.action.startInstall" = "Install";
 "setup.action.back" = "Back";
-"setup.action.startHarmonyOS" = "Start HarmonyOS PC";
+"setup.action.startHarmonyOS" = "Start MateBook Pro";
 "setup.action.finishLater" = "Start Later";
 "setup.progress.downloading" = "Downloading Official Firmware…";
 "setup.progress.verifying" = "Verifying Firmware Package…";
-"setup.progress.deploying" = "Installing HarmonyOS PC…";
+"setup.progress.deploying" = "Installing MateBook Pro…";
 "setup.progress.finalizing" = "Verifying System Integrity…";
 "setup.progress.pausedDetail" = "Paused · %@";
 "setup.progress.pause" = "Pause";
 "setup.progress.resume" = "Resume";
 "setup.progress.genericError" = "Installation could not be completed.";
-"setup.ready.title" = "HarmonyOS PC Is Ready";
+"setup.ready.title" = "MateBook Pro Is Ready";
 "setup.eta.hoursMinutes" = "%dh %dm left";
 "setup.eta.minutesSeconds" = "%dm %ds left";
 "setup.eta.seconds" = "%ds left";
 
 /* Display Window & Toolbar */
-"display.stopped.title" = "HarmonyOS PC Stopped";
+"display.stopped.title" = "MateBook Pro Stopped";
 "display.metalError.title" = "Metal Display Initialization Failed";
-"display.vmError.title" = "HarmonyOS PC Failed to Start";
+"display.vmError.title" = "MateBook Pro Failed to Start";
 "display.toolbar.pause" = "Pause";
 "display.toolbar.resume" = "Resume";
 "display.toolbar.stop" = "Stop";
 "display.toolbar.installApp" = "Install App";
 "display.toolbar.installApp.help" = "Install a .hap, .hsp, or .app package";
 "display.toolbar.status" = "Status";
-"display.toolbar.status.help" = "Live VM Status & Telemetry";
+"display.toolbar.status.help" = "Live MateBook Pro Status & Performance";
 "display.toolbar.settings" = "Settings";
 "display.toolbar.settings.help" = "Open Settings (⌘,)";
 
 /* Display Status Popover */
 "status.title" = "Live Status";
-"status.frameRate" = "Frame Rate";
-"status.frameRate.value" = "%.1f fps";
-"status.zeroCopy" = "Zero-Copy";
-"status.zeroCopy.value" = "%d frames";
+"status.cpu" = "CPU";
+"status.cpu.value" = "%d%%";
+"status.memory" = "Memory";
+"status.frameRate.integer" = "%d fps";
 "status.display" = "Display";
+"status.displayDPI" = "Resolution";
 "status.display.value" = "%@ @ %d DPI";
-"status.hdr" = "HDR / EDR";
+"status.network" = "Network";
+"status.network.sharedConnected" = "Shared Network";
+"status.network.wifiNamedSpeed" = "%@ · %d Mbps";
+"status.network.wifiGenericSpeed" = "Wi-Fi · %d Mbps";
+"status.network.wifiGeneric" = "Wi-Fi";
+"status.network.ethernetGeneric" = "Ethernet";
+"status.audio" = "Audio";
+"status.clipboard" = "Clipboard";
+"status.clipboard.bidirectional" = "Two-Way Sync";
+"status.camera" = "Camera";
+"status.camera.inUse" = "In Use";
+"status.technicalDetails" = "Technical Details";
 "status.gpu" = "GPU";
 "status.gpu.software" = "Software";
+"status.zeroCopy" = "Zero-Copy";
+"status.zeroCopy.value" = "%d frames";
 "status.videoToolbox" = "VideoToolbox";
 "status.videoToolbox.decoded" = "%llu decoded";
-"status.network" = "Network";
-"status.audio" = "Audio";
-"status.audio.coreAudio" = "CoreAudio";
+"status.hdr" = "HDR / EDR";
+"status.services" = "Services";
 "status.input" = "Input";
-"status.clipboard" = "Clipboard";
 "status.sideload" = "Sideload";
 "status.systemSync" = "System Sync";
-"status.camera" = "Camera";
-"status.value.disabled" = "Disabled";
-"status.value.connected" = "Connected";
-"status.value.synced" = "Synced";
+"status.value.enabled" = "On";
+"status.value.disabled" = "Off";
 "status.value.ready" = "Ready";
-"status.value.capturing" = "Active";
 "status.value.idle" = "Idle";
 "status.edr.sdr" = "SDR · %@";
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d nits · %@)";
@@ -151,7 +176,7 @@
 "licenses.fallback.fullTextNotice" = "Build the full Macmony.app bundle (make app) to embed the complete third-party license manifest and full license texts.";
 
 /* Settings Shared Banner & Sidebar Panes */
-"settings.banner.restartRequired" = "Some settings require restarting HarmonyOS PC to take effect.";
+"settings.banner.restartRequired" = "Some settings require restarting MateBook Pro to take effect.";
 "settings.tab.general" = "General";
 "settings.tab.display" = "Display";
 "settings.tab.devices" = "Devices & Sharing";
@@ -159,13 +184,17 @@
 
 /* Settings — General */
 "settings.general.section.startup" = "Startup & Window";
-"settings.general.autoStart" = "Start HarmonyOS PC automatically when Macmony opens";
+"settings.general.autoStart" = "Start MateBook Pro automatically when Macmony opens";
+"settings.general.confirmShutdown" = "Confirm before shutting down MateBook Pro";
+"settings.general.confirmShutdown.caption" = "Ask for confirmation before closing the window or quitting while running";
+"settings.general.mapMacEditShortcuts" = "Map Mac editing shortcuts to MateBook Pro";
+"settings.general.mapMacEditShortcuts.caption" = "Translate ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘S, and ⌘F to Ctrl shortcuts inside the VM";
 "settings.general.section.compute" = "Performance";
 "settings.general.cpuLabel" = "Processor Cores";
 "settings.general.cpuCeiling" = "%d cores · %d available";
 "settings.general.memoryLabel" = "Memory";
 "settings.general.memoryCeiling" = "%d GiB · %d GiB available";
-"settings.general.computeDisabledFooter" = "Shut down HarmonyOS PC to change processor cores or memory.";
+"settings.general.computeDisabledFooter" = "Shut down MateBook Pro to change processor cores or memory.";
 "settings.general.section.network" = "Network";
 "settings.general.networkMode" = "Network Mode";
 "settings.general.advanced.title" = "Advanced Graphics & Network Options";
@@ -228,7 +257,7 @@
 "settings.devices.camera" = "Camera";
 "settings.devices.camera.caption" = "Stays idle with indicator light off until an app captures video";
 "settings.devices.clipboard" = "Clipboard";
-"settings.devices.clipboard.caption" = "Share text, images, rich content, and input method with your Mac";
+"settings.devices.clipboard.caption" = "Share text, images, rich content, and input method with MateBook Pro";
 "settings.devices.sideload" = "App Installation";
 "settings.devices.sideload.caption" = "Install official .hap, .hsp, and .app packages by dragging or double-clicking";
 "settings.devices.section.usb" = "USB Accessories";
@@ -239,7 +268,7 @@
 "settings.devices.usb.detach" = "Detach";
 "settings.devices.usb.status" = "Status";
 "settings.devices.usb.notAvailable" = "Not Available in This Build";
-"settings.devices.usb.readyFooter" = "Connect USB accessories directly to HarmonyOS PC while it is running.";
+"settings.devices.usb.readyFooter" = "Connect USB accessories directly to MateBook Pro while it is running.";
 "settings.devices.usb.unavailableFooter" = "Direct USB passthrough requires an Apple-authorized signed build. All other features work normally.";
 "network.nat.display" = "NAT (Shared Network)";
 "network.disabled.display" = "Offline";
@@ -253,26 +282,26 @@
 /* Settings — System & Storage */
 "settings.system.section.update" = "System Update";
 "settings.system.currentVersion" = "Current Version";
-"settings.system.installedUnknownVersion" = "HarmonyOS PC";
+"settings.system.installedUnknownVersion" = "HarmonyOS (MateBook Pro)";
 "settings.system.notInstalled" = "Not Installed";
 "settings.system.checkUpdates" = "Check for Updates";
 "settings.system.checkingUpdates" = "Checking…";
 "settings.system.updateFromLocal" = "Update from Local Package…";
 "settings.system.chooseLocalPackage.title" = "Choose HarmonyOS Firmware Update Package (.zip)";
-"settings.system.upToDate" = "HarmonyOS PC is up to date.";
+"settings.system.upToDate" = "MateBook Pro is up to date.";
 "settings.system.updateAvailable.title" = "HarmonyOS %@ Available";
 "settings.system.updateAvailable.meta" = "%@ · %@";
 "settings.system.downloadAndUpdate" = "Download & Update";
 "settings.system.upgrade.preparing" = "Preparing system update…";
 "settings.system.upgrade.downloading" = "Downloading official firmware update…";
 "settings.system.upgrade.downloadingProgress" = "Downloading %@ / %@ · %@";
-"settings.system.upgrade.installing" = "Updating HarmonyOS system…";
+"settings.system.upgrade.installing" = "Updating MateBook Pro system…";
 "settings.system.upgrade.failed" = "System update failed. Your existing system was not modified.";
 "settings.system.upgrade.succeeded" = "Updated to %@. All apps and files were preserved.";
-"settings.system.upgradeConfirm.title" = "Update HarmonyOS PC?";
+"settings.system.upgradeConfirm.title" = "Update MateBook Pro?";
 "settings.system.upgradeConfirm.action" = "Update Now";
-"settings.system.upgradeConfirm.localMessage" = "Update HarmonyOS PC to %@ (%@)? All your apps, account, and files will be preserved, and any failure rolls back safely.";
-"settings.system.upgradeConfirm.onlineMessage" = "Download and update HarmonyOS PC to %@ (%@)? All your apps, account, and files will be preserved, and any failure rolls back safely.";
+"settings.system.upgradeConfirm.localMessage" = "Update MateBook Pro to %@ (%@)? All your apps, account, and files will be preserved, and any failure rolls back safely.";
+"settings.system.upgradeConfirm.onlineMessage" = "Download and update MateBook Pro to %@ (%@)? All your apps, account, and files will be preserved, and any failure rolls back safely.";
 "settings.system.upgradeConfirm.sameVersionMessage" = "This package is the same version (%@, %@) currently installed. Reinstalling the system image preserves all your apps, account, and files.";
 "settings.system.upgradeConfirm.downgradeMessage" = "This package (%@, %@) is older than your installed version. Your apps, account, and files are preserved, though downgrading may cause compatibility issues.";
 
@@ -294,9 +323,13 @@
 "settings.storage.diskUsageSummary" = "%@ used / %@ total";
 "settings.storage.unavailable" = "Unavailable";
 "settings.storage.reclaimSpace" = "Reclaim Space";
+"settings.storage.repairAndRetry" = "Repair & Retry";
 "settings.storage.expandEllipsis" = "Expand…";
-"settings.storage.disabledWhileRunningFooter" = "Shut down HarmonyOS PC to move data, expand the disk, or reclaim space.";
-"settings.storage.section.recovery" = "Reset & Recovery";
+"settings.storage.disabledWhileRunningFooter" = "Shut down MateBook Pro to move data, expand the disk, or reclaim space.";
+"settings.storage.section.recovery" = "Maintenance & Reset";
+"settings.storage.diagnosticsRow.title" = "Diagnostics Report";
+"settings.storage.diagnosticsRow.caption" = "Export a sanitized .zip bundle with system details and boot logs for troubleshooting";
+"settings.storage.exportDiagnostics" = "Export Diagnostics…";
 "settings.storage.repairRow.title" = "Verify & Repair Disk";
 "settings.storage.repairRow.caption" = "Check and repair the HarmonyOS system disk offline";
 "settings.storage.repairDisk" = "Repair";
@@ -314,12 +347,12 @@
 "settings.storage.clear" = "Clear";
 "settings.storage.chooseSharedFolder" = "Choose Shared Folder";
 "settings.storage.mountReadOnly" = "Mount Read-Only";
-"settings.storage.resetDialog.title" = "Reset HarmonyOS PC to Factory State?";
+"settings.storage.resetDialog.title" = "Reset MateBook Pro to Factory State?";
 "settings.storage.resetDialog.confirm" = "Erase & Reset";
 "settings.storage.resetDialog.message" = "This restores the initial system image and permanently erases your Huawei Account session, installed apps, and HarmonyOS user files.";
-"settings.storage.reinstallDialog.title" = "Erase HarmonyOS PC and Reinstall?";
+"settings.storage.reinstallDialog.title" = "Erase MateBook Pro and Reinstall?";
 "settings.storage.reinstallDialog.confirm" = "Erase & Reinstall";
-"settings.storage.reinstallDialog.message" = "This deletes the HarmonyOS PC system disk and opens Setup to install a fresh copy. Your Shared Folder is kept intact.";
+"settings.storage.reinstallDialog.message" = "This deletes the MateBook Pro system disk and opens Setup to install a fresh copy. Your Shared Folder is kept intact.";
 "settings.storage.expandPopover.title" = "Expand System Disk";
 "settings.storage.expandPopover.detail" = "Current capacity: %@. Uses sparse APFS storage so unused space is not allocated on your Mac.";
 "settings.storage.expandPopover.newSize" = "New Size";
@@ -334,15 +367,15 @@
 "store.status.missingPrefix" = "Missing: %@";
 "store.status.missingKernel" = "System runtime";
 "store.status.missingRootfs" = "HarmonyOS system disk";
-"store.status.selectValidPaths" = "HarmonyOS PC system files are missing.";
-"store.status.starting" = "Starting HarmonyOS PC…";
+"store.status.selectValidPaths" = "MateBook Pro system files are missing.";
+"store.status.starting" = "Starting MateBook Pro…";
 "store.status.running" = "Running";
 "store.status.shuttingDown" = "Shutting down…";
 "store.status.paused" = "Paused";
 "store.status.resumed" = "Resumed";
 "store.status.stoppedCleanly" = "Stopped";
 "store.status.poweredOffCleanly" = "Powered off";
-"store.status.rebooting" = "Restarting HarmonyOS PC…";
+"store.status.rebooting" = "Restarting MateBook Pro…";
 "store.disk.preparingExpand" = "Preparing expansion to %d GB…";
 "store.disk.expandedTo" = "Expanded disk to %@";
 "store.disk.repairDone" = "System disk verified and repaired.";
@@ -350,6 +383,8 @@
 "store.disk.resetFactoryDone" = "System disk reset to factory state.";
 "store.disk.trimReclaimed" = "Reclaimed %@ of disk space.";
 "store.disk.trimAlreadyCompact" = "System disk is already compact.";
+"store.disk.repairAndTrimReclaimed" = "Repaired disk and reclaimed %@ of space.";
+"store.disk.repairAndTrimCompact" = "Repaired disk; storage is already compact.";
 "store.disk.stage.checking" = "Checking filesystem before expansion…";
 "store.disk.stage.growing" = "Growing sparse disk to %d GB…";
 "store.disk.stage.resizing" = "Resizing filesystem…";
@@ -358,9 +393,9 @@
 "store.disk.stage.trimming" = "Reclaiming unused disk space…";
 
 /* Structured Errors */
-"error.boot.ext4Corrupt" = "Boot failed because the system disk reported filesystem errors. Click \"Repair System Disk\" to run an offline repair.";
-"error.boot.scriptFailed" = "HarmonyOS PC boot exited with code %d. Inspect the boot log in Finder for details.";
-"error.boot.exitedEarly" = "HarmonyOS PC exited unexpectedly after %d seconds before displaying a frame. Inspect the boot log for details.";
+"error.boot.ext4Corrupt" = "Boot failed because the system disk reported filesystem errors. Choose \"Repair Disk & Restart\" to repair it offline and start MateBook Pro.";
+"error.boot.scriptFailed" = "MateBook Pro boot exited with code %d. Inspect the boot log in Finder for details.";
+"error.boot.exitedEarly" = "MateBook Pro exited unexpectedly after %d seconds before displaying a frame. Inspect the boot log for details.";
 "error.disk.notFound" = "Disk image not found (%@).";
 "error.disk.busy" = "The system disk is currently in use by a running virtual machine or another process.";
 "error.disk.invalidSize" = "Target size (%d GB) must be larger than the current size (%d GB) and at most 512 GB.";
@@ -393,22 +428,22 @@
 
 /* Open Panels */
 "panel.dataFolder.title" = "Choose Existing Macmony Data Folder";
-"panel.dataFolder.message" = "Select an existing Macmony data folder containing your HarmonyOS PC container.";
+"panel.dataFolder.message" = "Select an existing Macmony data folder containing your MateBook Pro container.";
 "panel.installApp.title" = "Install HarmonyOS App";
-"panel.installApp.message" = "Choose a .hap, .hsp, or .app package to install into HarmonyOS PC.";
+"panel.installApp.message" = "Choose a .hap, .hsp, or .app package to install into MateBook Pro.";
 
 /* Sideload Banners */
 "sideload.disabled.title" = "App Installation Disabled";
-"sideload.disabled.detailRestart" = "Enable App Installation in Settings → Devices & Sharing and restart HarmonyOS PC.";
+"sideload.disabled.detailRestart" = "Enable App Installation in Settings → Devices & Sharing and restart MateBook Pro.";
 "sideload.disabled.detail" = "Enable App Installation in Settings → Devices & Sharing.";
 "sideload.unsupported.title" = "Unsupported File";
 "sideload.unsupported.detail" = "Drop or open a HarmonyOS .hap, .hsp, or .app package to install.";
 "sideload.installing.title" = "Installing %@";
-"sideload.installing.preparing" = "Preparing package for HarmonyOS…";
+"sideload.installing.preparing" = "Preparing package for MateBook Pro…";
 "sideload.installed.title" = "Installed %@";
 "sideload.installed.launched" = "Verified and launched %@.";
 "sideload.installed.verified" = "Verified via HarmonyOS Bundle Manager.";
 "sideload.failed.title" = "Install Failed: %@";
 "sideload.staged.title" = "Staged %@";
-"sideload.staged.detail" = "Start HarmonyOS PC to install via the sideload service.";
+"sideload.staged.detail" = "Start MateBook Pro to install via the sideload service.";
 "sideload.stagingFailed.title" = "App Staging Failed";

@@ -1,14 +1,16 @@
 import SwiftUI
 
 /// Dedicated full-bleed VM Display window with live auto-adaptive guest resolution,
-/// native macOS Space Full Screen support, minimalist pure-black HarmonyOS boot & shutdown
-/// surfaces (zero glass cards), actionable error recovery, and clean Liquid Glass toolbar grouping.
+/// edge-to-edge native macOS Space Full Screen support, minimalist pure-black HarmonyOS boot &
+/// shutdown surfaces with realistic time-paced progress, Liquid Glass boot failure recovery,
+/// and a consumer-friendly live performance & device status popover.
 struct DisplayWindowView: View {
     @Bindable var store: MacmonyAppStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var isDropTargeted = false
     @State private var showingStatusPopover = false
+    @State private var showTechnicalStatusDetails = false
 
     private var showBootScreen: Bool {
         guard store.displayMetalError == nil, store.runState != .stopping else { return false }
@@ -16,13 +18,6 @@ struct DisplayWindowView: View {
         if store.isAutoStartingOnLaunch || store.isUpgradingRuntime { return true }
         return store.runState == .starting
             || (store.runState == .running && !store.hasRenderedFirstFrame)
-    }
-
-    private var bootBarProgress: Double {
-        if store.isUpgradingRuntime {
-            return max(0.06, min(0.95, store.runtimeUpgradeProgress))
-        }
-        return store.bootPhase.progressFraction
     }
 
     private var windowSubtitle: String {
@@ -56,6 +51,7 @@ struct DisplayWindowView: View {
                     store.handleMetalSurfaceFailure(message)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(store.isDisplayFullScreen ? .all : [])
             } else if !store.isUpgradingRuntime && store.runState != .stopping {
                 ContentUnavailableView {
                     Label(L10n.tr("display.stopped.title"), systemImage: "desktopcomputer")
@@ -183,36 +179,39 @@ struct DisplayWindowView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 32) {
-                // Pure-white HarmonyOS-inspired geometric ring + horizon bar.
-                VStack(spacing: 9) {
-                    Circle()
-                        .stroke(Color.white.opacity(0.92), lineWidth: 3.5)
-                        .frame(width: 56, height: 56)
-
-                    Capsule()
-                        .fill(Color.white.opacity(0.88))
-                        .frame(width: 28, height: 2)
-                }
-                .accessibilityHidden(true)
-
-                // Crisp macOS-style thin white horizontal progress bar.
-                VStack(spacing: 12) {
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.white.opacity(0.20))
-                            .frame(width: 180, height: 3.5)
+            TimelineView(.animation(minimumInterval: 0.1, paused: !showBootScreen)) { context in
+                let progress = min(1.0, max(0.04, store.currentPacedBootProgress(at: context.date)))
+                VStack(spacing: 52) {
+                    // Larger, bolder pure-white HarmonyOS geometric ring + horizon bar.
+                    VStack(spacing: 14) {
+                        Circle()
+                            .stroke(Color.white.opacity(0.95), lineWidth: 6.5)
+                            .frame(width: 88, height: 88)
 
                         Capsule()
                             .fill(Color.white.opacity(0.92))
-                            .frame(width: max(12, 180 * bootBarProgress), height: 3.5)
-                            .animation(.easeInOut(duration: 0.35), value: bootBarProgress)
+                            .frame(width: 48, height: 5)
                     }
+                    .accessibilityHidden(true)
 
-                    if store.isUpgradingRuntime {
-                        Text(L10n.tr("overlay.upgrading.caption"))
-                            .font(.caption)
-                            .foregroundStyle(Color.white.opacity(0.62))
+                    // Thin macOS-style pure-white horizontal progress bar placed 52 pt underneath.
+                    VStack(spacing: 14) {
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.22))
+                                .frame(width: 220, height: 4.5)
+
+                            Capsule()
+                                .fill(Color.white.opacity(0.96))
+                                .frame(width: max(12, 220 * progress), height: 4.5)
+                                .animation(.easeOut(duration: 0.25), value: progress)
+                        }
+
+                        if store.isUpgradingRuntime {
+                            Text(L10n.tr("overlay.upgrading.caption"))
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.64))
+                        }
                     }
                 }
             }
@@ -235,55 +234,99 @@ struct DisplayWindowView: View {
         .preferredColorScheme(.dark)
     }
 
+    // MARK: - Boot Failure Screen (Liquid Glass Capsules + Colored Circular Actions)
+
     private func displayErrorOverlay(title: String, detail: String) -> some View {
-        VStack(spacing: 16) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 34))
-                .foregroundStyle(.red)
+        ZStack {
+            RadialGradient(
+                colors: [
+                    Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.55),
+                    Color.black,
+                ],
+                center: .center,
+                startRadius: 20,
+                endRadius: 420
+            )
+            .ignoresSafeArea()
 
-            VStack(spacing: 6) {
-                Text(title)
-                    .font(.title3.weight(.semibold))
-                Text(detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
-            }
+            ScrollView(.vertical) {
+                VStack(spacing: 22) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 42, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .symbolRenderingMode(.multicolor)
 
-            if store.diskOperationInProgress {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(store.diskOperationStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+                        Text(title)
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
 
-            VMErrorRecoveryButtons(store: store, openDisplayOnRetry: false)
-
-            HStack(spacing: 10) {
-                Button(L10n.tr("common.retry")) {
-                    store.clearErrorDiagnostics()
-                    store.startVM()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!store.profile.isReadyToBoot || store.isAnyMaintenanceBusy)
-
-                Button(L10n.tr("common.close")) {
-                    store.clearErrorDiagnostics()
-                    if store.profile.isReadyToBoot {
-                        store.beginWindowTransition()
-                        openWindow(id: "control")
+                        Text(detail)
+                            .font(.callout)
+                            .foregroundStyle(Color.white.opacity(0.74))
+                            .lineSpacing(4)
+                            .multilineTextAlignment(.center)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: 420)
                     }
-                    dismiss()
+
+                    if store.diskOperationInProgress {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(store.diskOperationStatus)
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.78))
+                        }
+                    } else if store.isExportingDiagnostics {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L10n.tr("diagnostics.export.progress"))
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.78))
+                        }
+                    } else if let diagMsg = store.diagnosticsExportMessage {
+                        Label(diagMsg, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else if let diagErr = store.diagnosticsExportError {
+                        Label(diagErr, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                    } else if let diskErr = store.diskOperationError {
+                        Label(diskErr, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                    }
+
+                    VMErrorRecoveryStack(
+                        store: store,
+                        compact: false,
+                        onRetry: {
+                            store.clearErrorDiagnostics()
+                            store.startVM()
+                        },
+                        onClose: {
+                            store.clearErrorDiagnostics()
+                            if store.profile.isReadyToBoot {
+                                store.beginWindowTransition()
+                                openWindow(id: "control")
+                            }
+                            dismiss()
+                        },
+                        onRepairedAndStarted: nil
+                    )
                 }
-                .buttonStyle(.bordered)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 36)
+                .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(28)
-        .frame(maxWidth: 460)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .preferredColorScheme(.dark)
     }
 
@@ -310,89 +353,293 @@ struct DisplayWindowView: View {
         .frame(maxWidth: 460)
     }
 
-    private var statusPopoverContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.tr("status.title"))
-                .font(.headline)
+    // MARK: - Consumer-Friendly Live Status Popover
 
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                GridRow {
-                    Text(L10n.tr("status.frameRate")).foregroundStyle(.secondary)
-                    Text(L10n.fmt("status.frameRate.value", store.liveFPS))
+    private var statusPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                Text(L10n.tr("status.title"))
+                    .font(.headline)
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusBadgeColor)
+                        .frame(width: 7, height: 7)
+                    Text(store.runState.label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
-                GridRow {
-                    Text(L10n.tr("status.zeroCopy")).foregroundStyle(.secondary)
-                    Text(L10n.fmt("status.zeroCopy.value", store.zeroCopyFrameCount))
-                }
-                GridRow {
-                    Text(L10n.tr("status.display")).foregroundStyle(.secondary)
-                    Text(L10n.fmt("status.display.value", store.currentResolution, store.activeDPI))
-                }
-                GridRow {
-                    Text(L10n.tr("status.hdr")).foregroundStyle(.secondary)
-                    Text(edrStatusSummary)
-                }
-                GridRow {
-                    Text(L10n.tr("status.gpu")).foregroundStyle(.secondary)
-                    Text(store.profile.enableHardwareGPU
-                         ? store.profile.vulkanBackend.shortLabel
-                         : L10n.tr("status.gpu.software"))
-                }
-                GridRow {
-                    Text(L10n.tr("status.videoToolbox")).foregroundStyle(.secondary)
-                    Text(store.profile.enableVideoToolbox
-                         ? L10n.fmt("status.videoToolbox.decoded", store.videoFramesDecoded)
-                         : L10n.tr("status.value.disabled"))
-                }
-                GridRow {
-                    Text(L10n.tr("status.network")).foregroundStyle(.secondary)
-                    Text(
-                        store.profile.networkMode == .nat && store.profile.syncNetwork
-                            ? store.networkStatusSummary
-                            : store.profile.networkMode.shortLabel
-                    )
-                }
-                GridRow {
-                    Text(L10n.tr("status.audio")).foregroundStyle(.secondary)
-                    Text(store.profile.enableAudio
-                         ? L10n.tr("status.audio.coreAudio")
-                         : L10n.tr("status.value.disabled"))
-                }
-                GridRow {
-                    Text(L10n.tr("status.input")).foregroundStyle(.secondary)
-                    Text(store.inputConnected
-                         ? L10n.tr("status.value.connected")
-                         : L10n.tr("status.value.idle"))
-                }
-                GridRow {
-                    Text(L10n.tr("status.clipboard")).foregroundStyle(.secondary)
-                    Text(!store.profile.enableClipboard
-                         ? L10n.tr("status.value.disabled")
-                         : (store.clipboardConnected ? L10n.tr("status.value.synced") : L10n.tr("status.value.idle")))
-                }
-                GridRow {
-                    Text(L10n.tr("status.sideload")).foregroundStyle(.secondary)
-                    Text(!store.profile.enableSideload
-                         ? L10n.tr("status.value.disabled")
-                         : (store.sideloadConnected ? L10n.tr("status.value.ready") : L10n.tr("status.value.idle")))
-                }
-                GridRow {
-                    Text(L10n.tr("status.systemSync")).foregroundStyle(.secondary)
-                    Text(!store.profile.hasAnySystemSyncEnabled
-                         ? L10n.tr("status.value.disabled")
-                         : (store.systemSyncConnected ? L10n.tr("status.value.synced") : L10n.tr("status.value.idle")))
-                }
-                GridRow {
-                    Text(L10n.tr("status.camera")).foregroundStyle(.secondary)
-                    Text(!store.profile.enableCamera
-                         ? L10n.tr("status.value.disabled")
-                         : (store.cameraCapturing ? L10n.tr("status.value.capturing") : L10n.tr("status.value.ready")))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+
+            // Top Performance Gauges (CPU, Memory, Display)
+            VStack(alignment: .leading, spacing: 12) {
+                performanceGaugeRow(
+                    icon: "cpu",
+                    title: L10n.tr("status.cpu"),
+                    valueText: L10n.fmt("status.cpu.value", Int(store.cpuUsagePercent.rounded())),
+                    fraction: store.cpuUsagePercent / 100.0,
+                    tint: cpuTintColor
+                )
+
+                performanceGaugeRow(
+                    icon: "memorychip",
+                    title: L10n.tr("status.memory"),
+                    valueText: formattedMemorySummary,
+                    fraction: store.memoryUsageFraction,
+                    tint: memoryTintColor
+                )
+
+                HStack(spacing: 8) {
+                    Image(systemName: "display")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+                    Text(L10n.tr("status.display"))
+                        .font(.callout)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        Text(consumerDisplaySummary)
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if let badge = activeDisplayBadge {
+                            Text(badge.label)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(badge.color.opacity(0.16), in: Capsule())
+                                .foregroundStyle(badge.color)
+                        }
+                    }
                 }
             }
-            .font(.callout)
+            .padding(12)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // Clean Consumer Device & Connectivity Rows
+            VStack(alignment: .leading, spacing: 9) {
+                consumerStatusRow(
+                    icon: networkIconName,
+                    title: L10n.tr("status.network"),
+                    value: store.consumerNetworkSummary
+                )
+                consumerStatusRow(
+                    icon: "speaker.wave.2",
+                    title: L10n.tr("status.audio"),
+                    value: store.profile.enableAudio
+                        ? L10n.tr("status.value.enabled")
+                        : L10n.tr("status.value.disabled")
+                )
+                consumerStatusRow(
+                    icon: "doc.on.clipboard",
+                    title: L10n.tr("status.clipboard"),
+                    value: store.profile.enableClipboard
+                        ? L10n.tr("status.clipboard.bidirectional")
+                        : L10n.tr("status.value.disabled")
+                )
+                consumerStatusRow(
+                    icon: "camera",
+                    title: L10n.tr("status.camera"),
+                    value: consumerCameraStatus,
+                    accentColor: (store.profile.enableCamera && store.cameraCapturing) ? .green : nil
+                )
+            }
+            .padding(.horizontal, 2)
+
+            Divider()
+
+            // Collapsed Power-User Technical Details
+            DisclosureGroup(L10n.tr("status.technicalDetails"), isExpanded: $showTechnicalStatusDetails) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
+                    GridRow {
+                        Text(L10n.tr("status.gpu")).foregroundStyle(.secondary)
+                        Text(store.profile.enableHardwareGPU
+                             ? store.profile.vulkanBackend.shortLabel
+                             : L10n.tr("status.gpu.software"))
+                    }
+                    GridRow {
+                        Text(L10n.tr("status.zeroCopy")).foregroundStyle(.secondary)
+                        Text(L10n.fmt("status.zeroCopy.value", store.zeroCopyFrameCount))
+                    }
+                    GridRow {
+                        Text(L10n.tr("status.videoToolbox")).foregroundStyle(.secondary)
+                        Text(store.profile.enableVideoToolbox
+                             ? L10n.fmt("status.videoToolbox.decoded", store.videoFramesDecoded)
+                             : L10n.tr("status.value.disabled"))
+                    }
+                    GridRow {
+                        Text(L10n.tr("status.hdr")).foregroundStyle(.secondary)
+                        Text(edrStatusSummary)
+                    }
+                    GridRow {
+                        Text(L10n.tr("status.displayDPI")).foregroundStyle(.secondary)
+                        Text(L10n.fmt("status.display.value", store.currentResolution, store.activeDPI))
+                    }
+                    GridRow {
+                        Text(L10n.tr("status.services")).foregroundStyle(.secondary)
+                        Text(technicalServicesSummary)
+                    }
+                }
+                .font(.caption)
+                .padding(.top, 8)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
         }
         .padding(16)
-        .frame(minWidth: 290)
+        .frame(width: 316)
+        .onAppear {
+            store.refreshLivePerformanceNow()
+        }
+    }
+
+    private func performanceGaugeRow(
+        icon: String,
+        title: String,
+        valueText: String,
+        fraction: Double,
+        tint: Color
+    ) -> some View {
+        let clamped = min(1.0, max(0.0, fraction.isFinite ? fraction : 0.0))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.callout)
+                Spacer(minLength: 8)
+                Text(valueText)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.10))
+                    Capsule()
+                        .fill(tint.gradient)
+                        .frame(width: clamped > 0.01 ? max(6, geo.size.width * clamped) : 0)
+                        .animation(.easeOut(duration: 0.3), value: clamped)
+                }
+            }
+            .frame(height: 5)
+        }
+    }
+
+    private func consumerStatusRow(
+        icon: String,
+        title: String,
+        value: String,
+        accentColor: Color? = nil
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text(title)
+                .font(.callout)
+            Spacer(minLength: 10)
+            if let accentColor {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 6, height: 6)
+                    Text(value)
+                        .font(.callout)
+                        .foregroundStyle(accentColor)
+                }
+            } else {
+                Text(value)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private var statusBadgeColor: Color {
+        switch store.runState {
+        case .running: return .green
+        case .paused, .starting, .stopping: return .orange
+        case .error: return .red
+        case .stopped: return .secondary
+        }
+    }
+
+    private var cpuTintColor: Color {
+        if store.cpuUsagePercent >= 90 { return .red }
+        if store.cpuUsagePercent >= 75 { return .orange }
+        return .blue
+    }
+
+    private var memoryTintColor: Color {
+        if store.memoryUsageFraction >= 0.88 { return .orange }
+        return .indigo
+    }
+
+    private var formattedMemorySummary: String {
+        let usedGB = Double(store.memoryFootprintBytes) / (1024.0 * 1024.0 * 1024.0)
+        let totalGB = max(1.0, Double(store.profile.memoryMB) / 1024.0)
+        let totalStr = totalGB.rounded() == totalGB
+            ? String(format: "%.0f GB", totalGB)
+            : String(format: "%.1f GB", totalGB)
+        let usedStr = String(format: "%.1f GB", max(0.0, usedGB))
+        return "\(usedStr) / \(totalStr)"
+    }
+
+    private var consumerDisplaySummary: String {
+        let fpsPart: String
+        if store.liveFPS >= 0.5 {
+            fpsPart = L10n.fmt("status.frameRate.integer", Int(store.liveFPS.rounded()))
+        } else {
+            fpsPart = "—"
+        }
+        return "\(fpsPart) · \(store.currentResolution)"
+    }
+
+    private var activeDisplayBadge: (label: String, color: Color)? {
+        if store.profile.enableEDR && store.hostDisplayCapabilities.supportsEDR && store.activeEDRGain > 1.01 {
+            return ("HDR", .orange)
+        }
+        if store.activeColorSpace == .displayP3 || store.hostDisplayCapabilities.supportsP3 {
+            return ("P3", .blue)
+        }
+        return nil
+    }
+
+    private var networkIconName: String {
+        guard store.profile.networkMode == .nat, store.currentNetworkSnapshot.connected != 0 else {
+            return "wifi.slash"
+        }
+        switch store.currentNetworkSnapshot.kind {
+        case .wifi: return "wifi"
+        case .ethernet: return "cable.connector"
+        case .offline: return "wifi.slash"
+        }
+    }
+
+    private var consumerCameraStatus: String {
+        guard store.profile.enableCamera else {
+            return L10n.tr("status.value.disabled")
+        }
+        return store.cameraCapturing
+            ? L10n.tr("status.camera.inUse")
+            : L10n.tr("status.value.ready")
+    }
+
+    private var technicalServicesSummary: String {
+        var active: [String] = []
+        if store.inputConnected { active.append(L10n.tr("status.input")) }
+        if store.clipboardConnected { active.append(L10n.tr("status.clipboard")) }
+        if store.sideloadConnected { active.append(L10n.tr("status.sideload")) }
+        if store.systemSyncConnected { active.append(L10n.tr("status.systemSync")) }
+        return active.isEmpty ? L10n.tr("status.value.idle") : active.joined(separator: " · ")
     }
 
     private var edrStatusSummary: String {

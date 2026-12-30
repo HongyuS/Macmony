@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Ultra-clean, fixed-size (~380×290) native Mac Control Window showing the strictly centered
-/// HarmonyOS PC identity, subtle corner status dot on the app icon, quiet version + disk usage
-/// line, single primary action, and Settings-only toolbar.
+/// Ultra-clean, fixed-size (~380×290) native Mac Control Window showing the upper-centered
+/// MateBook Pro identity, subtle corner status dot on the app icon, quiet version + disk usage
+/// line, prominent Liquid Glass Start capsule, unified Liquid Glass error recovery, and
+/// Settings-only toolbar.
 struct ControlWindowView: View {
     @Bindable var store: MacmonyAppStore
     @Environment(\.openWindow) private var openWindow
@@ -51,74 +52,11 @@ struct ControlWindowView: View {
                 .gesture(WindowDragGesture())
                 .allowsWindowActivationEvents(true)
 
-            VStack(spacing: isShowingError ? 10 : 14) {
-                Spacer(minLength: 0)
-
-                ZStack(alignment: .bottomTrailing) {
-                    MacmonyAppIconView(size: isShowingError ? 56 : 80)
-
-                    if let dotColor = statusDotColor {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 13, height: 13)
-                            .overlay {
-                                Circle()
-                                    .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2.5)
-                            }
-                            .offset(x: -4, y: -4)
-                    }
-                }
-
-                VStack(spacing: 5) {
-                    Text(L10n.tr("window.display.title"))
-                        .font(.title2.weight(.semibold))
-
-                    Text(store.controlWindowSubtitle)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                if case .error(let errText) = store.runState {
-                    VStack(spacing: 8) {
-                        Text(errText)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .help(errText)
-                        VMErrorRecoveryButtons(store: store, openDisplayOnRetry: true)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.red.opacity(0.35), lineWidth: 1)
-                            }
-                    )
-                } else if let busyMsg = activeMaintenanceMessage {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(busyMsg)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.vertical, 6)
-                } else {
-                    actionControls
-                        .padding(.top, 4)
-                }
-
-                Spacer(minLength: 0)
+            if case .error(let errText) = store.runState {
+                errorRecoveryContent(errText: errText)
+            } else {
+                standardControlContent
             }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 16)
         }
         .frame(width: 380, height: 290)
         .opacity(isRedirectingAway ? 0 : 1)
@@ -167,6 +105,111 @@ struct ControlWindowView: View {
         }
     }
 
+    private var standardControlContent: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottomTrailing) {
+                MacmonyAppIconView(size: 84)
+
+                if let dotColor = statusDotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 14, height: 14)
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2.5)
+                        }
+                        .offset(x: -4, y: -4)
+                }
+            }
+            .padding(.top, 28)
+
+            VStack(spacing: 4) {
+                Text(L10n.tr("window.display.title"))
+                    .font(.title2.weight(.semibold))
+
+                Text(store.controlWindowSubtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.top, 12)
+
+            Spacer(minLength: 14)
+
+            if let busyMsg = activeMaintenanceMessage {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(busyMsg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.bottom, 34)
+            } else {
+                actionControls
+                    .padding(.bottom, 30)
+            }
+        }
+        .padding(.horizontal, 26)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    private func errorRecoveryContent(errText: String) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .symbolRenderingMode(.multicolor)
+                Text(L10n.tr("display.vmError.title"))
+                    .font(.headline)
+                    .lineLimit(1)
+            }
+
+            Text(errText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .help(errText)
+                .frame(maxWidth: 320)
+
+            ScrollView(.vertical) {
+                VMErrorRecoveryStack(
+                    store: store,
+                    compact: true,
+                    onRetry: {
+                        store.clearErrorDiagnostics()
+                        store.startVM()
+                        if store.runState.isActive || store.isUpgradingRuntime {
+                            store.beginWindowTransition()
+                            openWindow(id: "display", value: "primary")
+                            dismissWindow(id: "control")
+                        }
+                    },
+                    onClose: {
+                        store.clearErrorDiagnostics()
+                    },
+                    onRepairedAndStarted: {
+                        store.beginWindowTransition()
+                        openWindow(id: "display", value: "primary")
+                        dismissWindow(id: "control")
+                    }
+                )
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .padding(.top, 26)
+        .padding(.bottom, 12)
+        .padding(.horizontal, 22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
     @ViewBuilder
     private var actionControls: some View {
         if store.runState.isActive || store.isUpgradingRuntime {
@@ -175,17 +218,23 @@ struct ControlWindowView: View {
                     openWindow(id: "display", value: "primary")
                 } label: {
                     Label(L10n.tr("control.action.showDisplay"), systemImage: "macwindow")
-                        .frame(minWidth: 112)
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(minWidth: 124, minHeight: 34)
                 }
                 .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
 
-                Button(role: .destructive) {
+                Button {
                     store.stopVM()
                 } label: {
                     Label(L10n.tr("control.action.stop"), systemImage: "stop.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.red)
+                        .frame(minHeight: 34)
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
                 .controlSize(.large)
             }
         } else if store.profile.isReadyToBoot {
@@ -198,10 +247,11 @@ struct ControlWindowView: View {
                 }
             } label: {
                 Label(L10n.tr("control.action.start"), systemImage: "play.fill")
-                    .frame(minWidth: 120)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(minWidth: 184, minHeight: 46)
             }
             .buttonStyle(.glassProminent)
-            .controlSize(.large)
+            .buttonBorderShape(.capsule)
             .disabled(store.isAnyMaintenanceBusy)
         } else {
             Button {
@@ -210,82 +260,154 @@ struct ControlWindowView: View {
                 dismissWindow(id: "control")
             } label: {
                 Text(L10n.tr("control.action.setup"))
-                    .frame(minWidth: 120)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(minWidth: 184, minHeight: 46)
             }
             .buttonStyle(.glassProminent)
-            .controlSize(.large)
+            .buttonBorderShape(.capsule)
         }
     }
 }
 
-/// Reusable actionable recovery buttons shown alongside VM errors in both `ControlWindowView`
-/// and `DisplayWindowView`, wrapping cleanly when multiple recovery actions apply simultaneously.
-struct VMErrorRecoveryButtons: View {
+/// Unified macOS 27 Liquid Glass boot failure recovery stack shared between `DisplayWindowView`
+/// (full-size `260×40` capsules + `50×50` circular Retry/Close buttons) and `ControlWindowView`
+/// (compact proportions fitting the `380×290` window without clipping).
+struct VMErrorRecoveryStack: View {
     let store: MacmonyAppStore
-    let openDisplayOnRetry: Bool
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
+    let compact: Bool
+    let onRetry: () -> Void
+    let onClose: () -> Void
+    let onRepairedAndStarted: (@MainActor @Sendable () -> Void)?
+
+    private var capsuleWidth: CGFloat { compact ? 236 : 260 }
+    private var capsuleHeight: CGFloat { compact ? 32 : 40 }
+    private var capsuleSpacing: CGFloat { compact ? 7 : 10 }
+    private var circleSize: CGFloat { compact ? 42 : 50 }
+    private var circleSpacing: CGFloat { compact ? 18 : 20 }
+    private var labelFont: Font { compact ? .caption.weight(.medium) : .callout.weight(.medium) }
 
     var body: some View {
-        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
-            if openDisplayOnRetry && !store.canRetryWithMoltenVK && !store.canRepairSystemDisk && store.profile.isReadyToBoot {
-                Button {
-                    store.clearErrorDiagnostics()
-                    store.startVM()
-                    if store.runState.isActive || store.isUpgradingRuntime {
-                        store.beginWindowTransition()
-                        openWindow(id: "display", value: "primary")
-                        dismissWindow(id: "control")
+        GlassEffectContainer(spacing: compact ? 10 : 14) {
+            VStack(spacing: compact ? 12 : 20) {
+                VStack(spacing: capsuleSpacing) {
+                    if store.canRepairSystemDisk {
+                        glassCapsuleButton(
+                            title: L10n.tr("recovery.repairAndRestart"),
+                            systemImage: "wrench.and.screwdriver",
+                            tint: .orange.opacity(0.36),
+                            disabled: store.isAnyMaintenanceBusy
+                        ) {
+                            store.repairRootfsDisk(
+                                autoStartOnSuccess: true,
+                                onAutoStarted: onRepairedAndStarted
+                            )
+                        }
                     }
-                } label: {
-                    Label(L10n.tr("common.retry"), systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(store.isAnyMaintenanceBusy)
-            }
 
-            if store.canRetryWithMoltenVK {
-                Button {
-                    store.retryWithMoltenVK()
-                    if openDisplayOnRetry && (store.runState.isActive || store.isUpgradingRuntime) {
-                        store.beginWindowTransition()
-                        openWindow(id: "display", value: "primary")
-                        dismissWindow(id: "control")
+                    if store.canRetryWithMoltenVK {
+                        glassCapsuleButton(
+                            title: L10n.tr("recovery.retryMoltenVK"),
+                            systemImage: "sparkles",
+                            tint: .indigo.opacity(0.36),
+                            disabled: store.isAnyMaintenanceBusy
+                        ) {
+                            store.retryWithMoltenVK()
+                            if store.runState.isActive || store.isUpgradingRuntime {
+                                onRepairedAndStarted?()
+                            }
+                        }
                     }
-                } label: {
-                    Label(L10n.tr("recovery.retryMoltenVK"), systemImage: "arrow.clockwise")
+
+                    glassCapsuleButton(
+                        title: L10n.tr("recovery.exportDiagnostics"),
+                        systemImage: "doc.zipper",
+                        tint: .teal.opacity(0.32),
+                        disabled: store.isExportingDiagnostics
+                    ) {
+                        store.exportDiagnosticsReport()
+                    }
+
+                    glassCapsuleButton(
+                        title: L10n.tr("recovery.showBootLog"),
+                        systemImage: "doc.text.magnifyingglass",
+                        tint: nil,
+                        disabled: !store.bootSerialLogExists
+                            && !FileManager.default.fileExists(atPath: store.profile.containerDirectoryURL.path)
+                    ) {
+                        store.revealBootLogInFinder()
+                    }
+
+                    SettingsLink {
+                        HStack(spacing: 8) {
+                            Image(systemName: "gearshape")
+                                .font(compact ? .caption : .callout)
+                            Text(L10n.tr("recovery.openSettings"))
+                                .font(labelFont)
+                                .lineLimit(1)
+                        }
+                        .frame(width: capsuleWidth, height: capsuleHeight)
+                        .contentShape(Capsule())
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
 
-            if store.canRepairSystemDisk {
-                Button {
-                    store.repairRootfsDisk()
-                } label: {
-                    Label(L10n.tr("recovery.repairDisk"), systemImage: "wrench.and.screwdriver")
+                // Centered colored circular quick actions: Retry (blue) & Close (red/coral)
+                HStack(spacing: circleSpacing) {
+                    Button(action: onRetry) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: compact ? 16 : 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: circleSize, height: circleSize)
+                            .contentShape(Circle())
+                            .glassEffect(.regular.tint(.blue.opacity(0.62)).interactive(), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("common.retry"))
+                    .accessibilityLabel(L10n.tr("common.retry"))
+                    .disabled(!store.profile.isReadyToBoot || store.isAnyMaintenanceBusy)
+
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: compact ? 15 : 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: circleSize, height: circleSize)
+                            .contentShape(Circle())
+                            .glassEffect(.regular.tint(.red.opacity(0.58)).interactive(), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("common.close"))
+                    .accessibilityLabel(L10n.tr("common.close"))
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(store.isAnyMaintenanceBusy)
             }
-
-            Button {
-                store.revealBootLogInFinder()
-            } label: {
-                Label(L10n.tr("recovery.showBootLog"), systemImage: "doc.text.magnifyingglass")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!store.bootSerialLogExists && !FileManager.default.fileExists(atPath: store.profile.containerDirectoryURL.path))
-
-            SettingsLink {
-                Label(L10n.tr("recovery.settings"), systemImage: "gearshape")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
+    }
+
+    private func glassCapsuleButton(
+        title: String,
+        systemImage: String,
+        tint: Color?,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(compact ? .caption : .callout)
+                Text(title)
+                    .font(labelFont)
+                    .lineLimit(1)
+            }
+            .frame(width: capsuleWidth, height: capsuleHeight)
+            .contentShape(Capsule())
+            .glassEffect(
+                tint.map { .regular.tint($0).interactive() } ?? .regular.interactive(),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1.0)
     }
 }
 
@@ -309,52 +431,6 @@ struct HostingWindowAccessor: NSViewRepresentable {
             DispatchQueue.main.async {
                 onWindow(win)
             }
-        }
-    }
-}
-
-/// Lightweight flow layout wrapping action buttons onto subsequent rows without clipping.
-struct WrappingHStack: Layout {
-    var horizontalSpacing: CGFloat = 8
-    var verticalSpacing: CGFloat = 8
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxRowWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                maxRowWidth = max(maxRowWidth, x - horizontalSpacing)
-                x = 0
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            x += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        maxRowWidth = max(maxRowWidth, max(0, x - horizontalSpacing))
-        return CGSize(width: maxRowWidth, height: y + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
         }
     }
 }

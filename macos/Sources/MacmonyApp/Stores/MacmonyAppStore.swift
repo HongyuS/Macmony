@@ -11,6 +11,12 @@ import Metal
 import Observation
 import UniformTypeIdentifiers
 
+/// Reason for prompting the user before shutting down an active VM.
+public enum ShutdownConfirmationReason: Sendable {
+    case closeWindow
+    case quitApp
+}
+
 /// Initial scene presented on application launch so Macmony never flashes or mutates window sizes.
 public enum LaunchWindowTarget: Equatable, Sendable {
     case setup
@@ -33,6 +39,9 @@ public final class MacmonyAppStore {
             attachedMetalView?.rememberWindowState = profile.rememberWindowState
             attachedMetalView?.enableRetinaHiDPI = profile.enableRetinaHiDPI
             attachedMetalView?.enableEDR = profile.enableEDR
+            if let view = attachedMetalView {
+                OOBEBridge.configureMacEditShortcuts(on: view, enabled: profile.mapMacEditShortcuts)
+            }
             if oldValue.rememberWindowState && !profile.rememberWindowState {
                 DisplayWindowFrameStore.clear()
             }
@@ -80,6 +89,7 @@ public final class MacmonyAppStore {
     public var isTransitioningWindows: Bool = false
     public var isTerminating: Bool = false
     public var displayClosedByUser: Bool = false
+    public var hasConfirmedCurrentShutdown: Bool = false
 
     // VM lifecycle
     public var runState: VMRunState = .stopped
@@ -89,6 +99,7 @@ public final class MacmonyAppStore {
 
     // Boot phase & automatic runtime upgrade state
     public var bootPhase: OOBEVMBootPhase = .startingVM
+    public var bootWaitingPhaseEnteredAt: Date?
     public var isUpgradingRuntime: Bool = false
     public var runtimeUpgradeProgress: Double = 0.0
     public var runtimeUpgradeDetail: String = ""
@@ -98,6 +109,11 @@ public final class MacmonyAppStore {
     public var lastErrorIsGPURelated: Bool = false
     public var lastErrorIsDiskRelated: Bool = false
     public var displayMetalError: String?
+
+    // One-click diagnostics export state
+    public var isExportingDiagnostics: Bool = false
+    public var diagnosticsExportMessage: String?
+    public var diagnosticsExportError: String?
 
     // Installed HarmonyOS firmware & transactional upgrade state
     public var installedFirmware: OOBEInstalledFirmwareInfo?
@@ -123,9 +139,14 @@ public final class MacmonyAppStore {
     public var diskOperationStatus: String = ""
     public var diskSuccessMessage: String?
     public var diskOperationError: String?
+    public var diskOperationErrorIsFilesystemCheck: Bool = false
+    public var lastDiskOperationWasTrim: Bool = false
 
     // Live telemetry (published at 2 Hz only when values change)
     public var liveFPS: Double = 0.0
+    public var cpuUsagePercent: Double = 0.0
+    public var memoryFootprintBytes: UInt64 = 0
+    public var memoryUsageFraction: Double = 0.0
     public var zeroCopyFrameCount: Int = 0
     public var vsockCopyFrameCount: Int = 0
     public var gpuCommandsProcessed: UInt64 = 0
@@ -188,7 +209,10 @@ public final class MacmonyAppStore {
     @ObservationIgnored private var bootGeometry: DisplayGeometry?
     @ObservationIgnored private var vmStartTime: Date?
     @ObservationIgnored private var userRequestedStop: Bool = false
+    @ObservationIgnored private var isShowingShutdownConfirmation: Bool = false
     @ObservationIgnored private var pendingStopCompletions: [@MainActor @Sendable () -> Void] = []
+    @ObservationIgnored private let performanceSampler = OOBEBridge.makePerformanceSampler()
+    @ObservationIgnored private var telemetryTickCounter: Int = 0
     private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
     public init(profile: ContainerProfile = .resolvedDefault()) {
@@ -400,6 +424,144 @@ public final class MacmonyAppStore {
         profile.rootfsExists && !runState.isActive && !isAnyMaintenanceBusy && lastErrorIsDiskRelated
     }
 
+    public var canRepairAndRetryTrim: Bool {
+        diskOperationErrorIsFilesystemCheck
+            && lastDiskOperationWasTrim
+            && profile.rootfsExists
+            && !runState.isActive
+            && !isAnyMaintenanceBusy
+    }
+
+    /// Computes realistic, monotonically paced boot progress for `DisplayWindowView`.
+    public func currentPacedBootProgress(at date: Date = Date()) -> Double {
+        if isUpgradingRuntime {
+            return max(0.04, min(0.95, runtimeUpgradeProgress))
+        }
+        let elapsed = bootWaitingPhaseEnteredAt.map { max(0.0, date.timeIntervalSince($0)) } ?? 0.0
+        return OOBEBridge.pacedBootProgress(
+            phase: bootPhase,
+            secondsInWaitingPhase: elapsed,
+            hasReceivedFirstFrame: hasRenderedFirstFrame
+        )
+    }
+
+    /// Prompts before shutting down an active MateBook Pro VM when `confirmBeforeShutdown` is on.
+    /// Returns `true` to proceed with closing/quitting, or `false` to abort with zero interruption.
+    public func confirmShutdownIfNeeded(reason: ShutdownConfirmationReason) -> Bool {
+        guard runState.isActive else { return true }
+        guard profile.confirmBeforeShutdown else { return true }
+        if hasConfirmedCurrentShutdown { return true }
+        guard !isShowingShutdownConfirmation else { return false }
+
+        isShowingShutdownConfirmation = true
+        defer { isShowingShutdownConfirmation = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr("confirm.shutdown.title")
+        alert.informativeText = reason == .quitApp
+            ? L10n.tr("confirm.shutdown.quitMessage")
+            : L10n.tr("confirm.shutdown.closeMessage")
+        alert.addButton(withTitle: L10n.tr("confirm.shutdown.confirm"))
+        let cancelButton = alert.addButton(withTitle: L10n.tr("common.cancel"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = L10n.tr("confirm.shutdown.dontAskAgain")
+        if let appIcon = NSApplication.shared.applicationIconImage, appIcon.isValid {
+            alert.icon = appIcon
+        }
+
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            if alert.suppressionButton?.state == .on {
+                profile.confirmBeforeShutdown = false
+            }
+            hasConfirmedCurrentShutdown = true
+            return true
+        }
+        return false
+    }
+
+    /// Opens an `NSSavePanel` and exports a PII-sanitized diagnostics `.zip` off-main-thread,
+    /// revealing the resulting archive in Finder on completion.
+    public func exportDiagnosticsReport() {
+        guard !isExportingDiagnostics else { return }
+        let panel = NSSavePanel()
+        panel.title = L10n.tr("diagnostics.panel.title")
+        panel.nameFieldStringValue = OOBEBridge.defaultDiagnosticsFilename()
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+
+        isExportingDiagnostics = true
+        diagnosticsExportMessage = nil
+        diagnosticsExportError = nil
+
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
+        let lastError: String?
+        if let metalErr = displayMetalError {
+            lastError = metalErr
+        } else if case .error(let errText) = runState {
+            lastError = errText
+        } else if let diskErr = diskOperationError {
+            lastError = diskErr
+        } else if let fwErr = firmwareUpdateError {
+            lastError = fwErr
+        } else {
+            lastError = nil
+        }
+
+        let profileSummary: [String: String] = [
+            "containerName": profile.name,
+            "cpuCount": "\(profile.cpuCount)",
+            "memoryMB": "\(profile.memoryMB)",
+            "hardwareGPU": profile.enableHardwareGPU ? "true" : "false",
+            "vulkanBackend": profile.vulkanBackend.rawValue,
+            "gpuSharedMemoryMB": "\(profile.gpuSharedMemoryMB)",
+            "videoToolbox": profile.enableVideoToolbox ? "true" : "false",
+            "resolution": "\(profile.width)x\(profile.height)",
+            "effectiveBootResolution": "\(profile.effectiveBootWidth)x\(profile.effectiveBootHeight)",
+            "retinaHiDPI": profile.enableRetinaHiDPI ? "true" : "false",
+            "dpi": "\(profile.effectiveDPI)",
+            "refreshHz": "\(profile.refreshHz)",
+            "edrEnabled": profile.enableEDR ? "true" : "false",
+            "networkMode": profile.networkMode.rawValue,
+            "audio": profile.enableAudio ? "true" : "false",
+            "clipboard": profile.enableClipboard ? "true" : "false",
+            "sideload": profile.enableSideload ? "true" : "false",
+            "dataDirectory": profile.resolvedDataDirectoryURL.path,
+            "containerDirectory": profile.containerDirectoryURL.path,
+        ]
+
+        let input = OOBEDiagnosticsExportInput(
+            appVersion: appVersion,
+            containerDirectoryURL: profile.containerDirectoryURL,
+            dataDirectoryURL: profile.resolvedDataDirectoryURL,
+            rootfsDiskURL: profile.rootfsDiskPath.isEmpty ? nil : URL(fileURLWithPath: profile.rootfsDiskPath),
+            serialLogURL: bootSerialLogExists ? bootSerialLogURL : nil,
+            profileSummary: profileSummary,
+            runtimeManifest: OOBEBridge.discoverBundledRuntime()?.manifest,
+            installedFirmware: installedFirmware,
+            lastError: lastError,
+            runStateLabel: runState.label
+        )
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try OOBEBridge.exportDiagnostics(input: input, to: destinationURL) }
+            }.value
+            self.isExportingDiagnostics = false
+            switch result {
+            case .success(let savedURL):
+                self.diagnosticsExportMessage = L10n.fmt("diagnostics.export.succeeded", savedURL.lastPathComponent)
+                NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+            case .failure(let error):
+                self.diagnosticsExportError = L10n.fmt("diagnostics.export.failed", error.localizedDescription)
+            }
+        }
+    }
+
     public func revealBootLogInFinder() {
         let logURL = bootSerialLogURL
         if FileManager.default.fileExists(atPath: logURL.path) {
@@ -457,6 +619,36 @@ public final class MacmonyAppStore {
 
     public var isLocationAuthorized: Bool {
         HostLocationMonitor.isAuthorizedStatus(locationAuthStatus)
+    }
+
+    public var consumerNetworkSummary: String {
+        guard profile.networkMode == .nat else {
+            return L10n.tr("network.summary.offline")
+        }
+        guard profile.syncNetwork else {
+            return L10n.tr("status.network.sharedConnected")
+        }
+        let snap = currentNetworkSnapshot
+        guard snap.connected != 0 else {
+            return L10n.tr("network.summary.offline")
+        }
+        switch snap.kind {
+        case .wifi:
+            if snap.hasRealSSID {
+                return snap.speed > 0
+                    ? L10n.fmt("status.network.wifiNamedSpeed", snap.ssid, snap.speed)
+                    : snap.ssid
+            }
+            return snap.speed > 0
+                ? L10n.fmt("status.network.wifiGenericSpeed", snap.speed)
+                : L10n.tr("status.network.wifiGeneric")
+        case .ethernet:
+            return snap.speed > 0
+                ? L10n.fmt("network.summary.ethernet", max(100, snap.speed))
+                : L10n.tr("status.network.ethernetGeneric")
+        case .offline:
+            return L10n.tr("network.summary.offline")
+        }
     }
 
     public var networkStatusSummary: String {
@@ -934,6 +1126,8 @@ public final class MacmonyAppStore {
         let runtimeBundle = OOBEBridge.discoverBundledRuntime()
         diskOperationInProgress = true
         diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = true
         diskSuccessMessage = nil
         diskOperationStatus = L10n.tr("store.disk.stage.trimming")
 
@@ -951,6 +1145,7 @@ public final class MacmonyAppStore {
                 self.diskUsage = result.updatedUsage
                 self.diskOperationInProgress = false
                 self.diskOperationStatus = ""
+                self.diskOperationErrorIsFilesystemCheck = false
                 if result.reclaimedBytes >= 1_000_000 {
                     self.diskSuccessMessage = L10n.fmt(
                         "store.disk.trimReclaimed",
@@ -964,6 +1159,64 @@ public final class MacmonyAppStore {
                 self.diskOperationInProgress = false
                 self.diskOperationStatus = ""
                 self.diskOperationError = OOBEBridge.localizedDiskError(error)
+                self.diskOperationErrorIsFilesystemCheck = OOBEBridge.isFilesystemCheckFailure(error)
+            }
+        }
+    }
+
+    /// Self-healing recovery: runs offline ext4 disk repair and immediately retries space reclamation.
+    public func repairAndRetryReclaimSpace() {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        guard profile.rootfsExists else { return }
+        let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        let runtimeBundle = OOBEBridge.discoverBundledRuntime()
+        diskOperationInProgress = true
+        diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = true
+        diskSuccessMessage = nil
+        diskOperationStatus = OOBEDiskProgressStage.repairing.localizedDescription
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let repaired = try await OOBEBridge.repairDisk(
+                    diskURL: diskURL,
+                    runtimeBundle: runtimeBundle
+                ) { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.diskOperationStatus = stage.localizedDescription
+                    }
+                }
+                self.diskUsage = repaired
+                self.diskOperationStatus = L10n.tr("store.disk.stage.trimming")
+
+                let result = try await OOBEBridge.reclaimUnusedSpace(
+                    diskURL: diskURL,
+                    runtimeBundle: runtimeBundle
+                ) { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.diskOperationStatus = stage.localizedDescription
+                    }
+                }
+                self.diskUsage = result.updatedUsage
+                self.diskOperationInProgress = false
+                self.diskOperationStatus = ""
+                self.diskOperationErrorIsFilesystemCheck = false
+                if result.reclaimedBytes >= 1_000_000 {
+                    self.diskSuccessMessage = L10n.fmt(
+                        "store.disk.repairAndTrimReclaimed",
+                        OOBEFormatters.byteCount(result.reclaimedBytes)
+                    )
+                } else {
+                    self.diskSuccessMessage = L10n.tr("store.disk.repairAndTrimCompact")
+                }
+                self.lastStatusMessage = self.diskSuccessMessage ?? L10n.tr("store.status.ready")
+            } catch {
+                self.diskOperationInProgress = false
+                self.diskOperationStatus = ""
+                self.diskOperationError = OOBEBridge.localizedDiskError(error)
+                self.diskOperationErrorIsFilesystemCheck = OOBEBridge.isFilesystemCheckFailure(error)
             }
         }
     }
@@ -974,6 +1227,8 @@ public final class MacmonyAppStore {
         let runtimeBundle = OOBEBridge.discoverBundledRuntime()
         diskOperationInProgress = true
         diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = false
         diskSuccessMessage = nil
         diskOperationStatus = L10n.fmt("store.disk.preparingExpand", targetGB)
 
@@ -1002,13 +1257,18 @@ public final class MacmonyAppStore {
         }
     }
 
-    public func repairRootfsDisk() {
+    public func repairRootfsDisk(
+        autoStartOnSuccess: Bool = false,
+        onAutoStarted: (@MainActor @Sendable () -> Void)? = nil
+    ) {
         guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
         guard profile.rootfsExists else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let runtimeBundle = OOBEBridge.discoverBundledRuntime()
         diskOperationInProgress = true
         diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = false
         diskSuccessMessage = nil
         diskOperationStatus = OOBEDiskProgressStage.repairing.localizedDescription
 
@@ -1033,6 +1293,13 @@ public final class MacmonyAppStore {
                 if case .error = self.runState {
                     self.runState = .stopped
                 }
+                if autoStartOnSuccess {
+                    self.clearErrorDiagnostics()
+                    self.startVM()
+                    if self.runState.isActive || self.isUpgradingRuntime {
+                        onAutoStarted?()
+                    }
+                }
             } catch {
                 self.diskOperationInProgress = false
                 self.diskOperationStatus = ""
@@ -1047,6 +1314,8 @@ public final class MacmonyAppStore {
         let saveURL = profile.saveStatePath.isEmpty ? nil : URL(fileURLWithPath: profile.saveStatePath)
         diskOperationInProgress = true
         diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = false
         diskSuccessMessage = nil
         diskOperationStatus = OOBEDiskProgressStage.cloningFactory.localizedDescription
 
@@ -1082,6 +1351,8 @@ public final class MacmonyAppStore {
         let baseURL = DiskImageManager.factoryBaseURL(for: rootfsURL)
 
         diskOperationError = nil
+        diskOperationErrorIsFilesystemCheck = false
+        lastDiskOperationWasTrim = false
         diskSuccessMessage = nil
 
         do {
@@ -1134,6 +1405,14 @@ public final class MacmonyAppStore {
         view.rememberWindowState = profile.rememberWindowState
         view.enableRetinaHiDPI = profile.enableRetinaHiDPI
         view.enableEDR = profile.enableEDR
+        OOBEBridge.configureMacEditShortcuts(on: view, enabled: profile.mapMacEditShortcuts)
+        OOBEBridge.attachWindowCloseGuard(to: view) { [weak self] in
+            guard let self else { return true }
+            if self.isTerminating || self.isRebooting || self.isTransitioningWindows {
+                return true
+            }
+            return self.confirmShutdownIfNeeded(reason: .closeWindow)
+        }
 
         let bridge = inputBridge
         view.onInputPackets = { packets in
@@ -1349,10 +1628,17 @@ public final class MacmonyAppStore {
 
         runState = .starting
         bootPhase = .startingVM
+        bootWaitingPhaseEnteredAt = nil
+        hasConfirmedCurrentShutdown = false
         vmStartTime = Date()
         userRequestedStop = false
         lastStatusMessage = L10n.tr("store.status.starting")
         displayBridge.resetCounters(width: bootW, height: bootH)
+        performanceSampler.reset()
+        telemetryTickCounter = 0
+        cpuUsagePercent = 0.0
+        memoryFootprintBytes = 0
+        memoryUsageFraction = 0.0
         zeroCopyFrameCount = 0
         vsockCopyFrameCount = 0
         videoFramesDecoded = 0
@@ -1469,6 +1755,9 @@ public final class MacmonyAppStore {
                     if newPhase > self.bootPhase {
                         self.bootPhase = newPhase
                     }
+                    if newPhase >= .startingDisplay && self.bootWaitingPhaseEnteredAt == nil {
+                        self.bootWaitingPhaseEnteredAt = Date()
+                    }
                 }
             }
 
@@ -1488,6 +1777,9 @@ public final class MacmonyAppStore {
                     }
                     if self.bootPhase < .waitingFirstFrame {
                         self.bootPhase = .waitingFirstFrame
+                    }
+                    if self.bootWaitingPhaseEnteredAt == nil {
+                        self.bootWaitingPhaseEnteredAt = Date()
                     }
                 }
             }
@@ -1833,6 +2125,17 @@ public final class MacmonyAppStore {
         _ = vm?.sendDisplayResize(effective)
     }
 
+    /// Samples live CPU & memory performance immediately (e.g., when opening the status popover).
+    public func refreshLivePerformanceNow() {
+        let perf = performanceSampler.sample(
+            allocatedMemoryBytes: UInt64(max(1, profile.memoryMB)) * 1024 * 1024,
+            vcpuCount: max(1, profile.cpuCount)
+        )
+        cpuUsagePercent = perf.cpuUsagePercent
+        memoryFootprintBytes = perf.memoryFootprintBytes
+        memoryUsageFraction = perf.memoryFraction
+    }
+
     private func startTelemetryTimer() {
         telemetryTimer?.invalidate()
         telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -1858,6 +2161,23 @@ public final class MacmonyAppStore {
         if gpuCommandsProcessed != cmds { gpuCommandsProcessed = cmds }
         let vFrames = vm?.videoDecoderStats.framesDecoded ?? 0
         if videoFramesDecoded != vFrames { videoFramesDecoded = vFrames }
+
+        telemetryTickCounter += 1
+        if telemetryTickCounter == 1 || telemetryTickCounter % 2 == 0 {
+            let perf = performanceSampler.sample(
+                allocatedMemoryBytes: UInt64(max(1, profile.memoryMB)) * 1024 * 1024,
+                vcpuCount: max(1, profile.cpuCount)
+            )
+            if abs(cpuUsagePercent - perf.cpuUsagePercent) >= 0.5 || (cpuUsagePercent == 0 && perf.cpuUsagePercent > 0) {
+                cpuUsagePercent = perf.cpuUsagePercent
+            }
+            if memoryFootprintBytes != perf.memoryFootprintBytes {
+                memoryFootprintBytes = perf.memoryFootprintBytes
+            }
+            if abs(memoryUsageFraction - perf.memoryFraction) >= 0.005 {
+                memoryUsageFraction = perf.memoryFraction
+            }
+        }
     }
 
     private func handleVMStopped(_ reason: VMStopReason) {
@@ -1939,7 +2259,14 @@ public final class MacmonyAppStore {
         virglBackend?.shutdown()
         virglBackend = nil
         bootGeometry = nil
+        bootWaitingPhaseEnteredAt = nil
+        hasConfirmedCurrentShutdown = false
         displayBridge.clearPendingMedia()
+        performanceSampler.reset()
+        telemetryTickCounter = 0
+        cpuUsagePercent = 0.0
+        memoryFootprintBytes = 0
+        memoryUsageFraction = 0.0
         inputConnected = false
         clipboardConnected = false
         sideloadConnected = false

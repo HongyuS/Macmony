@@ -1,14 +1,16 @@
+import AppKit
 import AVFoundation
 import CoreLocation
 import MacmonyVMM
 import SwiftUI
 import Virtualization
 
-/// Native macOS 27 sidebar-split Settings scene (`⌘,`) with four airy panes:
-/// General, Display, Devices & Sharing, and System & Storage.
+/// Native macOS 27 System Settings scene (`⌘,`) built with `NavigationSplitView` floating
+/// Liquid Glass sidebar chrome, hidden window titlebar text (`"Macmony Settings"` removed),
+/// clean pane title alignment, airy grouped-form typography, and uniform bordered controls.
 struct ContainerSettingsView: View {
     @Bindable var store: MacmonyAppStore
-    @State private var selectedPane: SettingsPane? = .general
+    @State private var selectedPane: SettingsPane = .general
     @State private var showAdvancedOptions = false
     @State private var showingExpandPopover = false
     @State private var selectedExpandGB: Int = 64
@@ -53,7 +55,7 @@ struct ContainerSettingsView: View {
     }
 
     private var activePane: SettingsPane {
-        selectedPane ?? .general
+        selectedPane
     }
 
     private var hostCPUCount: Int {
@@ -88,51 +90,54 @@ struct ContainerSettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             List(SettingsPane.allCases, selection: $selectedPane) { pane in
-                HStack(spacing: 9) {
+                HStack(spacing: 10) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(pane.badgeColor.gradient)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 22)
                         Image(systemName: pane.symbolName)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
                     }
                     Text(pane.title)
+                        .font(.body)
                         .lineLimit(1)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
                 .tag(pane)
             }
             .listStyle(.sidebar)
-            .frame(width: 212)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 0) {
-                Text(activePane.title)
-                    .font(.title2.weight(.semibold))
-                    .padding(.horizontal, 22)
-                    .padding(.top, 14)
-                    .padding(.bottom, 4)
-
-                Group {
-                    switch activePane {
-                    case .general:
-                        generalPane
-                    case .display:
-                        displayPane
-                    case .devicesSharing:
-                        devicesSharingPane
-                    case .systemStorage:
-                        systemStoragePane
-                    }
+            .navigationSplitViewColumnWidth(min: 215, ideal: 215, max: 215)
+        } detail: {
+            Group {
+                switch activePane {
+                case .general:
+                    generalPane
+                case .display:
+                    displayPane
+                case .devicesSharing:
+                    devicesSharingPane
+                case .systemStorage:
+                    systemStoragePane
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Text(activePane.title)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.leading, 4)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
         }
+        .navigationSplitViewStyle(.balanced)
+        .toolbar(removing: .title)
+        .toolbar(removing: .sidebarToggle)
+        .background(SettingsWindowConfigurator())
         .confirmationDialog(
             L10n.tr("settings.storage.resetDialog.title"),
             isPresented: $showingResetConfirmation,
@@ -202,6 +207,11 @@ struct ContainerSettingsView: View {
         }
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
+    }
+
     @ViewBuilder
     private var activeVMRestartBanner: some View {
         if store.runState.isActive {
@@ -214,6 +224,7 @@ struct ContainerSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.vertical, 2)
             }
         }
     }
@@ -238,13 +249,30 @@ struct ContainerSettingsView: View {
         Form {
             activeVMRestartBanner
 
-            Section(L10n.tr("settings.general.section.startup")) {
+            Section {
                 Toggle(L10n.tr("settings.general.autoStart"), isOn: $store.profile.autoStartOnLaunch)
+                    .padding(.vertical, 2)
+
                 Toggle(L10n.tr("settings.display.rememberWindowState"), isOn: $store.profile.rememberWindowState)
+                    .padding(.vertical, 2)
+
+                toggleRow(
+                    title: L10n.tr("settings.general.confirmShutdown"),
+                    subtitle: L10n.tr("settings.general.confirmShutdown.caption"),
+                    isOn: $store.profile.confirmBeforeShutdown
+                )
+
+                toggleRow(
+                    title: L10n.tr("settings.general.mapMacEditShortcuts"),
+                    subtitle: L10n.tr("settings.general.mapMacEditShortcuts.caption"),
+                    isOn: $store.profile.mapMacEditShortcuts
+                )
+            } header: {
+                sectionHeader(L10n.tr("settings.general.section.startup"))
             }
 
             Section {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(L10n.tr("settings.general.cpuLabel"))
                         Spacer()
@@ -259,8 +287,9 @@ struct ContainerSettingsView: View {
                     )
                     .disabled(store.runState.isActive)
                 }
+                .padding(.vertical, 3)
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(L10n.tr("settings.general.memoryLabel"))
                         Spacer()
@@ -275,8 +304,9 @@ struct ContainerSettingsView: View {
                     )
                     .disabled(store.runState.isActive)
                 }
+                .padding(.vertical, 3)
             } header: {
-                Text(L10n.tr("settings.general.section.compute"))
+                sectionHeader(L10n.tr("settings.general.section.compute"))
             } footer: {
                 if store.runState.isActive {
                     Text(L10n.tr("settings.general.computeDisabledFooter"))
@@ -285,18 +315,22 @@ struct ContainerSettingsView: View {
                 }
             }
 
-            Section(L10n.tr("settings.general.section.network")) {
+            Section {
                 Picker(L10n.tr("settings.general.networkMode"), selection: $store.profile.networkMode) {
                     ForEach(NetworkMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
+                .padding(.vertical, 2)
+            } header: {
+                sectionHeader(L10n.tr("settings.general.section.network"))
             }
 
             Section {
                 DisclosureGroup(L10n.tr("settings.general.advanced.title"), isExpanded: $showAdvancedOptions) {
                     Toggle(L10n.tr("settings.general.advanced.virtioGPU"), isOn: $store.profile.enableHardwareGPU)
                         .disabled(store.runState.isActive)
+                        .padding(.vertical, 2)
 
                     Picker(L10n.tr("settings.general.advanced.vulkanBackend"), selection: $store.profile.vulkanBackend) {
                         ForEach(VulkanBackendChoice.allCases) { choice in
@@ -304,6 +338,7 @@ struct ContainerSettingsView: View {
                         }
                     }
                     .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+                    .padding(.vertical, 2)
 
                     Picker(L10n.tr("settings.general.advanced.gpuShm"), selection: $store.profile.gpuSharedMemoryMB) {
                         Text(L10n.tr("settings.general.advanced.gpuShm.512m")).tag(512)
@@ -312,12 +347,15 @@ struct ContainerSettingsView: View {
                         Text(L10n.tr("settings.general.advanced.gpuShm.4g")).tag(4096)
                     }
                     .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+                    .padding(.vertical, 2)
 
                     Toggle(L10n.tr("settings.general.advanced.videoToolbox"), isOn: $store.profile.enableVideoToolbox)
                         .disabled(store.runState.isActive)
+                        .padding(.vertical, 2)
 
                     Toggle(L10n.tr("settings.general.advanced.vkValidation"), isOn: $store.profile.enableVulkanValidation)
                         .disabled(store.runState.isActive || !store.profile.enableHardwareGPU)
+                        .padding(.vertical, 2)
 
                     LabeledContent(L10n.tr("settings.general.advanced.macAddress")) {
                         HStack(spacing: 8) {
@@ -334,9 +372,12 @@ struct ContainerSettingsView: View {
                             Button(L10n.tr("settings.general.advanced.randomize")) {
                                 store.randomizeMACAddress()
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
                             .disabled(store.runState.isActive || store.profile.networkMode == .disabled)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -356,9 +397,11 @@ struct ContainerSettingsView: View {
                     }
                 }
                 .disabled(store.runState.isActive)
+                .padding(.vertical, 2)
 
                 Toggle(L10n.tr("settings.display.retinaHiDPI"), isOn: $store.profile.enableRetinaHiDPI)
                     .disabled(store.runState.isActive)
+                    .padding(.vertical, 2)
 
                 Picker(L10n.tr("settings.display.dpiScaling"), selection: $store.profile.dpiScaleMode) {
                     ForEach(DPIScaleMode.allCases) { mode in
@@ -366,22 +409,27 @@ struct ContainerSettingsView: View {
                     }
                 }
                 .disabled(store.runState.isActive)
+                .padding(.vertical, 2)
             } header: {
-                Text(L10n.tr("settings.display.section.resolution"))
+                sectionHeader(L10n.tr("settings.display.section.resolution"))
             } footer: {
                 Text(L10n.tr("settings.display.autoAdaptFooter"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section(L10n.tr("settings.display.section.refresh")) {
+            Section {
                 Picker(L10n.tr("settings.display.refreshRate"), selection: $store.profile.refreshHz) {
                     Text(L10n.tr("settings.display.refreshRate.60")).tag(60)
                     Text(L10n.tr("settings.display.refreshRate.120")).tag(120)
                 }
                 .disabled(store.runState.isActive)
+                .padding(.vertical, 2)
 
                 Toggle(L10n.tr("settings.display.edr"), isOn: $store.profile.enableEDR)
+                    .padding(.vertical, 2)
+            } header: {
+                sectionHeader(L10n.tr("settings.display.section.refresh"))
             }
         }
         .formStyle(.grouped)
@@ -394,8 +442,8 @@ struct ContainerSettingsView: View {
             activeVMRestartBanner
 
             // Shared Folder
-            Section(L10n.tr("settings.storage.section.sharedFolder")) {
-                VStack(alignment: .leading, spacing: 8) {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
                     LabeledContent(L10n.tr("settings.storage.sharedFolder")) {
                         Text(store.profile.sharedFolderPath.isEmpty
                              ? L10n.tr("settings.storage.none")
@@ -410,6 +458,7 @@ struct ContainerSettingsView: View {
                         Button(L10n.tr("settings.storage.openInFinder")) {
                             store.openSharedFolderInFinder()
                         }
+                        .buttonStyle(.bordered)
                         .disabled(store.profile.sharedFolderPath.isEmpty)
 
                         Button(L10n.tr("settings.storage.changeEllipsis")) {
@@ -420,26 +469,32 @@ struct ContainerSettingsView: View {
                                 store.profile.sharedFolderPath = chosen
                             }
                         }
+                        .buttonStyle(.bordered)
                         .disabled(store.runState.isActive)
 
                         if !store.profile.sharedFolderPath.isEmpty {
                             Button(L10n.tr("settings.storage.clear")) {
                                 store.profile.sharedFolderPath = ""
                             }
+                            .buttonStyle(.bordered)
                             .disabled(store.runState.isActive)
                         }
 
                         Spacer()
                     }
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
+                .padding(.vertical, 3)
 
                 Toggle(L10n.tr("settings.storage.mountReadOnly"), isOn: $store.profile.sharedFolderReadOnly)
                     .disabled(store.runState.isActive || store.profile.sharedFolderPath.isEmpty)
+                    .padding(.vertical, 2)
+            } header: {
+                sectionHeader(L10n.tr("settings.storage.section.sharedFolder"))
             }
 
-            // Peripherals & Integration (concise labels + inline 1-line captions)
-            Section(L10n.tr("settings.devices.section.peripherals")) {
+            // Peripherals & Integration
+            Section {
                 toggleRow(
                     title: L10n.tr("settings.devices.clipboard"),
                     subtitle: L10n.tr("settings.devices.clipboard.caption"),
@@ -468,6 +523,7 @@ struct ContainerSettingsView: View {
                             onOpenSettings: { store.openMicrophonePrivacySettings() }
                         )
                     }
+                    .padding(.vertical, 2)
                 }
 
                 toggleRow(
@@ -483,6 +539,7 @@ struct ContainerSettingsView: View {
                             onOpenSettings: { store.openCameraPrivacySettings() }
                         )
                     }
+                    .padding(.vertical, 2)
                 }
 
                 toggleRow(
@@ -491,10 +548,12 @@ struct ContainerSettingsView: View {
                     isOn: $store.profile.enableSideload
                 )
                 .disabled(store.runState.isActive)
+            } header: {
+                sectionHeader(L10n.tr("settings.devices.section.peripherals"))
             }
 
             // System Sync
-            Section(L10n.tr("settings.devices.section.systemSync")) {
+            Section {
                 toggleRow(
                     title: L10n.tr("settings.devices.syncBattery"),
                     subtitle: L10n.tr("settings.devices.syncBattery.caption"),
@@ -514,6 +573,7 @@ struct ContainerSettingsView: View {
                             .lineLimit(2)
                             .multilineTextAlignment(.trailing)
                     }
+                    .padding(.vertical, 2)
                 }
 
                 toggleRow(
@@ -532,17 +592,22 @@ struct ContainerSettingsView: View {
                     LabeledContent(L10n.tr("settings.devices.locationPermission")) {
                         locationPermissionControl
                     }
+                    .padding(.vertical, 2)
                 }
+            } header: {
+                sectionHeader(L10n.tr("settings.devices.section.systemSync"))
             }
 
             // USB Accessories
             Section {
                 if store.usbPassthroughEntitled {
                     Toggle(L10n.tr("settings.devices.usb.autoAttach"), isOn: $store.profile.autoAttachUSB)
+                        .padding(.vertical, 2)
 
                     if store.usbAccessories.isEmpty {
                         Text(L10n.tr("settings.devices.usb.noDevices"))
                             .foregroundStyle(.secondary)
+                            .padding(.vertical, 2)
                     } else {
                         ForEach(store.usbAccessories) { item in
                             LabeledContent {
@@ -559,16 +624,19 @@ struct ContainerSettingsView: View {
                                     ) {
                                         store.toggleUSBAccessoryAttachment(item)
                                     }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.regular)
                                     .disabled(store.runState != .running || store.usbBusyAccessoryIDs.contains(item.id))
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text(item.displayTitle)
                                     Text(item.vendorName.isEmpty ? item.formattedID : "\(item.vendorName) · \(item.formattedID)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            .padding(.vertical, 3)
                         }
                     }
                     if let usbErr = store.usbPassthroughError {
@@ -581,9 +649,10 @@ struct ContainerSettingsView: View {
                         Text(L10n.tr("settings.devices.usb.notAvailable"))
                             .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 2)
                 }
             } header: {
-                Text(L10n.tr("settings.devices.section.usb"))
+                sectionHeader(L10n.tr("settings.devices.section.usb"))
             } footer: {
                 Text(
                     store.usbPassthroughEntitled
@@ -602,13 +671,15 @@ struct ContainerSettingsView: View {
 
     private func toggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(.vertical, 3)
     }
 
     // MARK: - 4. System & Storage Pane
@@ -618,11 +689,12 @@ struct ContainerSettingsView: View {
             activeVMRestartBanner
 
             // Section 1: System Update
-            Section(L10n.tr("settings.system.section.update")) {
+            Section {
                 LabeledContent(L10n.tr("settings.system.currentVersion")) {
                     Text(store.installedFirmwareDetailLabel)
                         .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 2)
 
                 HStack(spacing: 8) {
                     Button {
@@ -637,18 +709,22 @@ struct ContainerSettingsView: View {
                             Text(L10n.tr("settings.system.checkUpdates"))
                         }
                     }
+                    .buttonStyle(.bordered)
                     .disabled(store.isCheckingFirmwareUpdates || store.isUpgradingFirmware || !store.profile.rootfsExists)
 
                     Button(L10n.tr("settings.system.updateFromLocal")) {
                         store.chooseLocalFirmwareForUpgrade()
                     }
+                    .buttonStyle(.bordered)
                     .disabled(maintenanceDisabled || !store.profile.rootfsExists)
 
                     Spacer()
                 }
+                .controlSize(.regular)
+                .padding(.vertical, 2)
 
                 if store.isUpgradingFirmware {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text(store.firmwareUpgradeStatus)
                                 .font(.caption)
@@ -658,15 +734,17 @@ struct ContainerSettingsView: View {
                             Button(L10n.tr("common.cancel")) {
                                 store.cancelFirmwareUpgrade()
                             }
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                         ProgressView(value: store.firmwareUpgradeProgress, total: 1.0)
                             .progressViewStyle(.linear)
                     }
+                    .padding(.vertical, 2)
                 } else if case .updateAvailable(_, let entry) = store.firmwareUpdateCheckResult {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text(L10n.fmt("settings.system.updateAvailable.title", entry.version))
                                     .font(.callout.weight(.semibold))
                                 Text(
@@ -684,7 +762,7 @@ struct ContainerSettingsView: View {
                                 pendingOnlineUpgradeEntry = entry
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                             .disabled(maintenanceDisabled)
                         }
                         if let notes = entry.releaseNotes, !notes.isEmpty {
@@ -694,7 +772,7 @@ struct ContainerSettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .padding(10)
+                    .padding(12)
                     .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 } else if let okMsg = store.firmwareUpgradeSuccessMessage {
                     Label(okMsg, systemImage: "checkmark.circle.fill")
@@ -712,11 +790,13 @@ struct ContainerSettingsView: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            } header: {
+                sectionHeader(L10n.tr("settings.system.section.update"))
             }
 
-            // Section 2: Storage & Data (Opaque — zero button soup, zero internal file pickers)
+            // Section 2: Storage & Data
             Section {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     LabeledContent(L10n.tr("settings.storage.dataLocation")) {
                         Text(abbreviatePath(store.profile.resolvedDataDirectoryURL.path))
                             .foregroundStyle(.secondary)
@@ -729,6 +809,7 @@ struct ContainerSettingsView: View {
                         Button(L10n.tr("settings.storage.showInFinder")) {
                             store.revealDataDirectoryInFinder()
                         }
+                        .buttonStyle(.bordered)
 
                         Menu(L10n.tr("settings.storage.locationMenu")) {
                             Button(L10n.tr("settings.storage.moveLocation")) {
@@ -738,15 +819,17 @@ struct ContainerSettingsView: View {
                                 _ = store.chooseExistingDataDirectory()
                             }
                         }
+                        .menuStyle(.button)
+                        .buttonStyle(.bordered)
                         .fixedSize()
                         .disabled(maintenanceDisabled)
 
                         Spacer()
                     }
-                    .controlSize(.small)
+                    .controlSize(.regular)
 
                     if store.isMigratingData, let prog = store.dataMigrationProgress {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(OOBEBridge.localizedMigrationPhase(prog.phase))
                                     .font(.caption)
@@ -760,7 +843,8 @@ struct ContainerSettingsView: View {
                                 Button(L10n.tr("common.cancel")) {
                                     store.cancelDataMigration()
                                 }
-                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                             ProgressView(value: prog.fractionCompleted, total: 1.0)
                                 .progressViewStyle(.linear)
@@ -776,8 +860,9 @@ struct ContainerSettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.vertical, 3)
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     LabeledContent(L10n.tr("settings.storage.systemDisk")) {
                         Text(formattedDiskSummary)
                             .foregroundStyle(.secondary)
@@ -787,6 +872,7 @@ struct ContainerSettingsView: View {
                         Button(L10n.tr("settings.storage.reclaimSpace")) {
                             store.reclaimUnusedDiskSpace()
                         }
+                        .buttonStyle(.bordered)
                         .disabled(maintenanceDisabled || !store.profile.rootfsExists)
 
                         Button(L10n.tr("settings.storage.expandEllipsis")) {
@@ -797,6 +883,7 @@ struct ContainerSettingsView: View {
                             selectedExpandGB = available.first ?? 512
                             showingExpandPopover = true
                         }
+                        .buttonStyle(.bordered)
                         .disabled(
                             maintenanceDisabled
                                 || !store.profile.rootfsExists
@@ -808,7 +895,7 @@ struct ContainerSettingsView: View {
 
                         Spacer()
                     }
-                    .controlSize(.small)
+                    .controlSize(.regular)
 
                     if store.diskOperationInProgress {
                         HStack(spacing: 8) {
@@ -822,14 +909,26 @@ struct ContainerSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.green)
                     } else if let err = store.diskOperationError {
-                        Label(err, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .top, spacing: 10) {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if store.canRepairAndRetryTrim {
+                                Button(L10n.tr("settings.storage.repairAndRetry")) {
+                                    store.repairAndRetryReclaimSpace()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                        }
                     }
                 }
+                .padding(.vertical, 3)
             } header: {
-                Text(L10n.tr("settings.storage.section.dataAndDisk"))
+                sectionHeader(L10n.tr("settings.storage.section.dataAndDisk"))
             } footer: {
                 if store.runState.isActive {
                     Text(L10n.tr("settings.storage.disabledWhileRunningFooter"))
@@ -838,56 +937,108 @@ struct ContainerSettingsView: View {
                 }
             }
 
-            // Section 3: Reset & Recovery (isolated so destructive actions are never misclicked)
-            if store.profile.rootfsExists {
-                Section(L10n.tr("settings.storage.section.recovery")) {
+            // Section 3: Maintenance, Diagnostics & Reset
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent {
+                        Button {
+                            store.exportDiagnosticsReport()
+                        } label: {
+                            if store.isExportingDiagnostics {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(L10n.tr("diagnostics.export.progressShort"))
+                                }
+                            } else {
+                                Text(L10n.tr("settings.storage.exportDiagnostics"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .disabled(store.isExportingDiagnostics)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.tr("settings.storage.diagnosticsRow.title"))
+                            Text(L10n.tr("settings.storage.diagnosticsRow.caption"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let diagOK = store.diagnosticsExportMessage {
+                        Label(diagOK, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else if let diagErr = store.diagnosticsExportError {
+                        Label(diagErr, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.vertical, 3)
+
+                if store.profile.rootfsExists {
                     LabeledContent {
                         Button(L10n.tr("settings.storage.repairDisk")) {
                             store.repairRootfsDisk()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
                         .disabled(maintenanceDisabled)
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(L10n.tr("settings.storage.repairRow.title"))
                             Text(L10n.tr("settings.storage.repairRow.caption"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 3)
 
                     if store.hasFactoryBaseImage {
                         LabeledContent {
-                            Button(L10n.tr("settings.storage.resetEllipsis"), role: .destructive) {
+                            Button {
                                 showingResetConfirmation = true
+                            } label: {
+                                Text(L10n.tr("settings.storage.resetEllipsis"))
+                                    .foregroundStyle(maintenanceDisabled ? Color.secondary : Color.red)
                             }
-                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
                             .disabled(maintenanceDisabled)
                         } label: {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text(L10n.tr("settings.storage.resetRow.title"))
                                 Text(L10n.tr("settings.storage.resetRow.caption"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .padding(.vertical, 3)
                     }
 
                     LabeledContent {
-                        Button(L10n.tr("settings.storage.eraseAndReinstall"), role: .destructive) {
+                        Button {
                             showingReinstallConfirmation = true
+                        } label: {
+                            Text(L10n.tr("settings.storage.eraseAndReinstall"))
+                                .foregroundStyle(maintenanceDisabled ? Color.secondary : Color.red)
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
                         .disabled(maintenanceDisabled)
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(L10n.tr("settings.storage.reinstallRow.title"))
                             Text(L10n.tr("settings.storage.reinstallRow.caption"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 3)
                 }
+            } header: {
+                sectionHeader(L10n.tr("settings.storage.section.recovery"))
             }
         }
         .formStyle(.grouped)
@@ -925,10 +1076,13 @@ struct ContainerSettingsView: View {
                 Button(L10n.tr("settings.devices.permission.authorizeWiFi")) {
                     store.requestLocationPermission()
                 }
+                .buttonStyle(.bordered)
                 Button(L10n.tr("settings.devices.permission.openSettings")) {
                     store.openLocationPrivacySettings()
                 }
+                .buttonStyle(.bordered)
             }
+            .controlSize(.regular)
         } else {
             HStack(spacing: 8) {
                 Label(L10n.tr("settings.devices.permission.denied"), systemImage: "xmark.circle.fill")
@@ -937,7 +1091,9 @@ struct ContainerSettingsView: View {
                 Button(L10n.tr("settings.devices.permission.openSettings")) {
                     store.openLocationPrivacySettings()
                 }
+                .buttonStyle(.bordered)
             }
+            .controlSize(.regular)
         }
     }
 
@@ -960,6 +1116,8 @@ struct ContainerSettingsView: View {
                 Button(L10n.tr("settings.devices.permission.request")) {
                     onRequest()
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
         default:
             HStack(spacing: 8) {
@@ -969,6 +1127,8 @@ struct ContainerSettingsView: View {
                 Button(L10n.tr("settings.devices.permission.openSettings")) {
                     onOpenSettings()
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
         }
     }
@@ -997,6 +1157,7 @@ struct ContainerSettingsView: View {
                 Button(L10n.tr("common.cancel")) {
                     showingExpandPopover = false
                 }
+                .buttonStyle(.bordered)
                 Button(L10n.tr("settings.storage.expandPopover.confirm")) {
                     showingExpandPopover = false
                     store.expandRootfsDisk(toGB: selectedExpandGB)
@@ -1016,5 +1177,39 @@ struct ContainerSettingsView: View {
             return "~" + path.dropFirst(home.count)
         }
         return path
+    }
+}
+
+/// Configures the SwiftUI `Settings` hosting `NSWindow` to match native macOS 27 System Settings:
+/// hides `"Macmony Settings"` / `"Macmony 设置"` from the titlebar, makes the titlebar transparent,
+/// and enables `fullSizeContentView` so traffic lights sit natively inside the translucent sidebar.
+private struct SettingsWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            if let window = view?.window {
+                Self.configure(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            DispatchQueue.main.async {
+                Self.configure(window)
+            }
+        }
+    }
+
+    @MainActor
+    private static func configure(_ window: NSWindow) {
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.subtitle = ""
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.toolbarStyle = .unified
     }
 }
