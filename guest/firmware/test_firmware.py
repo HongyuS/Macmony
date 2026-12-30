@@ -111,7 +111,7 @@ class IdentityTests(unittest.TestCase):
         self.assertIn(f"ohos.boot.sn={sn} ", cmd)
         self.assertEqual(identity.validate_cmdline(cmd, require_variant="HAD-W24"), [])
 
-        # Idempotency check (mirrors shared/src/commonTest/kotlin/Tests.kt).
+        # Idempotency check: rebuilding cmdline produces identical output.
         cmd2 = identity.build_cmdline(
             cmd,
             serial=sn,

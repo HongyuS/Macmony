@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """HarmonyOS musl syscall patcher and config amenders for guest rootfs staging.
 
-Direct, stdlib-only Python implementation of the binary patching and config
-transformations from shared/src/jvmMain/kotlin/Firmware.kt:
+Stdlib-only Python implementation of binary musl syscall patching and rootfs
+configuration transformations:
   - patch_musl(): rewrites intercepted `svc #0` sites in ld-musl-aarch64.so.1
     into branches to a companion `.stubs` page targeting `rt_entry`.
   - restore_pristine(): reverses patch_musl() back to the firmware's original bytes.

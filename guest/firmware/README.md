@@ -19,11 +19,11 @@ an external data directory outside the git repository.
 
 ## How Unpacking Works
 
-1. `native/image.cc` is compiled natively on macOS ARM64 (`clang++ -std=c++20 -O2 -DMAIN`)
+1. `guest/firmware/image.cc` is compiled natively on macOS ARM64 (`clang++ -std=c++20 -O2 -DMAIN`)
    into `<firmware-dir>/.cache/image` to extract EROFS (LZ4 4 KB blocks) and ext4
    partition images without root privileges or loop mounting.
 2. `provision.py` parses the ZIP64 central directory (`packageinfo.mbn` + `update.bin`)
-   and the `update.bin` TLV type-5 partition table (matching `shared/src/jvmMain/kotlin/Firmware.kt`).
+   and the `update.bin` TLV type-5 partition table.
 3. Each required partition (`system`, `chip_prod`, `sys_prod`, `vendor`, `cust`,
    `updater_ramdisk` / `updater_ramdisk_a`) is inflated in a single pass, sparse-written
    to a temporary `.image` file, verified against its official **SHA-256** digest from
@@ -109,9 +109,8 @@ ASCII space (`' '`). If a HarmonyOS parameter appears at the very end of the
 line immediately before `'\n'`, `init` includes the newline in the value and
 discards it.
 
-Matching `shared/src/commonMain/kotlin/Identity.kt`, `identity.py` always
-terminates the command line with the non-HarmonyOS sentinel token `quiet`
-followed by `'\n'`:
+`identity.py` always terminates the command line with the non-HarmonyOS sentinel
+token `quiet` followed by `'\n'`:
 
 ```text
 ohos.boot.hardware=msh ohos.boot.mode=normal ohos.boot.reboot_reason=AP_S_COLDBOOT ohos.boot.root_package=true devmodel=HAD-W24 certifiedModel=HAD-W24 vendorcountry=hw/cn oemSn=DRMYXXXXXXXXXXXX ohos.boot.msh_zone=UTC ohos.boot.sn=DRMYXXXXXXXXXXXX quiet
