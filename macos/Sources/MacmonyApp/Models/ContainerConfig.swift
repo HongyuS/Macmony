@@ -171,8 +171,15 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public var networkMode: NetworkMode
     public var macAddress: String
     public var enableAudio: Bool
+    public var enableMicrophone: Bool
     public var enableClipboard: Bool
     public var enableSideload: Bool
+
+    // Host System Sync
+    public var syncBattery: Bool
+    public var syncNetwork: Bool
+    public var syncTimezoneAndAppearance: Bool
+    public var syncLocation: Bool
 
     public init(
         name: String = "matebook-dev",
@@ -202,8 +209,13 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         networkMode: NetworkMode = .nat,
         macAddress: String = MacmonyVMOptions.defaultMACAddress,
         enableAudio: Bool = true,
+        enableMicrophone: Bool = false,
         enableClipboard: Bool = true,
-        enableSideload: Bool = true
+        enableSideload: Bool = true,
+        syncBattery: Bool = true,
+        syncNetwork: Bool = true,
+        syncTimezoneAndAppearance: Bool = true,
+        syncLocation: Bool = false
     ) {
         self.name = name
         self.dataDirectoryPath = dataDirectoryPath
@@ -232,8 +244,13 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         self.networkMode = networkMode
         self.macAddress = macAddress
         self.enableAudio = enableAudio
+        self.enableMicrophone = enableMicrophone
         self.enableClipboard = enableClipboard
         self.enableSideload = enableSideload
+        self.syncBattery = syncBattery
+        self.syncNetwork = syncNetwork
+        self.syncTimezoneAndAppearance = syncTimezoneAndAppearance
+        self.syncLocation = syncLocation
     }
 
     public init(from decoder: Decoder) throws {
@@ -267,8 +284,28 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         networkMode = try c.decodeIfPresent(NetworkMode.self, forKey: .networkMode) ?? d.networkMode
         macAddress = try c.decodeIfPresent(String.self, forKey: .macAddress) ?? d.macAddress
         enableAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? d.enableAudio
+        enableMicrophone = try c.decodeIfPresent(Bool.self, forKey: .enableMicrophone) ?? d.enableMicrophone
         enableClipboard = try c.decodeIfPresent(Bool.self, forKey: .enableClipboard) ?? d.enableClipboard
         enableSideload = try c.decodeIfPresent(Bool.self, forKey: .enableSideload) ?? d.enableSideload
+        syncBattery = try c.decodeIfPresent(Bool.self, forKey: .syncBattery) ?? d.syncBattery
+        syncNetwork = try c.decodeIfPresent(Bool.self, forKey: .syncNetwork) ?? d.syncNetwork
+        syncTimezoneAndAppearance = try c.decodeIfPresent(Bool.self, forKey: .syncTimezoneAndAppearance) ?? d.syncTimezoneAndAppearance
+        syncLocation = try c.decodeIfPresent(Bool.self, forKey: .syncLocation) ?? d.syncLocation
+    }
+
+    /// Snapshot of host system sync preferences passed to `HostSystemMonitorHub`.
+    public var systemSyncPolicy: HostSystemSyncPolicy {
+        HostSystemSyncPolicy(
+            syncBattery: syncBattery,
+            syncNetwork: syncNetwork,
+            syncTimezoneAndAppearance: syncTimezoneAndAppearance,
+            syncLocation: syncLocation
+        )
+    }
+
+    /// Returns `true` when at least one host system sync signal is enabled.
+    public var hasAnySystemSyncEnabled: Bool {
+        syncBattery || syncNetwork || syncTimezoneAndAppearance || syncLocation
     }
 
     /// Resolution preset identifier matching `DisplayResolutionPreset.id`.

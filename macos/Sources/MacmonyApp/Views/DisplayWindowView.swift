@@ -214,6 +214,12 @@ struct DisplayWindowView: View {
                          ? L10n.tr("status.value.disabled")
                          : (store.sideloadConnected ? L10n.tr("status.value.ready") : L10n.tr("status.value.idle")))
                 }
+                GridRow {
+                    Text(L10n.tr("status.systemSync")).foregroundStyle(.secondary)
+                    Text(!store.profile.hasAnySystemSyncEnabled
+                         ? L10n.tr("status.value.disabled")
+                         : (store.systemSyncConnected ? L10n.tr("status.value.synced") : L10n.tr("status.value.idle")))
+                }
             }
             .font(.callout)
         }

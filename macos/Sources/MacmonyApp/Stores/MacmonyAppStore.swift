@@ -28,10 +28,14 @@ public final class MacmonyAppStore {
             if runState.isActive && oldValue.networkMode != profile.networkMode {
                 let connected = (profile.networkMode == .nat)
                 if vm?.setNetworkConnected(connected) == true {
+                    systemMonitorHub?.setVMNetworkAllowed(connected)
                     lastStatusMessage = connected
                         ? L10n.tr("store.status.networkConnected")
                         : L10n.tr("store.status.networkDisconnected")
                 }
+            }
+            if oldValue.systemSyncPolicy != profile.systemSyncPolicy {
+                systemMonitorHub?.updatePolicy(profile.systemSyncPolicy)
             }
             if !runState.isActive {
                 currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
@@ -67,8 +71,15 @@ public final class MacmonyAppStore {
     public var clipboardConnected: Bool = false
     public var inputConnected: Bool = false
     public var sideloadConnected: Bool = false
+    public var systemSyncConnected: Bool = false
     public var saveRestoreSupported: Bool = false
     public var lastStatusMessage: String = L10n.tr("store.status.ready")
+
+    // macOS 27 Native USB Passthrough state
+    public var usbPassthroughEntitled: Bool = false
+    public var usbPassthroughBundleID: String = "org.macmony.app"
+    public var usbAccessories: [USBAccessoryItem] = []
+    public var usbPassthroughError: String?
 
     /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
     public var onInstallDroppedHAP: ((URL) -> Void)?
@@ -79,6 +90,8 @@ public final class MacmonyAppStore {
     private var virglBackend: VirglRendererBackend?
     private var sideloadCoordinator: SideloadCoordinator?
     private var pasteboardSync: HostPasteboardSynchronizer?
+    private var systemMonitorHub: HostSystemMonitorHub?
+    private let usbManager = USBPassthroughManager()
     private var telemetryTimer: Timer?
     private weak var attachedMetalView: DisplayMetalView?
     @ObservationIgnored private var bootGeometry: DisplayGeometry?
@@ -91,10 +104,49 @@ public final class MacmonyAppStore {
         self.profile = profile
         self.currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
         self.activeDPI = profile.effectiveDPI
+        self.usbPassthroughEntitled = usbManager.isEntitled
+        self.usbPassthroughBundleID = usbManager.bundleIdentifier
         if !profile.isReadyToBoot, let missing = profile.missingPathsSummary {
             self.lastStatusMessage = missing
         }
+        usbManager.onDevicesChanged = { [weak self] items in
+            Task { @MainActor [weak self] in
+                self?.usbAccessories = items
+            }
+        }
+        usbManager.onStatusError = { [weak self] err in
+            Task { @MainActor [weak self] in
+                self?.usbPassthroughError = err
+            }
+        }
+        if usbManager.isEntitled {
+            usbManager.startMonitoring()
+        }
         refreshDiskUsage()
+    }
+
+    // MARK: - USB Passthrough Controls
+
+    public func toggleUSBAccessoryAttachment(_ item: USBAccessoryItem) {
+        guard let instance = vm, runState == .running else { return }
+        usbPassthroughError = nil
+        if item.isAttached {
+            usbManager.detach(registryID: item.id, from: instance) { [weak self] result in
+                if case .failure(let error) = result {
+                    Task { @MainActor [weak self] in
+                        self?.usbPassthroughError = error.localizedDescription
+                    }
+                }
+            }
+        } else {
+            usbManager.attach(registryID: item.id, to: instance) { [weak self] result in
+                if case .failure(let error) = result {
+                    Task { @MainActor [weak self] in
+                        self?.usbPassthroughError = error.localizedDescription
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Storage Inspection & Management
@@ -265,8 +317,13 @@ public final class MacmonyAppStore {
         fresh.networkMode = profile.networkMode
         fresh.macAddress = profile.macAddress
         fresh.enableAudio = profile.enableAudio
+        fresh.enableMicrophone = profile.enableMicrophone
         fresh.enableClipboard = profile.enableClipboard
         fresh.enableSideload = profile.enableSideload
+        fresh.syncBattery = profile.syncBattery
+        fresh.syncNetwork = profile.syncNetwork
+        fresh.syncTimezoneAndAppearance = profile.syncTimezoneAndAppearance
+        fresh.syncLocation = profile.syncLocation
         fresh.sharedFolderPath = profile.sharedFolderPath
         fresh.sharedFolderReadOnly = profile.sharedFolderReadOnly
         profile = fresh
@@ -450,9 +507,12 @@ public final class MacmonyAppStore {
                 macAddress: macAddr,
                 machineIdentifierData: machineIDData,
                 enableAudio: profile.enableAudio,
+                enableMicrophone: profile.enableMicrophone,
                 enableClipboard: profile.enableClipboard,
                 enableVideoToolbox: profile.enableVideoToolbox,
                 enableSideload: profile.enableSideload,
+                enableSystemSync: true,
+                enableUSBController: true,
                 enableCustomVirtioGPU: profile.enableHardwareGPU,
                 customVirtioGPUSharedMemoryBytes: UInt64(profile.gpuSharedMemoryMB) * 1024 * 1024
             )
@@ -565,6 +625,20 @@ public final class MacmonyAppStore {
                 instance.onSideloadClientDisconnected = { [weak self] _ in
                     Task { @MainActor [weak self] in self?.sideloadConnected = false }
                 }
+            }
+            instance.onSystemSyncClientConnected = { [weak self] _ in
+                Task { @MainActor [weak self] in self?.systemSyncConnected = true }
+            }
+            instance.onSystemSyncClientDisconnected = { [weak self] _ in
+                Task { @MainActor [weak self] in self?.systemSyncConnected = false }
+            }
+            let hub = HostSystemMonitorHub(policy: profile.systemSyncPolicy, useCoreLocation: true)
+            hub.attach(to: instance, vmNetworkAllowed: profile.networkMode == .nat)
+            self.systemMonitorHub = hub
+
+            let usbMgr = self.usbManager
+            instance.onUSBPassthroughDeviceDisconnected = { device in
+                usbMgr.handlePassthroughDeviceDisconnected(device)
             }
             instance.onVMStopped = { [weak self] reason in
                 Task { @MainActor [weak self] in
@@ -853,6 +927,9 @@ public final class MacmonyAppStore {
         telemetryTimer = nil
         pasteboardSync?.stop()
         pasteboardSync = nil
+        systemMonitorHub?.stop()
+        systemMonitorHub = nil
+        usbManager.markAllDetached()
         inputBridge.setVM(nil)
         vm?.setExternalVsyncEnabled(false)
         vm = nil
@@ -863,6 +940,7 @@ public final class MacmonyAppStore {
         inputConnected = false
         clipboardConnected = false
         sideloadConnected = false
+        systemSyncConnected = false
         videoFramesDecoded = 0
         liveFPS = 0.0
     }
