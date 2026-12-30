@@ -154,7 +154,7 @@ static int write_file_atomic(const char* path, const char* data, size_t len, mod
     char tmp[1024];
     int n = snprintf(tmp, sizeof(tmp), "%s.new.%d", path, (int)getpid());
     if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return -1;
     size_t pos = 0;
     while (pos < len) {
@@ -180,7 +180,7 @@ static int write_file_atomic(const char* path, const char* data, size_t len, mod
 static int copy_file(const char* src, const char* dst, mode_t mode) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return -1;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
     if (out < 0) {
         close(in);
         return -1;
@@ -214,25 +214,32 @@ static int copy_file(const char* src, const char* dst, mode_t mode) {
     return rc;
 }
 
-static void rm_rf(const char* path) {
-    struct stat st;
-    if (lstat(path, &st) < 0) return;
-    if (S_ISDIR(st.st_mode)) {
-        DIR* d = opendir(path);
-        if (d) {
-            struct dirent* ent;
-            while ((ent = readdir(d)) != NULL) {
-                if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
-                char child[1024];
-                int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-                if (n > 0 && (size_t)n < sizeof(child)) rm_rf(child);
-            }
-            closedir(d);
-        }
-        rmdir(path);
-    } else {
-        unlink(path);
+static void rm_rf_at(int parent_fd, const char* name) {
+    // Atomically unlink non-directory entries (files, symlinks, FIFOs) without following symlinks.
+    if (unlinkat(parent_fd, name, 0) == 0 || errno == ENOENT) return;
+    if (errno != EISDIR && errno != EPERM) return;
+
+    // Open the directory without following symlinks so a concurrent swap cannot escape.
+    int dir_fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) return;
+
+    DIR* d = fdopendir(dir_fd);
+    if (!d) {
+        close(dir_fd);
+        return;
     }
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        rm_rf_at(dirfd(d), ent->d_name);
+    }
+    closedir(d);
+    unlinkat(parent_fd, name, AT_REMOVEDIR);
+}
+
+static void rm_rf(const char* path) {
+    if (!path || !*path) return;
+    rm_rf_at(AT_FDCWD, path);
 }
 
 static void mkdir_p(const char* path, mode_t mode) {
@@ -910,35 +917,53 @@ static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const
     }
     if (si == 0) snprintf(safe_id, sizeof(safe_id), "req");
 
-    char host_tmp_dir[1024];
-    char guest_tmp_dir[512];
-    snprintf(guest_tmp_dir, sizeof(guest_tmp_dir), "/data/local/tmp/macmony-%s-%ld", safe_id, (long)time(NULL));
-    snprintf(host_tmp_dir, sizeof(host_tmp_dir), "%s%s", ctx->ohos_root, guest_tmp_dir);
+    char host_tmp_dir[1280];
+    char guest_tmp_dir[256];
+    int gn = snprintf(guest_tmp_dir, sizeof(guest_tmp_dir), "/data/local/tmp/macmony-%s-%ld", safe_id, (long)time(NULL));
+    int hn = snprintf(host_tmp_dir, sizeof(host_tmp_dir), "%s%s", ctx->ohos_root, guest_tmp_dir);
+    if (gn <= 0 || (size_t)gn >= sizeof(guest_tmp_dir) || hn <= 0 || (size_t)hn >= sizeof(host_tmp_dir)) {
+        snprintf(err_msg, sizeof(err_msg), "staging directory path too long");
+        goto respond;
+    }
     mkdir_p(host_tmp_dir, 0777);
-    chmod(host_tmp_dir, 0777);
+    int tmp_dfd = open(host_tmp_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tmp_dfd >= 0) {
+        fchmod(tmp_dfd, 0777);
+        close(tmp_dfd);
+    }
 
     send_progress(sock, id, "copying", "Copying staged HAP into /data/local/tmp");
 
-    char first_guest_file[640] = {0};
+    char first_guest_file[768] = {0};
     for (int i = 0; i < npaths; i++) {
         if (!is_valid_rel_path(paths[i])) {
-            snprintf(err_msg, sizeof(err_msg), "invalid staged path: %s", paths[i]);
+            snprintf(err_msg, sizeof(err_msg), "invalid staged path: %.256s", paths[i]);
             rm_rf(host_tmp_dir);
             goto respond;
         }
-        char src[1024];
-        snprintf(src, sizeof(src), "%s/%s", ctx->sideload_dir, paths[i]);
+        char src[1280];
+        int sn = snprintf(src, sizeof(src), "%s/%s", ctx->sideload_dir, paths[i]);
         const char* base = strrchr(paths[i], '/');
         base = base ? base + 1 : paths[i];
-        char dst[1024];
-        snprintf(dst, sizeof(dst), "%s/%s", host_tmp_dir, base);
+        char dst[1800];
+        int dn = snprintf(dst, sizeof(dst), "%s/%s", host_tmp_dir, base);
+        if (sn <= 0 || (size_t)sn >= sizeof(src) || dn <= 0 || (size_t)dn >= sizeof(dst)) {
+            snprintf(err_msg, sizeof(err_msg), "staged path too long");
+            rm_rf(host_tmp_dir);
+            goto respond;
+        }
         if (copy_file(src, dst, 0644) != 0) {
-            snprintf(err_msg, sizeof(err_msg), "failed to copy %s (errno=%d)", paths[i], errno);
+            snprintf(err_msg, sizeof(err_msg), "failed to copy %.256s (errno=%d)", paths[i], errno);
             rm_rf(host_tmp_dir);
             goto respond;
         }
         if (i == 0) {
-            snprintf(first_guest_file, sizeof(first_guest_file), "%s/%s", guest_tmp_dir, base);
+            int fn = snprintf(first_guest_file, sizeof(first_guest_file), "%s/%s", guest_tmp_dir, base);
+            if (fn <= 0 || (size_t)fn >= sizeof(first_guest_file)) {
+                snprintf(err_msg, sizeof(err_msg), "guest file path too long");
+                rm_rf(host_tmp_dir);
+                goto respond;
+            }
         }
     }
 
