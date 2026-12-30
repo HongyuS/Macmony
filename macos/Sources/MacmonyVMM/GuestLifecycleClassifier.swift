@@ -8,16 +8,31 @@ public enum GuestStopOutcome: Equatable, Sendable {
     case bootFailure(String)
 }
 
+/// Structured root cause for a guest boot failure, enabling targeted recovery actions in UI.
+public enum BootFailureKind: Equatable, Sendable {
+    case ext4Errors(exitCode: Int)
+    case bootScriptFailed(exitCode: Int)
+    case exitedBeforeFirstFrame(elapsedSeconds: Int)
+}
+
+/// Detailed stop outcome carrying a structured `BootFailureKind` alongside human-readable detail.
+public enum DetailedGuestStopOutcome: Equatable, Sendable {
+    case cleanStop
+    case guestPoweroff
+    case guestReboot
+    case bootFailure(kind: BootFailureKind, detail: String)
+}
+
 /// Inspects guest serial console markers and VM uptime to distinguish normal guest-initiated
 /// poweroff/reboot from real boot or filesystem failures.
 public enum GuestLifecycleClassifier {
-    /// Classifies a clean `guestDidStop` callback using structured markers emitted by `macmony-boot.sh`.
-    public static func classify(
+    /// Classifies a clean `guestDidStop` callback with structured failure diagnostics.
+    public static func classifyDetailed(
         serialLog: String,
         elapsedSeconds: TimeInterval,
         userRequestedStop: Bool,
         framesRendered: Int
-    ) -> GuestStopOutcome {
+    ) -> DetailedGuestStopOutcome {
         if userRequestedStop {
             return .cleanStop
         }
@@ -48,18 +63,55 @@ public enum GuestLifecycleClassifier {
                 // Compatibility with runtime exit code 42 (LINUX_REBOOT_CMD_RESTART).
                 return .guestReboot
             default:
-                if serialLog.contains("EXT4-fs") && serialLog.contains("errors") {
-                    return .bootFailure("Boot failed (exit \(code)): rootfs.ext4 has filesystem errors. Repair or reset rootfs.ext4.")
+                let hasExt4Error = (serialLog.contains("EXT4-fs") && serialLog.contains("errors"))
+                    || serialLog.contains("EXT4-fs error")
+                    || serialLog.contains("MACMONY_ROOT_MOUNT_FAIL")
+                if hasExt4Error {
+                    return .bootFailure(
+                        kind: .ext4Errors(exitCode: code),
+                        detail: "Boot failed (exit \(code)): rootfs.ext4 has filesystem errors. Repair or reset rootfs.ext4."
+                    )
                 }
-                return .bootFailure("Guest boot script exited with code \(code). Inspect last-boot-serial.log for details.")
+                return .bootFailure(
+                    kind: .bootScriptFailed(exitCode: code),
+                    detail: "Guest boot script exited with code \(code). Inspect last-boot-serial.log for details."
+                )
             }
         }
 
         if elapsedSeconds < 12.0 && framesRendered == 0 {
-            return .bootFailure("VM exited unexpectedly after \(Int(elapsedSeconds))s before displaying a frame. Inspect last-boot-serial.log.")
+            let secs = max(0, Int(elapsedSeconds))
+            return .bootFailure(
+                kind: .exitedBeforeFirstFrame(elapsedSeconds: secs),
+                detail: "VM exited unexpectedly after \(secs)s before displaying a frame. Inspect last-boot-serial.log."
+            )
         }
 
         return .cleanStop
+    }
+
+    /// Classifies a clean `guestDidStop` callback using structured markers emitted by `macmony-boot.sh`.
+    public static func classify(
+        serialLog: String,
+        elapsedSeconds: TimeInterval,
+        userRequestedStop: Bool,
+        framesRendered: Int
+    ) -> GuestStopOutcome {
+        switch classifyDetailed(
+            serialLog: serialLog,
+            elapsedSeconds: elapsedSeconds,
+            userRequestedStop: userRequestedStop,
+            framesRendered: framesRendered
+        ) {
+        case .cleanStop:
+            return .cleanStop
+        case .guestPoweroff:
+            return .guestPoweroff
+        case .guestReboot:
+            return .guestReboot
+        case .bootFailure(_, let detail):
+            return .bootFailure(detail)
+        }
     }
 
     private static func lastMarkerValue(in text: String, prefix: String) -> String? {

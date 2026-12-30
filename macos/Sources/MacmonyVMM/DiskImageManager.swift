@@ -43,7 +43,17 @@ public struct DiskUsageInfo: Sendable, Equatable {
     }
 }
 
-public enum DiskImageError: Error, LocalizedError, Sendable {
+/// Structured progress stages reported during offline virtual disk maintenance operations.
+public enum DiskProgressStage: Equatable, Sendable {
+    case checking
+    case growing(targetGB: Int)
+    case resizing
+    case verifying
+    case repairing
+    case cloningFactory
+}
+
+public enum DiskImageError: Error, LocalizedError, Equatable, Sendable {
     case fileNotFound(String)
     case diskBusy(String)
     case invalidTargetSize(requestedGB: Int, currentGB: Int)
@@ -105,6 +115,20 @@ public enum DiskImageManager {
     /// Acquires the sibling `<disk>.lock` exclusively while executing `body`.
     @discardableResult
     public static func withExclusiveDiskLock<T>(for diskURL: URL, _ body: () throws -> T) throws -> T {
+        let fd = try acquireExclusiveDiskLockFD(for: diskURL)
+        defer { Darwin.close(fd) }
+        return try body()
+    }
+
+    /// Async variant of `withExclusiveDiskLock` holding the BSD exclusive lock FD across suspension points.
+    @discardableResult
+    public static func withExclusiveDiskLock<T>(for diskURL: URL, _ body: () async throws -> T) async throws -> T {
+        let fd = try acquireExclusiveDiskLockFD(for: diskURL)
+        defer { Darwin.close(fd) }
+        return try await body()
+    }
+
+    private static func acquireExclusiveDiskLockFD(for diskURL: URL) throws -> Int32 {
         let lockPath = diskURL.path + ".lock"
         let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o644)
         if fd < 0 {
@@ -114,8 +138,7 @@ public enum DiskImageManager {
             }
             throw DiskImageError.operationFailed("Unable to acquire disk lock \(lockPath): errno=\(err)")
         }
-        defer { Darwin.close(fd) }
-        return try body()
+        return fd
     }
 
     /// Converts a decimal gigabyte capacity (`1 GB = 1,000,000,000` bytes) to a 4 KiB-aligned byte
@@ -172,6 +195,171 @@ public enum DiskImageManager {
             let post = try runExt4Tool(backend: backend, tool: "e2fsck", arguments: ["-fn", diskURL.path])
             guard post.exitCode == 0 else {
                 throw DiskImageError.commandFailed(tool: "e2fsck -fn", exitCode: post.exitCode, detail: post.output)
+            }
+
+            return try inspect(at: diskURL)
+        }
+    }
+
+    /// Expands an offline ext4 disk image asynchronously, preferring the zero-Docker
+    /// `MaintenanceVMRunner` when `runtimeBundle?.supportsProvisioning == true`, and falling back
+    /// to host `e2fsprogs` / OrbStack only when unavailable.
+    @discardableResult
+    public static func expandExt4Disk(
+        at diskURL: URL,
+        toGB targetGB: Int,
+        runtimeBundle: GuestRuntimeBundle?,
+        onProgressStage: (@Sendable (DiskProgressStage) -> Void)? = nil
+    ) async throws -> DiskUsageInfo {
+        if let bundle = runtimeBundle, bundle.supportsProvisioning {
+            let current = try inspect(at: diskURL)
+            let targetBytes = alignedDecimalBytes(forGB: targetGB)
+            guard targetGB > 0 && targetGB <= 512 && targetBytes > current.logicalBytes else {
+                throw DiskImageError.invalidTargetSize(requestedGB: targetGB, currentGB: current.logicalGB)
+            }
+            onProgressStage?(.growing(targetGB: targetGB))
+            return try await MaintenanceVMRunner.expandDisk(
+                diskURL: diskURL,
+                toGB: targetGB,
+                runtimeBundle: bundle,
+                onProgress: { progress in
+                    switch progress.phase {
+                    case "pre_fsck":
+                        onProgressStage?(.checking)
+                    case "resize":
+                        onProgressStage?(.resizing)
+                    case "post_fsck":
+                        onProgressStage?(.verifying)
+                    default:
+                        break
+                    }
+                }
+            )
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let info = try expandExt4DiskHostFallback(
+                        at: diskURL,
+                        toGB: targetGB,
+                        onProgressStage: onProgressStage
+                    )
+                    continuation.resume(returning: info)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Repairs and verifies an offline ext4 disk image asynchronously, preferring the zero-Docker
+    /// `MaintenanceVMRunner` when `runtimeBundle?.supportsProvisioning == true`, and falling back
+    /// to host `e2fsprogs` / OrbStack only when unavailable.
+    @discardableResult
+    public static func repairExt4Disk(
+        at diskURL: URL,
+        runtimeBundle: GuestRuntimeBundle?,
+        onProgressStage: (@Sendable (DiskProgressStage) -> Void)? = nil
+    ) async throws -> DiskUsageInfo {
+        if let bundle = runtimeBundle, bundle.supportsProvisioning {
+            return try await MaintenanceVMRunner.repairDisk(
+                diskURL: diskURL,
+                runtimeBundle: bundle,
+                onProgress: { progress in
+                    switch progress.phase {
+                    case "repair_fsck":
+                        onProgressStage?(.repairing)
+                    case "post_fsck":
+                        onProgressStage?(.verifying)
+                    default:
+                        break
+                    }
+                }
+            )
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let info = try repairExt4DiskHostFallback(
+                        at: diskURL,
+                        onProgressStage: onProgressStage
+                    )
+                    continuation.resume(returning: info)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func expandExt4DiskHostFallback(
+        at diskURL: URL,
+        toGB targetGB: Int,
+        onProgressStage: (@Sendable (DiskProgressStage) -> Void)?
+    ) throws -> DiskUsageInfo {
+        return try withExclusiveDiskLock(for: diskURL) {
+            let current = try inspect(at: diskURL)
+            let targetBytes = alignedDecimalBytes(forGB: targetGB)
+            guard targetGB > 0 && targetGB <= 512 && targetBytes > current.logicalBytes else {
+                throw DiskImageError.invalidTargetSize(requestedGB: targetGB, currentGB: current.logicalGB)
+            }
+            guard let backend = discoverExt4ToolBackend() else {
+                throw DiskImageError.ext4ToolsUnavailable
+            }
+
+            onProgressStage?(.checking)
+            let pre = try runExt4Tool(backend: backend, tool: "e2fsck", arguments: ["-fy", diskURL.path])
+            guard pre.exitCode == 0 || pre.exitCode == 1 else {
+                throw DiskImageError.commandFailed(tool: "e2fsck -fy", exitCode: pre.exitCode, detail: pre.output)
+            }
+
+            onProgressStage?(.growing(targetGB: targetGB))
+            if Darwin.truncate(diskURL.path, off_t(targetBytes)) != 0 {
+                let err = errno
+                throw DiskImageError.operationFailed("truncate(\(diskURL.path), \(targetBytes)) failed: \(String(cString: strerror(err)))")
+            }
+
+            onProgressStage?(.resizing)
+            let resize = try runExt4Tool(backend: backend, tool: "resize2fs", arguments: [diskURL.path])
+            guard resize.exitCode == 0 else {
+                throw DiskImageError.commandFailed(tool: "resize2fs", exitCode: resize.exitCode, detail: resize.output)
+            }
+
+            onProgressStage?(.verifying)
+            let post = try runExt4Tool(backend: backend, tool: "e2fsck", arguments: ["-fn", diskURL.path])
+            guard post.exitCode == 0 else {
+                throw DiskImageError.commandFailed(tool: "e2fsck -fn", exitCode: post.exitCode, detail: post.output)
+            }
+
+            return try inspect(at: diskURL)
+        }
+    }
+
+    private static func repairExt4DiskHostFallback(
+        at diskURL: URL,
+        onProgressStage: (@Sendable (DiskProgressStage) -> Void)?
+    ) throws -> DiskUsageInfo {
+        guard FileManager.default.fileExists(atPath: diskURL.path) else {
+            throw DiskImageError.fileNotFound(diskURL.path)
+        }
+        guard let backend = discoverExt4ToolBackend() else {
+            throw DiskImageError.ext4ToolsUnavailable
+        }
+
+        return try withExclusiveDiskLock(for: diskURL) {
+            _ = try inspect(at: diskURL)
+            onProgressStage?(.repairing)
+            let repair = try runExt4Tool(backend: backend, tool: "e2fsck", arguments: ["-fy", diskURL.path])
+            guard repair.exitCode == 0 || repair.exitCode == 1 else {
+                throw DiskImageError.commandFailed(tool: "e2fsck -fy", exitCode: repair.exitCode, detail: repair.output)
+            }
+
+            onProgressStage?(.verifying)
+            let verify = try runExt4Tool(backend: backend, tool: "e2fsck", arguments: ["-fn", diskURL.path])
+            guard verify.exitCode == 0 else {
+                throw DiskImageError.commandFailed(tool: "e2fsck -fn", exitCode: verify.exitCode, detail: verify.output)
             }
 
             return try inspect(at: diskURL)

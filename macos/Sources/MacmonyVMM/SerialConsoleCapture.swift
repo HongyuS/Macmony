@@ -14,19 +14,23 @@ public final class SerialConsoleCapture: @unchecked Sendable {
     private let readFD: Int32
     private let echoToStdout: Bool
     private let onOutput: (@Sendable (String) -> Void)?
+    private let onLine: (@Sendable (String) -> Void)?
     private let drainSemaphore = DispatchSemaphore(value: 0)
     private var started = false
+    private var readerExited = false
 
     public init(
         readHandle: FileHandle,
         logFileURL: URL? = nil,
         hilogFileURL: URL? = nil,
         echoToStdout: Bool = true,
-        onOutput: (@Sendable (String) -> Void)? = nil
+        onOutput: (@Sendable (String) -> Void)? = nil,
+        onLine: (@Sendable (String) -> Void)? = nil
     ) throws {
         self.readFD = readHandle.fileDescriptor
         self.echoToStdout = echoToStdout
         self.onOutput = onOutput
+        self.onLine = onLine
 
         if let logFileURL {
             try FileManager.default.createDirectory(
@@ -58,7 +62,14 @@ public final class SerialConsoleCapture: @unchecked Sendable {
 
         let fd = self.readFD
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            defer { self?.drainSemaphore.signal() }
+            defer {
+                if let self {
+                    self.lock.lock()
+                    self.readerExited = true
+                    self.lock.unlock()
+                    self.drainSemaphore.signal()
+                }
+            }
             var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = Darwin.read(fd, &chunk, chunk.count)
@@ -75,7 +86,10 @@ public final class SerialConsoleCapture: @unchecked Sendable {
     }
 
     private func handleChunk(_ data: Data) {
-        let needsCallback = (onOutput != nil)
+        let needsFullOutput = (onOutput != nil)
+        let needsLineCallback = (onLine != nil)
+        var completedLines: [String] = []
+
         lock.lock()
         buffer.append(data)
         if buffer.count > Self.maxInMemoryBytes {
@@ -84,10 +98,10 @@ public final class SerialConsoleCapture: @unchecked Sendable {
         if let lh = logHandle {
             try? lh.write(contentsOf: data)
         }
-        if hilogHandle != nil {
-            processHilogLinesLocked(data)
+        if hilogHandle != nil || needsLineCallback {
+            completedLines = processLinesLocked(data, captureLines: needsLineCallback)
         }
-        let accumulated: String? = needsCallback ? String(decoding: buffer, as: UTF8.self) : nil
+        let accumulated: String? = needsFullOutput ? String(decoding: buffer, as: UTF8.self) : nil
         lock.unlock()
 
         if echoToStdout {
@@ -95,23 +109,52 @@ public final class SerialConsoleCapture: @unchecked Sendable {
             fputs(chunkText, stdout)
             fflush(stdout)
         }
+        if let onLine, !completedLines.isEmpty {
+            for line in completedLines {
+                onLine(line)
+            }
+        }
         if let accumulated {
             onOutput?(accumulated)
         }
     }
 
-    private func processHilogLinesLocked(_ data: Data) {
-        guard let hh = hilogHandle else { return }
+    /// Single-pass O(N) newline splitter for both hilog teeing and `onLine` streaming.
+    private func processLinesLocked(_ data: Data, captureLines: Bool) -> [String] {
         pendingLineBuffer.append(data)
-        while let nlIndex = pendingLineBuffer.firstIndex(of: 0x0A) {
-            let end = pendingLineBuffer.index(after: nlIndex)
-            let lineData = pendingLineBuffer.subdata(in: pendingLineBuffer.startIndex..<end)
-            pendingLineBuffer.removeSubrange(pendingLineBuffer.startIndex..<end)
-            let line = String(decoding: lineData, as: UTF8.self)
-            if Self.isHilogLine(line) {
-                try? hh.write(contentsOf: lineData)
+        var extracted: [String] = []
+        var lineStart = pendingLineBuffer.startIndex
+
+        while let nlIndex = pendingLineBuffer[lineStart...].firstIndex(of: 0x0A) {
+            let nextStart = pendingLineBuffer.index(after: nlIndex)
+            if let hh = hilogHandle {
+                let rawSlice = pendingLineBuffer[lineStart..<nextStart]
+                let lineWithNL = String(decoding: rawSlice, as: UTF8.self)
+                if Self.isHilogLine(lineWithNL) {
+                    try? hh.write(contentsOf: Data(rawSlice))
+                }
+            }
+            if captureLines {
+                var contentEnd = nlIndex
+                if contentEnd > lineStart {
+                    let beforeNL = pendingLineBuffer.index(before: contentEnd)
+                    if pendingLineBuffer[beforeNL] == 0x0D {
+                        contentEnd = beforeNL
+                    }
+                }
+                extracted.append(String(decoding: pendingLineBuffer[lineStart..<contentEnd], as: UTF8.self))
+            }
+            lineStart = nextStart
+        }
+
+        if lineStart > pendingLineBuffer.startIndex {
+            if lineStart == pendingLineBuffer.endIndex {
+                pendingLineBuffer.removeAll(keepingCapacity: true)
+            } else {
+                pendingLineBuffer = Data(pendingLineBuffer[lineStart...])
             }
         }
+        return extracted
     }
 
     /// Recognizes explicit `[HILOG]` prefixes and standard HarmonyOS hilog lines (`MM-DD HH:MM:SS.mmm ...`).
@@ -139,20 +182,44 @@ public final class SerialConsoleCapture: @unchecked Sendable {
     }
 
     /// Waits for the reader loop to observe EOF after the write side of the pipe closes, then flushes log files.
+    /// Idempotent: subsequent calls after EOF return immediately without stalling.
     public func waitForDrain(timeoutSeconds: Double = 2.0) {
         lock.lock()
-        let wasStarted = started
+        let shouldWait = started && !readerExited
         lock.unlock()
-        if wasStarted {
-            _ = drainSemaphore.wait(timeout: .now() + timeoutSeconds)
-        }
-        lock.lock()
-        if let hh = hilogHandle, !pendingLineBuffer.isEmpty {
-            let line = String(decoding: pendingLineBuffer, as: UTF8.self)
-            if Self.isHilogLine(line) {
-                try? hh.write(contentsOf: pendingLineBuffer)
+        if shouldWait {
+            let result = drainSemaphore.wait(timeout: .now() + timeoutSeconds)
+            if result == .success {
+                lock.lock()
+                let exited = readerExited
+                lock.unlock()
+                if exited {
+                    drainSemaphore.signal()
+                }
             }
+        }
+
+        var trailingLine: String?
+        lock.lock()
+        if !pendingLineBuffer.isEmpty {
+            let rawPending = pendingLineBuffer
             pendingLineBuffer.removeAll()
+            if let hh = hilogHandle {
+                let line = String(decoding: rawPending, as: UTF8.self)
+                if Self.isHilogLine(line) {
+                    try? hh.write(contentsOf: rawPending)
+                }
+            }
+            if onLine != nil {
+                var contentEnd = rawPending.endIndex
+                if contentEnd > rawPending.startIndex {
+                    let prev = rawPending.index(before: contentEnd)
+                    if rawPending[prev] == 0x0D {
+                        contentEnd = prev
+                    }
+                }
+                trailingLine = String(decoding: rawPending[rawPending.startIndex..<contentEnd], as: UTF8.self)
+            }
         }
         try? logHandle?.synchronize()
         try? logHandle?.close()
@@ -161,6 +228,10 @@ public final class SerialConsoleCapture: @unchecked Sendable {
         try? hilogHandle?.close()
         hilogHandle = nil
         lock.unlock()
+
+        if let trailingLine, let onLine {
+            onLine(trailingLine)
+        }
     }
 
     /// Full accumulated UTF-8 decoded serial output captured so far.

@@ -53,6 +53,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     private let vmQueue: DispatchQueue
     private let consoleInputPipe = Pipe()
     private let consoleOutputPipe = Pipe()
+    private let bootProgressTracker: BootProgressTracker
     private let serialCapture: SerialConsoleCapture
     private let vm: VZVirtualMachine
     private let displaySocketListener = VZVirtioSocketListener()
@@ -111,6 +112,13 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     public var onCursorUpdate: (@Sendable (DisplayCursorUpdate) -> Void)?
     public var onDisplayPowerChanged: (@Sendable (Bool) -> Void)?
     public var onVMStopped: (@Sendable (VMStopReason) -> Void)?
+    public var onBootPhaseChanged: (@Sendable (VMBootPhase) -> Void)? {
+        get { bootProgressTracker.onPhaseChanged }
+        set { bootProgressTracker.onPhaseChanged = newValue }
+    }
+    public var currentBootPhase: VMBootPhase {
+        bootProgressTracker.currentPhase
+    }
     public var frameProfiler: FrameProfiler? {
         didSet {
             virtioGPUHost?.frameProfiler = frameProfiler
@@ -192,13 +200,18 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
             self.virtioGPUHost = nil
             self.customVirtioGPUBridge = options.enableCustomVirtioGPU ? CustomVirtioGPUHostBridge() : nil
         }
+        let tracker = BootProgressTracker()
+        self.bootProgressTracker = tracker
         do {
             self.serialCapture = try SerialConsoleCapture(
                 readHandle: consoleOutputPipe.fileHandleForReading,
                 logFileURL: serialLogURL,
                 hilogFileURL: hilogLogURL,
                 echoToStdout: echoSerialToStdout,
-                onOutput: onSerialOutput
+                onOutput: onSerialOutput,
+                onLine: { line in
+                    tracker.processLine(line)
+                }
             )
 
             var resolvedMachineID: VZGenericMachineIdentifier? = nil
@@ -243,6 +256,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
 
         if let gpuHost = self.virtioGPUHost {
             gpuHost.onScanoutFrame = { [weak self] frame in
+                self?.bootProgressTracker.advance(to: .ready)
                 self?.onVirtioGPUScanoutFrame?(frame)
             }
         }
@@ -1100,6 +1114,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
 
         session.onHandshake = { [weak self] geo in
             guard let self else { return }
+            self.bootProgressTracker.advance(to: .waitingFirstFrame)
             self.lock.lock()
             self.transportStats.helloCount += 1
             let cb = self.onDisplayHandshake
@@ -1108,6 +1123,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
         session.onFrame = { [weak self] frame in
             guard let self else { return }
+            self.bootProgressTracker.advance(to: .ready)
             self.lock.lock()
             self.transportStats.showCount += 1
             self.transportStats.vsockCopyShowCount += 1
@@ -1117,6 +1133,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
         session.onResourceFrame = { [weak self] seq, resource in
             guard let self else { return }
+            self.bootProgressTracker.advance(to: .ready)
             self.lock.lock()
             self.transportStats.showCount += 1
             self.transportStats.zeroCopyShowCount += 1
@@ -1130,6 +1147,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                     done()
                     return
                 }
+                self.bootProgressTracker.advance(to: .ready)
                 self.lock.lock()
                 self.transportStats.showCount += 1
                 self.transportStats.zeroCopyShowCount += 1
