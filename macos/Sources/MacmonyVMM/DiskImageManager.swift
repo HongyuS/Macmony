@@ -81,6 +81,55 @@ public enum DiskImageError: Error, LocalizedError, Equatable, Sendable {
             return detail
         }
     }
+
+    /// Returns `true` when this error indicates an ext4 filesystem check or corruption failure
+    /// that can be recovered via offline `e2fsck` repair.
+    public var isFilesystemCheckFailure: Bool {
+        switch self {
+        case .commandFailed(let tool, let exitCode, let detail):
+            if exitCode == 4 || exitCode == 8 {
+                return true
+            }
+            return Self.matchesFilesystemCheckFailure(tool) || Self.matchesFilesystemCheckFailure(detail)
+        case .operationFailed(let detail):
+            return Self.matchesFilesystemCheckFailure(detail)
+        case .fileNotFound,
+             .diskBusy,
+             .invalidTargetSize,
+             .ext4ToolsUnavailable,
+             .baseImageMissing:
+            return false
+        }
+    }
+
+    private static let fsckExitCodeRegex = try? NSRegularExpression(
+        pattern: #"\b(?:exit\s+|rc=)(?:4|8)(?!\d)"#,
+        options: [.caseInsensitive]
+    )
+
+    internal static func matchesFilesystemCheckFailure(_ detail: String) -> Bool {
+        guard !detail.isEmpty else { return false }
+        let lowered = detail.lowercased()
+        let markers = [
+            "e2fsck",
+            "fsck",
+            "filesystem",
+            "inode",
+            "corrupt",
+            "ext4-fs",
+            "superblock",
+        ]
+        if markers.contains(where: { lowered.contains($0) }) {
+            return true
+        }
+        if let regex = fsckExitCodeRegex {
+            let range = NSRange(detail.startIndex..<detail.endIndex, in: detail)
+            if regex.firstMatch(in: detail, options: [], range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 /// Safe offline virtual disk inspection, expansion (`e2fsck` + `truncate` + `resize2fs`), and

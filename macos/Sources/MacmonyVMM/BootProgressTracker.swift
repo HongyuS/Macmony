@@ -14,6 +14,63 @@ public enum VMBootPhase: Int, CaseIterable, Equatable, Sendable, Comparable {
     public static func < (lhs: VMBootPhase, rhs: VMBootPhase) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
+
+    /// Weighted base progress fraction for each boot phase, reserving the upper half of the bar
+    /// for HarmonyOS desktop initialization and first-frame composition.
+    public var progressFraction: Double {
+        switch self {
+        case .startingVM:
+            return 0.04
+        case .bootingKernel:
+            return 0.10
+        case .mountingRootfs:
+            return 0.16
+        case .startingRuntime:
+            return 0.22
+        case .startingHarmonyOS:
+            return 0.30
+        case .startingDisplay:
+            return 0.42
+        case .waitingFirstFrame:
+            return 0.52
+        case .ready:
+            return 1.0
+        }
+    }
+
+    /// Computes a realistic, monotonically paced boot progress fraction in `[0.04, 1.0]`.
+    ///
+    /// - Returns `1.0` only once `hasReceivedFirstFrame` is `true`.
+    /// - Caps `.ready` without a rendered frame at `0.94`.
+    /// - Smoothly eases `.startingDisplay` and `.waitingFirstFrame` asymptotically from their
+    ///   phase base fraction toward `0.94` over `secondsInWaitingPhase`.
+    public static func pacedBootProgress(
+        phase: VMBootPhase,
+        secondsInWaitingPhase: TimeInterval,
+        hasReceivedFirstFrame: Bool
+    ) -> Double {
+        if hasReceivedFirstFrame {
+            return 1.0
+        }
+
+        let ceiling = 0.94
+        if phase == .ready {
+            return ceiling
+        }
+
+        let base = phase.progressFraction
+        switch phase {
+        case .startingDisplay, .waitingFirstFrame:
+            let elapsed = secondsInWaitingPhase.isNaN ? 0.0 : max(0.0, secondsInWaitingPhase)
+            let eased = base + (ceiling - base) * (1.0 - Foundation.exp(-elapsed / 5.5))
+            guard eased.isFinite else {
+                return ceiling
+            }
+            return min(ceiling, max(base, eased))
+        case .startingVM, .bootingKernel, .mountingRootfs, .startingRuntime, .startingHarmonyOS, .ready:
+            return base
+        }
+    }
 }
 
 /// Thread-safe, strictly monotonic tracker translating guest serial boot markers and display
@@ -101,5 +158,18 @@ public final class BootProgressTracker: @unchecked Sendable {
         lock.lock()
         _currentPhase = phase
         lock.unlock()
+    }
+
+    /// Convenience forwarding to `VMBootPhase.pacedBootProgress(phase:secondsInWaitingPhase:hasReceivedFirstFrame:)`.
+    public static func pacedBootProgress(
+        phase: VMBootPhase,
+        secondsInWaitingPhase: TimeInterval,
+        hasReceivedFirstFrame: Bool
+    ) -> Double {
+        VMBootPhase.pacedBootProgress(
+            phase: phase,
+            secondsInWaitingPhase: secondsInWaitingPhase,
+            hasReceivedFirstFrame: hasReceivedFirstFrame
+        )
     }
 }

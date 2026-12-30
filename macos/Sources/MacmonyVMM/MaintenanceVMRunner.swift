@@ -101,6 +101,22 @@ public enum MaintenanceError: Error, LocalizedError, Equatable, Sendable {
             return "Maintenance operation was cancelled."
         }
     }
+
+    /// Returns `true` when this error indicates an ext4 filesystem check or corruption failure
+    /// that can be recovered via offline `e2fsck` repair.
+    public var isFilesystemCheckFailure: Bool {
+        switch self {
+        case .operationFailed(_, let detail),
+             .vmStoppedWithError(let detail),
+             .missingResultMarker(_, let detail):
+            return DiskImageError.matchesFilesystemCheckFailure(detail)
+        case .runtimeMissingProvisioningSupport,
+             .missingFile,
+             .vmStartFailed,
+             .cancelled:
+            return false
+        }
+    }
 }
 
 /// Orchestrates headless macOS 27 `VZVirtualMachine` runs of `maintenance-initramfs.cpio.gz`
