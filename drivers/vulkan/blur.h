@@ -30,10 +30,98 @@ API VkResult x_vkQueryHpsEffectTypeHUAWEI(VkDevice,u32*n,u32*o){ if(o&&*n)o[0]=H
 static u32 small(u32 n,float sigma){ u32 s=1; while(sigma/s>=8&&s<32)s*=2; u32 r=(n+s-1)/s,least=n<8?n:8; r=r<least?least:r; return r?r:1; }
 API void x_vkGetBlurImageSizeHUAWEI(VkDevice,const HpsSize*i,VkRect2D*o){ o->offset={0,0}; o->extent={small(i->to.extent.width,i->sigma),small(i->to.extent.height,i->sigma)}; }
 // ---- what is known of the render passes, and of the pass each command buffer is in ----
-struct Pass { VkRenderPass h; VkDevice d; VkSampleCountFlagBits samples; u32 colors; VkPipeline pipe; Pass*next; }; static Pass*passes[256]; static Lock passl; static u32 pslot(u64 h){ return (h>>4^h>>12)&255; }
-static void pass_add(VkDevice d,VkRenderPass h,VkSampleCountFlagBits s,u32 n){ Pass*p=(Pass*)calloc(1,sizeof(Pass)); p->h=h; p->d=d; p->samples=s; p->colors=n<8?n:8; passl.lock(); p->next=passes[pslot((u64)h)]; passes[pslot((u64)h)]=p; passl.unlock(); }
-API VkResult x_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo*c,const VkAllocationCallbacks*a,VkRenderPass*o){ VkResult r=D(vkCreateRenderPass)(d,c,a,o); if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r; }
-API VkResult x_vkCreateRenderPass2(VkDevice d,const VkRenderPassCreateInfo2*c,const VkAllocationCallbacks*a,VkRenderPass*o){ VkResult r=D(vkCreateRenderPass2)(d,c,a,o); if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r; }
+struct Pass { VkRenderPass h; VkDevice d; VkSampleCountFlagBits samples; u32 colors; VkImageLayout final_layout; VkPipeline pipe; Pass*next; }; static Pass*passes[256]; static Lock passl; static u32 pslot(u64 h){ return (h>>4^h>>12)&255; }
+static void pass_add(VkDevice d,VkRenderPass h,VkSampleCountFlagBits s,u32 n,VkImageLayout fl){ Pass*p=(Pass*)calloc(1,sizeof(Pass)); p->h=h; p->d=d; p->samples=s; p->colors=n<8?n:8; p->final_layout=fl; passl.lock(); p->next=passes[pslot((u64)h)]; passes[pslot((u64)h)]=p; passl.unlock(); }
+template<class SP> static bool subpass_self_reads(const SP&sp){
+  for(u32 i=0;i<sp.inputAttachmentCount;i++){
+    u32 ia=sp.pInputAttachments[i].attachment;
+    if(ia==VK_ATTACHMENT_UNUSED)continue;
+    for(u32 j=0;j<sp.colorAttachmentCount;j++)if(sp.pColorAttachments[j].attachment==ia)return true;
+  }
+  return false;
+}
+API VkResult x_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo*c,const VkAllocationCallbacks*a,VkRenderPass*o){
+  VkRenderPassCreateInfo patched=*c;
+  VkSubpassDependency*deps=nullptr;
+  VkAttachmentDescription*atts=nullptr;
+  bool need_att_patch=false;
+  for(u32 i=0;i<c->attachmentCount;i++){
+    if(remap_depth_format(d,c->pAttachments[i].format)!=c->pAttachments[i].format){ need_att_patch=true; break; }
+  }
+  if(need_att_patch&&c->attachmentCount){
+    atts=(VkAttachmentDescription*)calloc(c->attachmentCount,sizeof(*atts));
+    if(atts){
+      memcpy(atts,c->pAttachments,c->attachmentCount*sizeof(*atts));
+      for(u32 i=0;i<c->attachmentCount;i++)atts[i].format=remap_depth_format(d,atts[i].format);
+      patched.pAttachments=atts;
+    }
+  }
+  if(dev_supports_feedback_loop(d)&&!dev_supports_rast_order(d)){
+    u32 self_cnt=0;
+    for(u32 s=0;s<c->subpassCount;s++)if(subpass_self_reads(c->pSubpasses[s]))self_cnt++;
+    if(self_cnt){
+      deps=(VkSubpassDependency*)calloc(c->dependencyCount+self_cnt,sizeof(*deps));
+      if(deps){
+        if(c->dependencyCount)memcpy(deps,c->pDependencies,c->dependencyCount*sizeof(*deps));
+        u32 n=c->dependencyCount;
+        for(u32 s=0;s<c->subpassCount;s++){
+          if(!subpass_self_reads(c->pSubpasses[s]))continue;
+          bool found=false;
+          for(u32 k=0;k<n;k++)if(deps[k].srcSubpass==s&&deps[k].dstSubpass==s){ deps[k].dependencyFlags|=VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT; found=true; }
+          if(!found){
+            deps[n++]={s,s,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,VK_DEPENDENCY_BY_REGION_BIT|VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT};
+          }
+        }
+        patched.dependencyCount=n; patched.pDependencies=deps;
+      }
+    }
+  }
+  VkResult r=D(vkCreateRenderPass)(d,(deps||atts)?&patched:c,a,o);
+  free(deps); free(atts);
+  if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED){ u32 ai=c->pSubpasses[0].pColorAttachments[0].attachment; pass_add(d,*o,c->pAttachments[ai].samples,c->pSubpasses[0].colorAttachmentCount,c->pAttachments[ai].finalLayout); }
+  return r;
+}
+API VkResult x_vkCreateRenderPass2(VkDevice d,const VkRenderPassCreateInfo2*c,const VkAllocationCallbacks*a,VkRenderPass*o){
+  VkRenderPassCreateInfo2 patched=*c;
+  VkSubpassDependency2*deps=nullptr;
+  VkAttachmentDescription2*atts=nullptr;
+  bool need_att_patch=false;
+  for(u32 i=0;i<c->attachmentCount;i++){
+    if(remap_depth_format(d,c->pAttachments[i].format)!=c->pAttachments[i].format){ need_att_patch=true; break; }
+  }
+  if(need_att_patch&&c->attachmentCount){
+    atts=(VkAttachmentDescription2*)calloc(c->attachmentCount,sizeof(*atts));
+    if(atts){
+      memcpy(atts,c->pAttachments,c->attachmentCount*sizeof(*atts));
+      for(u32 i=0;i<c->attachmentCount;i++)atts[i].format=remap_depth_format(d,atts[i].format);
+      patched.pAttachments=atts;
+    }
+  }
+  if(dev_supports_feedback_loop(d)&&!dev_supports_rast_order(d)){
+    u32 self_cnt=0;
+    for(u32 s=0;s<c->subpassCount;s++)if(subpass_self_reads(c->pSubpasses[s]))self_cnt++;
+    if(self_cnt){
+      deps=(VkSubpassDependency2*)calloc(c->dependencyCount+self_cnt,sizeof(*deps));
+      if(deps){
+        if(c->dependencyCount)memcpy(deps,c->pDependencies,c->dependencyCount*sizeof(*deps));
+        u32 n=c->dependencyCount;
+        for(u32 s=0;s<c->subpassCount;s++){
+          if(!subpass_self_reads(c->pSubpasses[s]))continue;
+          bool found=false;
+          for(u32 k=0;k<n;k++)if(deps[k].srcSubpass==s&&deps[k].dstSubpass==s){ deps[k].dependencyFlags|=VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT; found=true; }
+          if(!found){
+            deps[n++]={VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,nullptr,s,s,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,VK_DEPENDENCY_BY_REGION_BIT|VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT,0};
+          }
+        }
+        patched.dependencyCount=n; patched.pDependencies=deps;
+      }
+    }
+  }
+  VkResult r=D(vkCreateRenderPass2)(d,(deps||atts)?&patched:c,a,o);
+  free(deps); free(atts);
+  if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED){ u32 ai=c->pSubpasses[0].pColorAttachments[0].attachment; pass_add(d,*o,c->pAttachments[ai].samples,c->pSubpasses[0].colorAttachmentCount,c->pAttachments[ai].finalLayout); }
+  return r;
+}
 API void x_vkDestroyRenderPass(VkDevice d,VkRenderPass h,const VkAllocationCallbacks*a){ Pass*q=nullptr; passl.lock(); for(Pass**p=&passes[pslot((u64)h)];*p;p=&(*p)->next)if((*p)->h==h){ q=*p; *p=q->next; break; } passl.unlock(); if(q){ if(q->pipe)D(vkDestroyPipeline)(d,q->pipe,nullptr); free(q); } D(vkDestroyRenderPass)(d,h,a); }
 // what a command buffer has set, to be put back after the blur. Slots are found by the buffer's address, eight are tried: several threads record at the same time, and a slot taken from another one would lose its blur (the background of a panel then missing for a picture)
 struct Cmd { VkCommandBuffer c; VkRenderPassBeginInfo b; VkClearValue clear[8]; VkRenderPassAttachmentBeginInfo at; VkImageView views[8]; VkPipeline pipe; VkViewport vp; VkRect2D sc; bool has_vp,has_sc; int npush; struct { VkPipelineLayout l; VkShaderStageFlags f; u32 o,n; u8 v[64]; } push[12]; Binds<VkPipelineLayout,VkDescriptorSet> sets; }; static Cmd cmds[512];
@@ -41,8 +129,16 @@ static Cmd&cmd_of(VkCommandBuffer c){ u32 h=(u32)((u64)c>>4^(u64)c>>12); for(u32
  auto fresh=[&](Cmd&s)->Cmd&{ memset((char*)&s+sizeof s.c,0,sizeof s-sizeof s.c); return s; }; for(u32 i=0;i<8;i++){ Cmd&s=cmds[(h+i)&511]; VkCommandBuffer none=VK_NULL_HANDLE; if(__atomic_compare_exchange_n(&s.c,&none,c,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fresh(s); }
  static u32 told; if(told++<5)LOG(5,"blur: no room for a command buffer"); Cmd&s=cmds[h&511]; __atomic_store_n(&s.c,c,__ATOMIC_RELEASE); return fresh(s); }
 static void cmd_drop(VkCommandBuffer c){ u32 h=(u32)((u64)c>>4^(u64)c>>12); for(u32 i=0;i<8;i++){ Cmd&s=cmds[(h+i)&511]; if(__atomic_load_n(&s.c,__ATOMIC_ACQUIRE)==c)__atomic_store_n(&s.c,(VkCommandBuffer)VK_NULL_HANDLE,__ATOMIC_RELEASE); } }
-static void cmd_begin(VkCommandBuffer c,const VkRenderPassBeginInfo*b){ Cmd&s=cmd_of(c); s.b=*b; s.b.pNext=nullptr; if(s.b.clearValueCount>8)s.b.clearValueCount=8; if(b->pClearValues)memcpy(s.clear,b->pClearValues,s.b.clearValueCount*sizeof(VkClearValue)); s.b.pClearValues=s.clear; if(auto*a=(const VkRenderPassAttachmentBeginInfo*)find(b->pNext,VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO))if(a->attachmentCount<=8){ s.at=*a; s.at.pNext=nullptr; memcpy(s.views,a->pAttachments,a->attachmentCount*sizeof(VkImageView)); s.at.pAttachments=s.views; s.b.pNext=&s.at; } }
-API VkResult x_vkBeginCommandBuffer(VkCommandBuffer c,const VkCommandBufferBeginInfo*b){ cmd_drop(c); return D(vkBeginCommandBuffer)(c,b); }
+static void cmd_begin(VkCommandBuffer c,const VkRenderPassBeginInfo*b){ Cmd&s=cmd_of(c); s.b=*b; s.b.pNext=nullptr; if(s.b.clearValueCount>8)s.b.clearValueCount=8; if(b->pClearValues)memcpy(s.clear,b->pClearValues,s.b.clearValueCount*sizeof(VkClearValue)); s.b.pClearValues=s.clear; if(auto*a=(const VkRenderPassAttachmentBeginInfo*)find(b->pNext,VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO))if(a->attachmentCount<=8){ s.at=*a; s.at.pNext=nullptr; memcpy(s.views,a->pAttachments,a->attachmentCount*sizeof(VkImageView)); s.at.pAttachments=s.views; s.b.pNext=&s.at; }
+  FbMap fm={};
+  if(b->framebuffer&&fb_get(b->framebuffer,&fm)&&fm.n){
+    VkImageLayout fl=VK_IMAGE_LAYOUT_GENERAL;
+    passl.lock(); for(Pass*p=passes[pslot((u64)b->renderPass)];p;p=p->next)if(p->h==b->renderPass){ fl=p->final_layout; break; } passl.unlock();
+    cmd_target_set(c,fm.imgs[0],fl);
+    pic_lock(); for(Pic*p=pics[slot((u64)fm.imgs[0])];p;p=p->next)if(p->h==(u64)fm.imgs[0]){ p->is_target=true; break; } pic_unlock();
+  }
+}
+API VkResult x_vkBeginCommandBuffer(VkCommandBuffer c,const VkCommandBufferBeginInfo*b){ cmd_drop(c); cmd_target_clear(c); return D(vkBeginCommandBuffer)(c,b); }
 API VkResult x_vkEndCommandBuffer(VkCommandBuffer c){ cmd_drop(c); return D(vkEndCommandBuffer)(c); }
 API void x_vkCmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo*b,VkSubpassContents s){ cmd_begin(c,b); D(vkCmdBeginRenderPass)(c,b,s); }
 API void x_vkCmdBeginRenderPass2(VkCommandBuffer c,const VkRenderPassBeginInfo*b,const VkSubpassBeginInfo*s){ cmd_begin(c,b); D(vkCmdBeginRenderPass2)(c,b,s); }
@@ -53,10 +149,34 @@ API void x_vkCmdSetScissor(VkCommandBuffer c,u32 f,u32 n,const VkRect2D*v){ if(!
 API void x_vkCmdPushConstants(VkCommandBuffer c,VkPipelineLayout l,VkShaderStageFlags f,u32 o,u32 n,const void*v){ Cmd&s=cmd_of(c); for(u32 at=0;at<n;at+=64){ u32 k=n-at<64?n-at:64; int i=0; while(i<s.npush&&(s.push[i].o!=o+at||s.push[i].n!=k||s.push[i].f!=f))i++; if(i<s.npush){ for(int j=i;j+1<s.npush;j++)s.push[j]=s.push[j+1]; s.npush--; } else if(s.npush==12){ for(int j=0;j<11;j++)s.push[j]=s.push[j+1]; s.npush--; } auto&p=s.push[s.npush++]; p.l=l; p.f=f; p.o=o+at; p.n=k; memcpy(p.v,(const u8*)v+at,k); }
  D(vkCmdPushConstants)(c,l,f,o,n,v); }
 // With hps_low the blur takes a set that HarmonyOS may have bound
-API void x_vkCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint p,VkPipelineLayout l,u32 first,u32 n,const VkDescriptorSet*s,u32 noff,const u32*off){ if(p==VK_PIPELINE_BIND_POINT_GRAPHICS){ u32 lim=set_limit(); if(lim&&blur_set(lim)==hps_low)cmd_of(c).sets.add(l,first,n,s,noff,off); } D(vkCmdBindDescriptorSets)(c,p,l,first,n,s,noff,off); }
+API void x_vkCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint p,VkPipelineLayout l,u32 first,u32 n,const VkDescriptorSet*s,u32 noff,const u32*off){
+  if(s)for(u32 i=0;i<n;i++)ds_mark_bound(s[i]);
+  if(p==VK_PIPELINE_BIND_POINT_GRAPHICS){ u32 lim=set_limit(); if(lim&&blur_set(lim)==hps_low)cmd_of(c).sets.add(l,first,n,s,noff,off); }
+  D(vkCmdBindDescriptorSets)(c,p,l,first,n,s,noff,off);
+}
 // ---- the blur ----
 struct Push { float from[4]; int size[2],taps[2]; float sigma[2],look[2],mask[4]; int at[2],flip; };
-struct Blur { VkDevice d; u32 set_index; VkPhysicalDeviceMemoryProperties memory; bool ok; VkSampler smp; VkDescriptorSetLayout set,none; VkPipelineLayout lay; VkPipeline shrink,across; VkShaderModule vs,fs; struct Room { int tid; u32 w,h; VkImage img[2]; VkImageView view[2]; } room[16]; Lock l; }; static Blur blurs[4];
+struct Blur { VkDevice d; u32 set_index; VkPhysicalDeviceMemoryProperties memory; bool ok; VkSampler smp; VkDescriptorSetLayout set,none; VkPipelineLayout lay; VkPipeline shrink,across; VkShaderModule vs,fs; struct Room { int tid; u32 w,h; VkImage img[2]; VkImageView view[2]; VkDeviceMemory mem[2]; } room[16]; Lock l; }; static Blur blurs[4];
+static void blur_destroy_dev(VkDevice d){
+  for(auto&b:blurs)if(b.d==d){
+    for(auto&r:b.room){
+      for(int i=0;i<2;i++){
+        if(r.view[i])D(vkDestroyImageView)(d,r.view[i],nullptr);
+        if(r.img[i])D(vkDestroyImage)(d,r.img[i],nullptr);
+        if(r.mem[i])D(vkFreeMemory)(d,r.mem[i],nullptr);
+      }
+    }
+    if(b.shrink)D(vkDestroyPipeline)(d,b.shrink,nullptr);
+    if(b.across)D(vkDestroyPipeline)(d,b.across,nullptr);
+    if(b.vs)D(vkDestroyShaderModule)(d,b.vs,nullptr);
+    if(b.fs)D(vkDestroyShaderModule)(d,b.fs,nullptr);
+    if(b.lay)D(vkDestroyPipelineLayout)(d,b.lay,nullptr);
+    if(b.set)D(vkDestroyDescriptorSetLayout)(d,b.set,nullptr);
+    if(b.none)D(vkDestroyDescriptorSetLayout)(d,b.none,nullptr);
+    if(b.smp)D(vkDestroySampler)(d,b.smp,nullptr);
+    memset(&b,0,sizeof b);
+  }
+}
 static VkShaderModule module(VkDevice d,const u32*p,size_t n){ VkShaderModuleCreateInfo c={VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; c.codeSize=n; c.pCode=p; VkShaderModule m=VK_NULL_HANDLE; D(vkCreateShaderModule)(d,&c,nullptr,&m); return m; }
 static VkPipeline compute(Blur&b,VkShaderModule m){ VkComputePipelineCreateInfo c={VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; c.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,m,"main"}; c.layout=b.lay; VkPipeline p=VK_NULL_HANDLE; D(vkCreateComputePipelines)(b.d,VK_NULL_HANDLE,1,&c,nullptr,&p); D(vkDestroyShaderModule)(b.d,m,nullptr); return p; }
 static bool blur_init(Blur&b){ VkDevice d=b.d;
@@ -78,10 +198,10 @@ static bool blur_init(Blur&b){ VkDevice d=b.d;
  b.vs=module(d,sh_all,sizeof sh_all); b.fs=shader(sh_down_5,sh_down_3);
  return b.shrink&&b.across&&b.vs&&b.fs; }
 // two pictures to work in, one pair for each thread that records: a thread's work goes to one queue, which does one blur after the other; two threads may use two queues at once. A pair that became too small is kept, the GPU may still be at it
-static bool blur_room(Blur&d,Blur::Room&b,u32 w,u32 h){ if(w<=b.w&&h<=b.h)return true; w=((w>b.w?w:b.w)+63)&~63u; h=((h>b.h?h:b.h)+63)&~63u; const auto&mp=d.memory; VkImage im[2]; VkImageView v[2];
- for(int i=0;i<2;i++){ VkImageCreateInfo c={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; c.imageType=VK_IMAGE_TYPE_2D; c.format=VK_FORMAT_R16G16B16A16_SFLOAT; c.extent={w,h,1}; c.mipLevels=c.arrayLayers=1; c.samples=VK_SAMPLE_COUNT_1_BIT; c.usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT; if(D(vkCreateImage)(d.d,&c,nullptr,&im[i]))return false; VkMemoryRequirements r; D(vkGetImageMemoryRequirements)(d.d,im[i],&r); u32 t=0; while(t<mp.memoryTypeCount&&!(r.memoryTypeBits>>t&1&&mp.memoryTypes[t].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))t++; VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,r.size,t}; VkDeviceMemory m; if(D(vkAllocateMemory)(d.d,&a,nullptr,&m)||D(vkBindImageMemory)(d.d,im[i],m,0))return false;
+static bool blur_room(Blur&d,Blur::Room&b,u32 w,u32 h){ if(w<=b.w&&h<=b.h)return true; w=((w>b.w?w:b.w)+63)&~63u; h=((h>b.h?h:b.h)+63)&~63u; const auto&mp=d.memory; VkImage im[2]={}; VkImageView v[2]={}; VkDeviceMemory dm[2]={};
+ for(int i=0;i<2;i++){ VkImageCreateInfo c={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; c.imageType=VK_IMAGE_TYPE_2D; c.format=VK_FORMAT_R16G16B16A16_SFLOAT; c.extent={w,h,1}; c.mipLevels=c.arrayLayers=1; c.samples=VK_SAMPLE_COUNT_1_BIT; c.usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT; if(D(vkCreateImage)(d.d,&c,nullptr,&im[i]))return false; VkMemoryRequirements r; D(vkGetImageMemoryRequirements)(d.d,im[i],&r); u32 t=0; while(t<mp.memoryTypeCount&&!(r.memoryTypeBits>>t&1&&mp.memoryTypes[t].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))t++; if(t>=mp.memoryTypeCount)t=r.memoryTypeBits?(u32)__builtin_ctz(r.memoryTypeBits):0u; VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,r.size,t}; if(D(vkAllocateMemory)(d.d,&a,nullptr,&dm[i])||D(vkBindImageMemory)(d.d,im[i],dm[i],0))return false;
   VkImageViewCreateInfo vi={VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image=im[i]; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=c.format; vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}; if(D(vkCreateImageView)(d.d,&vi,nullptr,&v[i]))return false; }
- for(int i=0;i<2;i++)b.img[i]=im[i],b.view[i]=v[i]; b.w=w; b.h=h; return true; }
+ for(int i=0;i<2;i++)b.img[i]=im[i],b.view[i]=v[i],b.mem[i]=dm[i]; b.w=w; b.h=h; return true; }
 static Blur::Room*blur_mine(Blur&b){ int t=(int)gettid(); for(auto&r:b.room)if(r.tid==t)return &r; for(auto&r:b.room)if(!r.tid){ r.tid=t; return &r; } return &b.room[t&15]; }
 static VkPipeline blur_pipe(Blur&b,Pass&p){ if(p.pipe)return p.pipe; VkPipelineShaderStageCreateInfo st[2]={{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,b.vs,"main"},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,b.fs,"main"}}; VkPipelineVertexInputStateCreateInfo vi={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; VkPipelineInputAssemblyStateCreateInfo ia={VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,nullptr,0,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
  VkPipelineViewportStateCreateInfo vp={VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,nullptr,0,1,nullptr,1,nullptr}; VkPipelineRasterizationStateCreateInfo rs={VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth=1; VkPipelineMultisampleStateCreateInfo ms={VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples=p.samples; VkPipelineDepthStencilStateCreateInfo ds={VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; VkPipelineColorBlendAttachmentState ba[8]={}; ba[0].colorWriteMask=15; VkPipelineColorBlendStateCreateInfo cb={VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount=p.colors; cb.pAttachments=ba;
@@ -89,7 +209,7 @@ static VkPipeline blur_pipe(Blur&b,Pass&p){ if(p.pipe)return p.pipe; VkPipelineS
 static void barrier(VkCommandBuffer c,VkPipelineStageFlags from,VkAccessFlags fa,VkPipelineStageFlags to,VkAccessFlags ta,u32 n=0,const VkImageMemoryBarrier*im=nullptr){ VkMemoryBarrier m={VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,fa,ta}; D(vkCmdPipelineBarrier)(c,from,to,0,1,&m,0,nullptr,n,im); }
 API void x_vkCmdDrawImageEffectHUAWEI(VkCommandBuffer c,const HpsInfo*i){ auto*g=(const HpsGauss*)find(i->pNext,HPS_GAUSS); Cmd&s=cmd_of(c); if(!g||!s.b.renderPass||!i->src||!i->to.extent.width||!i->to.extent.height)return;
  Pass*p; passl.lock(); for(p=passes[pslot((u64)s.b.renderPass)];p&&p->h!=s.b.renderPass;)p=p->next; passl.unlock(); if(!p){ LOG(6,"blur: unknown pass"); return; }
- static Lock all; all.lock(); Blur*b=nullptr; for(auto&x:blurs)if(x.d==p->d||!x.d){ b=&x; break; } if(b&&!b->d){ b->d=p->d; b->ok=blur_init(*b); LOG(5,"blur: %{public}s",b->ok?"ready":"no pipelines"); } u32 w=i->to.extent.width,h=i->to.extent.height; VkPipeline last=VK_NULL_HANDLE; Blur::Room*rm=nullptr; bool ok=b&&b->ok&&(rm=blur_mine(*b))&&blur_room(*b,*rm,w,h)&&(last=blur_pipe(*b,*p)); VkImage im[2]; VkImageView v[2]; if(ok)for(int k=0;k<2;k++)im[k]=rm->img[k],v[k]=rm->view[k]; all.unlock(); if(!ok){ LOG(6,"blur: not possible"); return; }
+ static pthread_mutex_t all=PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&all); Blur*b=nullptr; for(auto&x:blurs)if(x.d==p->d||!x.d){ b=&x; break; } if(b&&!b->d){ b->d=p->d; b->ok=blur_init(*b); LOG(5,"blur: %{public}s",b->ok?"ready":"no pipelines"); } u32 w=i->to.extent.width,h=i->to.extent.height; VkPipeline last=VK_NULL_HANDLE; Blur::Room*rm=nullptr; bool ok=b&&b->ok&&(rm=blur_mine(*b))&&blur_room(*b,*rm,w,h)&&(last=blur_pipe(*b,*p)); VkImage im[2]; VkImageView v[2]; if(ok)for(int k=0;k<2;k++)im[k]=rm->img[k],v[k]=rm->view[k]; pthread_mutex_unlock(&all); if(!ok){ LOG(6,"blur: not possible"); return; }
  // a pass cannot compute: it is ended and begun again. HarmonyOS makes a picture of its own for every blur, nothing is in it yet
  Push u={}; float fw=i->from.extent.width,fh=i->from.extent.height; u.from[0]=i->from.offset.x; u.from[1]=i->from.offset.y; u.from[2]=fw; u.from[3]=fh; u.size[0]=w; u.size[1]=h; u.look[0]=g->look?g->look[0]:1; u.look[1]=g->look?g->look[1]:1; if(g->mask){ u32 m=*g->mask; for(int k=0;k<3;k++)u.mask[k]=(m>>(16-8*k)&255)/255.f; u.mask[3]=(m>>24)/255.f; } u.at[0]=i->to.offset.x; u.at[1]=i->to.offset.y; u.flip=i->flip;
  auto tap=[](float a,float b){ int n=(int)(a/b/2+.99f); return n<1?1:n>16?16:n; }; u.taps[0]=tap(fw,w); u.taps[1]=tap(fh,h);
