@@ -44,8 +44,8 @@ if [ ! -f "$SRC/.patched-$MESA_COMMIT" ]; then
     echo "[mesa] patched Mesa $MESA_COMMIT ready"
 fi
 
-# 2. Build Zink + HarmonyOS EGL/GLES (matches drivers/mesa/mesa.sh: no LLVM,
-#    uses cxxshim/cxxgl so output depends only on musl libc.so)
+# 2. Build Zink + HarmonyOS EGL/GLES (no LLVM; uses cxxshim/cxxgl so output
+#    depends only on musl libc.so)
 if [ "$TARGET" = "all" ] || [ "$TARGET" = "zink" ]; then
     echo "[mesa] building Zink + HarmonyOS EGL/GLES..."
     CXXDIR="$(ls -d "$S"/include/c++/* | head -1)"

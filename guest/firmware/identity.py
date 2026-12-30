@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """HarmonyOS PC device identity and kernel command line builder.
 
-Mirrors the identity rules in shared/src/commonMain/kotlin/Identity.kt so host
-provisioning scripts and VM launchers produce identical parameters without
-requiring a JVM runtime.
+Generates deterministic HarmonyOS PC device identity metadata and `/proc/cmdline`
+parameters for host provisioning scripts and microVM launchers.
 """
 from __future__ import annotations
 

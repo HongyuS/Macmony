@@ -5,10 +5,10 @@ Downloads, SHA-256 verifies, and unpacks official Huawei HOTA firmware packages
 (default: MateBook Pro HAD-W24, HarmonyOS 7.0.0.105 SP10) into an external data
 directory outside any git repository.
 
-Format parsing (ZIP64 EOCD, packageinfo.mbn, update.bin TLV type-5 manifest,
-per-partition SHA-256 verification, gzipped CPIO recovery ramdisk, and rootfs
-symlink layout) matches shared/src/jvmMain/kotlin/Firmware.kt, using the
-natively compiled native/image.cc unpacker for EROFS and ext4 partition images.
+Format parsing handles ZIP64 EOCD, packageinfo.mbn, update.bin TLV type-5
+manifests, per-partition SHA-256 verification, gzipped CPIO recovery ramdisks,
+and rootfs symlink layouts, using the natively compiled guest/firmware/image.cc
+unpacker for EROFS and ext4 partition images.
 """
 from __future__ import annotations
 
@@ -528,14 +528,14 @@ def unpack_ramdisk(image_path: Path, recovery_dir: Path) -> int:
                 files_extracted += 1
 
 
-# ---- Native EROFS/ext4 unpacker builder (native/image.cc) ----
+# ---- Native EROFS/ext4 unpacker builder (guest/firmware/image.cc) ----
 
 
 def build_native_image_tool(cache_dir: Path) -> Path:
-    """Compile native/image.cc natively with clang++/g++ into an external OS/arch cache."""
-    src = REPO_ROOT / "native" / "image.cc"
+    """Compile guest/firmware/image.cc natively with clang++/g++ into an external OS/arch cache."""
+    src = REPO_ROOT / "guest" / "firmware" / "image.cc"
     if not src.is_file():
-        raise FileNotFoundError(f"Expected native/image.cc at {src}")
+        raise FileNotFoundError(f"Expected guest/firmware/image.cc at {src}")
     cache_dir.mkdir(parents=True, exist_ok=True)
     arch = os.uname().machine
     binary = cache_dir / f"image-{sys.platform}-{arch}"
@@ -551,7 +551,7 @@ def build_native_image_tool(cache_dir: Path) -> Path:
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         tmp_bin.unlink(missing_ok=True)
-        raise RuntimeError(f"Failed to build native/image.cc:\n{res.stderr.strip()}")
+        raise RuntimeError(f"Failed to build guest/firmware/image.cc:\n{res.stderr.strip()}")
     os.replace(tmp_bin, binary)
     return binary
 
@@ -826,7 +826,7 @@ def unpack_firmware(
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 if res.returncode != 0:
                     raise RuntimeError(
-                        f"native/image unpack failed for {part.name} (rc={res.returncode}): "
+                        f"guest/firmware/image unpack failed for {part.name} (rc={res.returncode}): "
                         f"{res.stdout.strip()} {res.stderr.strip()}"
                     )
                 out_text = res.stdout.strip()
@@ -997,7 +997,7 @@ def verify_container(
     for prob in cmdline_problems:
         errors.append(f"cmdline: {prob}")
 
-    # Verify per-partition byte accounting against native/image.cc reported bytes.
+    # Verify per-partition byte accounting against guest/firmware/image.cc reported bytes.
     partition_audit: dict[str, dict[str, object]] = {}
     total_byte_delta = 0
     host_case_sensitive = is_case_sensitive_fs(container_dir)

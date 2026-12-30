@@ -1,87 +1,92 @@
-<p align="center">
-  <img src="docs/header.svg" alt="Droidmony" width="880">
-</p>
+# Macmony
 
-<p align="center">
-  An app that runs HarmonyOS on Android phones, without root or a virtual machine.
-</p>
+Run HarmonyOS 7 PC natively on Apple Silicon Macs running **macOS 27+** via a lightweight 4 KB-page ARM64 Linux microVM, Virtio-GPU Venus hardware graphics, and native Metal presentation.
 
-<p align="center">
-  <a href="#getting-started">Getting started</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="docs/building.md">Build</a> ·
-  <a href="README.ja.md">日本語</a> ·
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#requirements">Requirements</a> ·
+  <a href="#building">Building</a> ·
+  <a href="#acknowledgements">Acknowledgements</a> ·
   <a href="README.zh.md">简体中文</a>
 </p>
 
 ---
 
-Droidmony starts HUAWEI's own HarmonyOS 7 on your Android phone. Its programs run directly on the phone's CPU, and Droidmony's runtime takes the kernel's place. Besides the HarmonyOS of the Pura 70 Pro+, it also runs the desktop one of the MateBook Pro.
+Macmony runs HUAWEI's desktop HarmonyOS 7 PC (`MateBook Pro`, `HAD-W24`) inside a lightweight `Virtualization.framework` microVM on Apple Silicon. Because Apple Silicon runs 16 KB host pages while HarmonyOS binaries expect 4 KB pages, Macmony boots a minimal 4 KB-page ARM64 Linux 6.12 kernel with a userspace container runtime (`msh`) and custom macOS 27 Virtio/Metal host bridges.
 
-> **Work in progress.** Expect rough edges. Snapdragon phones are supported; Mali and Immortalis GPUs are on trial: on a Xiaomi 15T Pro (Dimensity 9400+, Immortalis-G925) it starts, and the lock screen, the home screen and the settings are drawn right, and an Honor 30 Pro (Kirin 990 5G, Mali-G76 MP16) reaches the home screen and runs apps via the optional `drivers/mali/kirin.sh` build. Other Mali phones are untested: [which Mali GPUs may work, and pictures](docs/mali.md).
+## Features
 
-## What it can do
+- **Hardware-accelerated GPU & 120 Hz Metal display**: Virtio-GPU Venus (`VZCustomVirtioDevice` + `VZVirtioSharedMemoryRegion`) backed by `virglrenderer` and **KosmicKrisp** (Vulkan 1.4 on Metal, with runtime-selectable MoltenVK fallback), zero-copy `MTLHeap` scanout, persistent host `VkPipelineCache`, 120 Hz `CAMetalDisplayLink` with VSync phase-lead scheduling, live window auto-resize, true macOS Full Screen, and native hardware cursor overlay.
+- **Extended Dynamic Range (EDR) & hardware video decode**: 10-bit/16-bit Display P3 / Rec.2100 HLG & PQ HDR pipeline over `.rgba16Float` Metal layers, paired with macOS VideoToolbox hardware H.264/HEVC decoding and asynchronous zero-copy NV12/P010 `MTLHeap` GPU blits.
+- **Native macOS desktop & ecosystem integration**:
+  - Live Mac ↔ VM system state sync (`AF_VSOCK` port `5005`): MacBook battery level/charging state, adaptive Wi-Fi / wired Ethernet connectivity, timezone, Dark Mode appearance, and opt-in on-demand Location Services (GNSS HAL).
+  - Native 1:1 mouse pointer, MacBook multi-finger trackpad gestures & scroll, CJK IME, bidirectional clipboard, and VirtioFS shared folders (`Docs/Shared`).
+  - CoreAudio Virtio-Sound output and opt-in microphone capture.
+  - Native macOS 27 USB passthrough (`VZXHCIControllerConfiguration` + `VZUSBPassthroughDevice`) with live FAT32 (including CP936 Chinese filenames), exFAT, and NTFS hot-plug, Safe Eject, and clean unmount on shutdown.
+  - Local `.hap` package signing and sideloading directly from macOS, plus VM suspend/resume and APFS sparse disk expansion.
+- **Native SwiftUI macOS app**: Control window, dedicated VM display window, 4-tab Settings (`Display`, `Hardware`, `Devices`, `Storage`), English and Simplified Chinese localization, and Developer ID + Hardened Runtime signing support.
 
-- **Several containers.** Keep the phone's and the desktop's HarmonyOS side by side, each with its own apps and data.
-- **GPU graphics.** The interface, its glass effects and WebGL are drawn by the phone's GPU, on 120 Hz screens too.
-- **Sound, cameras and sensors.** HarmonyOS uses the phone's speaker, microphone, cameras, flashlight, vibration and motion sensors.
-- **In step with your phone.** Network, SIM status, battery, screen brightness, clock and time zone follow Android.
-- **Install `.hap` apps.** Unsigned ones too: Droidmony signs them on the phone.
-- **Change what is inside.** Edit the model and serial number, open a root shell, read the logs, or start HUAWEI's own recovery.
-- **Three-finger menu.** Swipe down for the on-screen PC keyboard, the performance overlay and power options. A button on the screen can open it too.
+## Architecture
 
-## Not supported yet
+| Layer | Directory | Role |
+|---|---|---|
+| **macOS Host App & VMM** | `macos/` | Swift/Metal macOS 27 `Virtualization.framework` host, custom Virtio-GPU Venus device, 120 Hz Metal display, VideoToolbox decoder, USB passthrough, system sync server, HAP signer, SwiftUI app & CLI |
+| **Host `virglrenderer` Venus** | `macos/Vendor/`, `macos/Sources/MacmonyVirgl/` | macOS ARM64 `virglrenderer` build scripts, `MTLHeap` export/import & persistent pipeline cache/QoS patches, Objective-C++ bridge |
+| **Guest 4 KB Linux Kernel** | `guest/kernel/` | ARM64 Linux 6.12 (`CONFIG_ARM64_4K_PAGES=y`) config, virtio/USB/filesystem patches, and initramfs |
+| **Guest Firmware & Rootfs** | `guest/firmware/` | MateBook Pro HOTA firmware inspector, SHA-256 verifier, native EROFS/ext4 unpacker (`image.cc`), and sparse ext4 rootfs builder |
+| **Guest Runtime & VDI Drivers** | `runtime/`, `drivers/`, `guest/runtime/`, `chip/`, `overlay/`, `guest/sideload/` | `msh` HarmonyOS container runtime, Venus Vulkan ICD front-end + SPIR-V sanitizer, `AF_VSOCK` display/cursor/audio/video/input/clipboard/sys-sync/sideload bridges, GNSS HAL, software TEE |
 
-These are the next things to work on, in no fixed order. Help is welcome.
+For a deeper overview of the HarmonyOS userspace runtime and graphics translation layer, see [docs/how-it-works.md](docs/how-it-works.md).
 
-- **GPUs other than Adreno and Mali.** Phones with Xclipse or PowerVR cannot run HarmonyOS yet, nor can older Mali GPUs such as G57, G68, G77 and G78 ([the list](docs/mali.md)).
-- **Downloads from AppGallery.** It asks for a certificate that only HUAWEI's own devices carry ([why](docs/appgallery.md)). Signing in with a HUAWEI ID works, and `.hap` files can be installed from Droidmony.
-- **Calls and SMS.** The SIM's status is shown, but HarmonyOS cannot use it to call or text.
-- **Bluetooth, NFC and location.**
-- **Fingerprint.**
-- **USB.** HarmonyOS does not see devices on the USB port; only keyboards and mice are passed on by Android. Debugging works over Wi-Fi only, and has not been tried in full.
-- **Alarms while the phone sleeps.** HarmonyOS cannot wake Android.
-- **System updates from inside HarmonyOS.** They have not been confirmed to work.
-- **Camera modes.** Portrait, night and pro mode take the same picture as photo mode.
-- **HDR.** It can be switched on, but is still on trial.
-- **Several containers running at once.** You can keep many, but only one runs at a time.
-- **Other models.** Only the firmware of the Pura 70 Pro+ and the MateBook Pro has been tried.
+## Requirements
 
-## How it works
+- **Apple Silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 27 or later**
+- **Xcode** (macOS 27 SDK) and Homebrew build tools (`meson`, `ninja`, `pkg-config`, `python3`)
+- **Vulkan SDK** providing KosmicKrisp (`libkosmickrisp_icd.json`, default) or MoltenVK (`MoltenVK_icd.json`)
+- A Linux ARM64 container runtime (such as OrbStack or Docker) for building the guest kernel, musl runtime/drivers, and ext4 rootfs
+- At least **30 GiB** of free disk space outside the git repository for firmware downloads and container images
 
-Each HarmonyOS process is an ordinary Linux process inside the app. What Android's kernel lacks, and the system calls an app may not make, are handled by Droidmony's runtime.
+> **Note on USB passthrough signing**: Native `VZUSBPassthroughDevice` passthrough requires a macOS Developer Portal provisioning profile authorizing `com.apple.developer.accessory-access.usb` for `org.macmony.app`. `macos/Makefile` automatically detects and embeds a matching local profile when present and safely omits the entitlement on unprovisioned local builds.
 
-Graphics go to the phone's GPU through Mesa's Turnip driver (Adreno) or PanVK (Mali), with a layer added for HarmonyOS. Drivers of Droidmony's own connect the display, touch, sound, video, cameras, sensors, vibration, Wi-Fi and SIM to Android.
+## Building
 
-More in [docs/how-it-works.md](docs/how-it-works.md).
+1. **Build host `virglrenderer` (Venus)**:
+   ```bash
+   ./macos/Vendor/build_virglrenderer.sh
+   ```
+   See [macos/Vendor/README.md](macos/Vendor/README.md) for backend and Vulkan SDK options.
 
-## Getting started
+2. **Build the macOS app, CLI, and run Swift tests**:
+   ```bash
+   cd macos
+   make app && make test
+   ```
+   Optional signing & notarization overrides: `MACMONY_CODESIGN_IDENTITY`, `MACMONY_PROVISIONING_PROFILE`, and `make notarize MACMONY_NOTARY_PROFILE=<profile>`.
 
-1. Download the APK from the [releases](https://github.com/NarYuki/Droidmony/releases/latest) and install it, or [build it yourself](docs/building.md).
-2. Open Droidmony and lift the limits on battery and processes in its setup. HarmonyOS runs more than 100 processes.
-3. Create a container. The app downloads the firmware from HUAWEI's server (7 GB, or 12 GB for the desktop), or takes an update package you already have.
-4. Start it, and go through the setup guide.
+3. **Build the 4 KB guest Linux kernel & initramfs**:
+   See [guest/kernel/README.md](guest/kernel/README.md).
 
-Android 12 and Linux 4.19 or newer are needed. Making a container needs 13 GB of free storage, or 22 GB for the desktop.
+4. **Provision HarmonyOS PC firmware & stage guest runtime/drivers**:
+   See [guest/firmware/README.md](guest/firmware/README.md) and [guest/runtime/README.md](guest/runtime/README.md).
 
-## Taking part
+## Known Limitations
 
-Faults, requests and reports on phones are welcome as [issues](https://github.com/NarYuki/Droidmony/issues/new/choose), questions in the [discussions](https://github.com/NarYuki/Droidmony/discussions). [CONTRIBUTING.md](CONTRIBUTING.md) says how, also for pull requests. Translations into your language are welcome: [how to translate](docs/translating.md). Please report security problems [in private](SECURITY.md).
+- **macOS 27+ on Apple Silicon only**: Intel Macs and macOS 26 or earlier are not supported.
+- **AppGallery downloads**: AppGallery requires device-bound HUAWEI hardware certificates ([explanation](docs/appgallery.md)). Signing in with a HUAWEI ID works, and `.hap` packages can be sideloaded directly from Macmony.
+- **Camera passthrough & rich-media clipboard**: Planned for upcoming updates (plain-text bidirectional clipboard is currently supported).
+- **No firmware included**: This repository contains no HUAWEI firmware images; firmware must be downloaded and provisioned locally.
 
-## Legal
+## Contributing & Security
 
-Droidmony is an independent project, not affiliated with or endorsed by Huawei or Google. HarmonyOS, HUAWEI, Pura, MateBook and AppGallery are trademarks of Huawei; Android is a trademark of Google LLC. This repository contains no HUAWEI firmware.
+See [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh.md)) for contribution guidelines, commit conventions, and pull requests. Please report security issues privately per [SECURITY.md](SECURITY.md).
 
-The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the [Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
+## Legal & License
 
-## License
+Macmony is an independent open-source project and is not affiliated with or endorsed by Huawei or Apple. HarmonyOS, HUAWEI, MateBook, and AppGallery are trademarks of Huawei; macOS, Apple Silicon, Metal, and VideoToolbox are trademarks of Apple Inc.
 
-[AGPL-3.0](LICENSE). Other people's work stays under its own license: [THIRD_PARTY.md](THIRD_PARTY.md).
+Licensed under [AGPL-3.0](LICENSE). Third-party components remain under their respective licenses ([THIRD_PARTY.md](THIRD_PARTY.md)).
 
 ## Acknowledgements
 
-Droidmony was inspired by [iDroid](https://github.com/tiann/iDroid). Our heartfelt thanks to its authors.
-
-The port to Mali GPUs is by [adamk324](https://github.com/adamk324). It builds on Mesa's PanVK and on the patches of [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) for Arm's kernel driver.
-
-Optional privileged bridging (such as system-level WLAN scanning and switching) uses RikkaApps' [Shizuku-API](https://github.com/RikkaApps/Shizuku-API), with [HSSkyBoy/Shizuku](https://github.com/HSSkyBoy/Shizuku) as the design reference and recommended Shizuku version.
+Macmony is a fork of **[NarYuki/Droidmony](https://github.com/NarYuki/Droidmony)** and builds directly on its HarmonyOS container runtime (`msh`), VDI driver interfaces, HPS frosted-glass Vulkan blur, software TEE, and firmware unpacking foundations. Huge thanks to the Droidmony authors and contributors, as well as [iDroid](https://github.com/tiann/iDroid), [Mesa](https://mesa3d.org/) (Venus, Zink, KosmicKrisp), and [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer).
