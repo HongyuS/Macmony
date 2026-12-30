@@ -1600,6 +1600,7 @@ public final class DisplayMetalView: NSView {
     private var scrollFilter = TrackpadScrollFilter()
     private var touchpadReportedFingerCount: Int = 0
     private var nextTouchpadTrackingID: Int32 = 1
+    private var lastTouchpadEventTimestamp: TimeInterval?
 
     private var trackingArea: NSTrackingArea?
     private let observerBag = WindowObserverBag()
@@ -2636,16 +2637,21 @@ public final class DisplayMetalView: NSView {
             touchpadContacts.removeValue(forKey: key)
         }
 
+        var anyPositionChanged = false
         for (key, touch) in activeByKey {
             let pos = InputEventBuilder.normalizedToTouchpad(
                 x: Double(touch.normalizedPosition.x),
                 y: Double(touch.normalizedPosition.y)
             )
             if var existing = touchpadContacts[key] {
-                existing.x = pos.x
-                existing.y = pos.y
-                touchpadContacts[key] = existing
+                if existing.x != pos.x || existing.y != pos.y {
+                    anyPositionChanged = true
+                    existing.x = pos.x
+                    existing.y = pos.y
+                    touchpadContacts[key] = existing
+                }
             } else if let slot = allocateTouchpadSlot() {
+                anyPositionChanged = true
                 touchpadContacts[key] = TrackedTouchpadFinger(
                     slot: slot,
                     trackingID: allocateTouchpadTrackingID(),
@@ -2676,10 +2682,12 @@ public final class DisplayMetalView: NSView {
             }
             let prevCount = touchpadReportedFingerCount
             touchpadReportedFingerCount = 0
+            let deltaTenthsMs = computeTouchpadDeltaTenthsMs(for: event.timestamp, resetAfter: true)
             let packets = InputEventBuilder.touchpadFrame(
                 activeContacts: [],
                 releasedSlots: releasedSlots.sorted(),
-                previousFingerCount: prevCount
+                previousFingerCount: prevCount,
+                deltaTenthsMs: deltaTenthsMs
             )
             if !packets.isEmpty {
                 onInputPackets?(packets)
@@ -2694,9 +2702,11 @@ public final class DisplayMetalView: NSView {
         let sortedKeys = touchpadContacts.keys.sorted {
             (touchpadContacts[$0]?.slot ?? 0) < (touchpadContacts[$1]?.slot ?? 0)
         }
+        var anyNewContact = false
         for key in sortedKeys {
             guard var state = touchpadContacts[key] else { continue }
             let isNew = !state.announced
+            if isNew { anyNewContact = true }
             state.announced = true
             touchpadContacts[key] = state
             frameContacts.append(
@@ -2710,10 +2720,22 @@ public final class DisplayMetalView: NSView {
             )
         }
 
+        // Skip redundant zero-delta frames when finger set and quantized positions are unchanged
+        // so libinput never sees spurious dx=0/dy=0 velocity dips during slow 2-finger scrolling.
+        if !anyPositionChanged && !anyNewContact && releasedSlots.isEmpty && touchpadReportedFingerCount == frameContacts.count {
+            return
+        }
+
+        let deltaTenthsMs = computeTouchpadDeltaTenthsMs(
+            for: event.timestamp,
+            resetAfter: false,
+            isGestureStart: (touchpadReportedFingerCount == 0)
+        )
         let packets = InputEventBuilder.touchpadFrame(
             activeContacts: frameContacts,
             releasedSlots: releasedSlots.sorted(),
-            previousFingerCount: touchpadReportedFingerCount
+            previousFingerCount: touchpadReportedFingerCount,
+            deltaTenthsMs: deltaTenthsMs
         )
         touchpadReportedFingerCount = frameContacts.count
         if !packets.isEmpty {
@@ -2721,11 +2743,26 @@ public final class DisplayMetalView: NSView {
         }
     }
 
+    private func computeTouchpadDeltaTenthsMs(
+        for timestamp: TimeInterval,
+        resetAfter: Bool,
+        isGestureStart: Bool = false
+    ) -> UInt16 {
+        defer {
+            lastTouchpadEventTimestamp = resetAfter ? nil : timestamp
+        }
+        guard !isGestureStart, let prev = lastTouchpadEventTimestamp else {
+            return 0
+        }
+        return InputEventBuilder.encodeDeltaTenthsMs(timestamp - prev)
+    }
+
     private func cancelActiveTouchpadTouches() {
         let wasActive = scrollFilter.touchpadGestureActive
         let releasedSlots = touchpadContacts.values.filter(\.announced).map(\.slot).sorted()
         touchpadContacts.removeAll()
         scrollFilter.cancelGesture()
+        lastTouchpadEventTimestamp = nil
         let prevCount = touchpadReportedFingerCount
         touchpadReportedFingerCount = 0
         if wasActive {
@@ -2752,13 +2789,66 @@ public final class DisplayMetalView: NSView {
         return super.performKeyEquivalent(with: event)
     }
 
+    /// Mac virtual key codes for non-printable navigation, editing, and function keys that MUST
+    /// always travel as raw Linux `EV_KEY` events and NEVER be routed through IME text injection.
+    nonisolated private static let nonTextKeyCodes: Set<UInt16> = [
+        0x24, // Return
+        0x30, // Tab
+        0x33, // Backspace
+        0x35, // Escape
+        0x4C, // Keypad Enter
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x6D, 0x6F, // F3, F5..F12
+        0x72, // Help / Insert
+        0x73, // Home
+        0x74, // Page Up
+        0x75, // Forward Delete
+        0x76, // F4
+        0x77, // End
+        0x78, // F2
+        0x79, // Page Down
+        0x7A, // F1
+        0x7B, // Left Arrow
+        0x7C, // Right Arrow
+        0x7D, // Down Arrow
+        0x7E, // Up Arrow
+    ]
+
+    /// Returns `true` ONLY for genuine printable non-ASCII text commits (e.g. CJK IME characters,
+    /// accented letters, emoji), strictly rejecting AppKit Private Use Area function keys
+    /// (`U+F700..U+F8FF`, such as Left/Right/Up/Down Arrow, Home, End, F1–F12) and control chars.
+    nonisolated public static func shouldCommitCharactersAsIME(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        characters: String?
+    ) -> Bool {
+        let disallowedMods = modifiers.intersection([.command, .control, .option])
+        guard disallowedMods.isEmpty else { return false }
+        guard !nonTextKeyCodes.contains(keyCode) else { return false }
+        guard let chars = characters, !chars.isEmpty else { return false }
+
+        var hasPrintableNonASCII = false
+        for scalar in chars.unicodeScalars {
+            let v = scalar.value
+            // Reject ASCII control characters, DEL, C1 controls, and ALL Unicode Private Use Areas
+            // (which include AppKit NSUpArrowFunctionKey..NSF35FunctionKey U+F700..U+F8FF).
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+                || (v >= 0xE000 && v <= 0xF8FF) || v >= 0xF0000
+            {
+                return false
+            }
+            if v >= 0xA0 {
+                hasPrintableNonASCII = true
+            }
+        }
+        return hasPrintableNonASCII
+    }
+
     public override func keyDown(with event: NSEvent) {
-        let mods = event.modifierFlags.intersection([.command, .control, .option])
-        if mods.isEmpty,
-           let chars = event.characters,
-           !chars.isEmpty,
-           chars.unicodeScalars.contains(where: { $0.value >= 0x80 })
-        {
+        if Self.shouldCommitCharactersAsIME(
+            keyCode: event.keyCode,
+            modifiers: event.modifierFlags,
+            characters: event.characters
+        ), let chars = event.characters {
             onCommitText?(chars)
             return
         }
