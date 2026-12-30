@@ -110,9 +110,12 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
     private var accessories: [UInt64: AAUSBAccessory] = [:]
     private var itemsByID: [UInt64: USBAccessoryItem] = [:]
     private var attachedDevices: [UInt64: VZUSBPassthroughDevice] = [:]
+    private var inFlightRegistryIDs: Set<UInt64> = []
     private var lastErrorMessage: String?
 
     public var onDevicesChanged: (@Sendable ([USBAccessoryItem]) -> Void)?
+    /// Fired when a new USB accessory is dynamically connected (e.g. assigned via macOS menu bar).
+    public var onAccessoryConnected: (@Sendable (USBAccessoryItem) -> Void)?
     public var onStatusError: (@Sendable (String?) -> Void)?
 
     public override init() {
@@ -229,18 +232,30 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
             )))
             return
         }
-        if attachedDevices[registryID] != nil {
+        if attachedDevices[registryID] != nil || inFlightRegistryIDs.contains(registryID) {
             lock.unlock()
             completion(.success(()))
             return
         }
+        inFlightRegistryIDs.insert(registryID)
+        let title = itemsByID[registryID]?.displayTitle ?? "0x\(String(registryID, radix: 16))"
         lock.unlock()
+
+        Self.logger.info("Attaching USB accessory \(title, privacy: .public) (registryID=0x\(String(registryID, radix: 16), privacy: .public))")
+        if ProcessInfo.processInfo.environment["MACMONY_USB_LOG"] == "1" {
+            fputs("USB_PASSTHROUGH_ATTACH_BEGIN id=0x\(String(registryID, radix: 16)) name=\(title)\n", stderr)
+            fflush(stderr)
+        }
 
         let passthroughCfg = VZUSBPassthroughDeviceConfiguration(device: accessory)
         let passthroughDevice: VZUSBPassthroughDevice
         do {
             passthroughDevice = try VZUSBPassthroughDevice(configuration: passthroughCfg)
         } catch {
+            lock.lock()
+            inFlightRegistryIDs.remove(registryID)
+            lock.unlock()
+            Self.logger.error("Failed to create VZUSBPassthroughDevice for \(title, privacy: .public): \(error.localizedDescription, privacy: .public)")
             completion(.failure(error))
             return
         }
@@ -254,6 +269,7 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
             switch result {
             case .success:
                 self.lock.lock()
+                self.inFlightRegistryIDs.remove(registryID)
                 self.attachedDevices[registryID] = deviceBox.device
                 if var item = self.itemsByID[registryID] {
                     item.isAttached = true
@@ -262,9 +278,23 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
                 let snapshot = self.sortedItemsLocked()
                 let cb = self.onDevicesChanged
                 self.lock.unlock()
+                Self.logger.info("Attached USB accessory \(title, privacy: .public) OK")
+                if ProcessInfo.processInfo.environment["MACMONY_USB_LOG"] == "1" {
+                    fputs("USB_PASSTHROUGH_ATTACH=OK id=0x\(String(registryID, radix: 16)) name=\(title)\n", stderr)
+                    fflush(stderr)
+                }
                 cb?(snapshot)
                 completion(.success(()))
             case .failure(let error):
+                self.lock.lock()
+                self.inFlightRegistryIDs.remove(registryID)
+                self.lock.unlock()
+                let nsErr = error as NSError
+                Self.logger.error("Attach USB accessory \(title, privacy: .public) failed: \(nsErr.domain, privacy: .public) code=\(nsErr.code) \(nsErr.localizedDescription, privacy: .public)")
+                if ProcessInfo.processInfo.environment["MACMONY_USB_LOG"] == "1" {
+                    fputs("USB_PASSTHROUGH_ATTACH=FAIL id=0x\(String(registryID, radix: 16)) domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)\n", stderr)
+                    fflush(stderr)
+                }
                 completion(.failure(error))
             }
         }
@@ -277,19 +307,23 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
         lock.lock()
-        guard let device = attachedDevices[registryID] else {
+        guard let device = attachedDevices[registryID], !inFlightRegistryIDs.contains(registryID) else {
             lock.unlock()
             completion(.success(()))
             return
         }
+        inFlightRegistryIDs.insert(registryID)
+        let title = itemsByID[registryID]?.displayTitle ?? "0x\(String(registryID, radix: 16))"
         lock.unlock()
 
+        Self.logger.info("Detaching USB accessory \(title, privacy: .public)")
         vm.detachUSBPassthroughDevice(device) { [weak self] result in
             guard let self else {
                 completion(result)
                 return
             }
             self.lock.lock()
+            self.inFlightRegistryIDs.remove(registryID)
             self.attachedDevices.removeValue(forKey: registryID)
             if var item = self.itemsByID[registryID] {
                 item.isAttached = false
@@ -298,6 +332,11 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
             let snapshot = self.sortedItemsLocked()
             let cb = self.onDevicesChanged
             self.lock.unlock()
+            if case .failure(let error) = result {
+                Self.logger.error("Detach USB accessory \(title, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            } else {
+                Self.logger.info("Detached USB accessory \(title, privacy: .public) OK")
+            }
             cb?(snapshot)
             completion(result)
         }
@@ -306,6 +345,7 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
     /// Clears all attached-device tracking (e.g. when the VM stops).
     public func markAllDetached() {
         lock.lock()
+        inFlightRegistryIDs.removeAll()
         attachedDevices.removeAll()
         for key in itemsByID.keys {
             itemsByID[key]?.isAttached = false
@@ -321,6 +361,7 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
         lock.lock()
         let matchingIDs = attachedDevices.compactMap { (id, dev) in dev === device ? id : nil }
         for id in matchingIDs {
+            inFlightRegistryIDs.remove(id)
             attachedDevices.removeValue(forKey: id)
             itemsByID[id]?.isAttached = false
         }
@@ -328,6 +369,7 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
         let cb = onDevicesChanged
         lock.unlock()
         if !matchingIDs.isEmpty {
+            Self.logger.info("USB passthrough device disconnected by framework (count=\(matchingIDs.count))")
             cb?(snapshot)
         }
     }
@@ -337,21 +379,36 @@ public final class USBPassthroughManager: NSObject, AAUSBAccessoryListener, @unc
     public func usbAccessoryDidConnect(_ usbAccessory: AAUSBAccessory) {
         lock.lock()
         upsertAccessoryLocked(usbAccessory)
+        let connectedItem = itemsByID[usbAccessory.registryID]
         let snapshot = sortedItemsLocked()
         let cb = onDevicesChanged
+        let connectCB = onAccessoryConnected
         lock.unlock()
+        if let item = connectedItem {
+            Self.logger.info("USB accessory connected: \(item.displayTitle, privacy: .public) (\(item.formattedID, privacy: .public), id=0x\(String(item.id, radix: 16), privacy: .public))")
+            if ProcessInfo.processInfo.environment["MACMONY_USB_LOG"] == "1" {
+                fputs("USB_ACCESSORY_CONNECTED id=0x\(String(item.id, radix: 16)) vidpid=\(item.formattedID) name=\(item.displayTitle)\n", stderr)
+                fflush(stderr)
+            }
+        }
         cb?(snapshot)
+        if let item = connectedItem {
+            connectCB?(item)
+        }
     }
 
     public func usbAccessoryDidDisconnect(_ usbAccessory: AAUSBAccessory) {
         let regID = usbAccessory.registryID
         lock.lock()
+        let name = itemsByID[regID]?.displayTitle ?? "0x\(String(regID, radix: 16))"
         accessories.removeValue(forKey: regID)
         itemsByID.removeValue(forKey: regID)
         attachedDevices.removeValue(forKey: regID)
+        inFlightRegistryIDs.remove(regID)
         let snapshot = sortedItemsLocked()
         let cb = onDevicesChanged
         lock.unlock()
+        Self.logger.info("USB accessory disconnected: \(name, privacy: .public) (id=0x\(String(regID, radix: 16), privacy: .public))")
         cb?(snapshot)
     }
 

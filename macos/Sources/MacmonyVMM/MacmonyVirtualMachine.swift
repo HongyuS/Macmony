@@ -409,12 +409,13 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
     }
 
-    /// Attaches a macOS 27 `VZUSBPassthroughDevice` to the VM's XHCI controller on `vmQueue`.
-    public func attachUSBPassthroughDevice(
-        _ device: VZUSBPassthroughDevice,
+    /// Attaches any macOS 27 `VZUSBDevice` (`VZUSBPassthroughDevice` or `VZUSBMassStorageDevice`)
+    /// to the VM's XHCI controller on `vmQueue`.
+    public func attachUSBDevice(
+        _ device: any VZUSBDevice,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
-        let box = USBDeviceBox(device)
+        let box = AnyUSBDeviceBox(device)
         vmQueue.async {
             guard let controller = self.vm.usbControllers.first else {
                 completion(.failure(MacmonyVMMError.vmStateOperationFailed(
@@ -433,12 +434,12 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
     }
 
-    /// Detaches a macOS 27 `VZUSBPassthroughDevice` from the VM's XHCI controller on `vmQueue`.
-    public func detachUSBPassthroughDevice(
-        _ device: VZUSBPassthroughDevice,
+    /// Detaches any macOS 27 `VZUSBDevice` from the VM's XHCI controller on `vmQueue`.
+    public func detachUSBDevice(
+        _ device: any VZUSBDevice,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
-        let box = USBDeviceBox(device)
+        let box = AnyUSBDeviceBox(device)
         vmQueue.async {
             guard let controller = self.vm.usbControllers.first else {
                 completion(.success(()))
@@ -451,6 +452,78 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                     completion(.success(()))
                 }
             }
+        }
+    }
+
+    /// Attaches a macOS 27 `VZUSBPassthroughDevice` to the VM's XHCI controller on `vmQueue`.
+    public func attachUSBPassthroughDevice(
+        _ device: VZUSBPassthroughDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        attachUSBDevice(device, completion: completion)
+    }
+
+    /// Detaches a macOS 27 `VZUSBPassthroughDevice` from the VM's XHCI controller on `vmQueue`.
+    public func detachUSBPassthroughDevice(
+        _ device: VZUSBPassthroughDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        detachUSBDevice(device, completion: completion)
+    }
+
+    /// Synchronously hot-attaches a raw disk image as a `VZUSBMassStorageDevice` onto the live VM's
+    /// XHCI controller, exercising the identical guest `xhci_hcd -> usb-storage -> /dev/sdX` path.
+    public func attachUSBMassStorage(
+        imageURL: URL,
+        readOnly: Bool = false,
+        timeoutSeconds: Double = 10.0
+    ) throws -> VZUSBMassStorageDevice {
+        guard FileManager.default.fileExists(atPath: imageURL.path) else {
+            throw MacmonyVMMError.missingFile(kind: "USB disk image", path: imageURL.path)
+        }
+        let attachment = try VZDiskImageStorageDeviceAttachment(
+            url: imageURL,
+            readOnly: readOnly,
+            cachingMode: .cached,
+            synchronizationMode: .fsync
+        )
+        let cfg = VZUSBMassStorageDeviceConfiguration(attachment: attachment)
+        let device = VZUSBMassStorageDevice(configuration: cfg)
+        let sem = DispatchSemaphore(value: 0)
+        let errBox = ErrorBox()
+        attachUSBDevice(device) { result in
+            if case .failure(let err) = result {
+                errBox.set(err)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + timeoutSeconds) == .success else {
+            throw MacmonyVMMError.vmStateOperationFailed(operation: "usb-attach", detail: "timed out")
+        }
+        if let err = errBox.get() {
+            throw err
+        }
+        return device
+    }
+
+    /// Synchronously hot-detaches a previously attached `VZUSBMassStorageDevice` from the live VM.
+    public func detachUSBMassStorage(
+        _ device: VZUSBMassStorageDevice,
+        timeoutSeconds: Double = 10.0
+    ) throws {
+        let sem = DispatchSemaphore(value: 0)
+        let errBox = ErrorBox()
+        detachUSBDevice(device) { result in
+            if case .failure(let err) = result {
+                errBox.set(err)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + timeoutSeconds) == .success else {
+            throw MacmonyVMMError.vmStateOperationFailed(operation: "usb-detach", detail: "timed out")
+        }
+        if let err = errBox.get() {
+            throw err
         }
     }
 
@@ -1190,9 +1263,9 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     }
 }
 
-private final class USBDeviceBox: @unchecked Sendable {
-    let device: VZUSBPassthroughDevice
-    init(_ device: VZUSBPassthroughDevice) {
+private final class AnyUSBDeviceBox: @unchecked Sendable {
+    let device: any VZUSBDevice
+    init(_ device: any VZUSBDevice) {
         self.device = device
     }
 }

@@ -16,6 +16,8 @@ enum HeadlessInputAction: Sendable {
     case scroll(dx: Int32, dy: Int32, delaySec: Double)
     case text(utf8: String, delaySec: Double)
     case netToggle(connected: Bool, delaySec: Double)
+    case attachUSBDisk(path: String, readOnly: Bool, delaySec: Double)
+    case detachUSBDisk(delaySec: Double)
     case wait(seconds: Double)
     case capture(path: String, delaySec: Double)
 
@@ -30,6 +32,8 @@ enum HeadlessInputAction: Sendable {
         case .scroll(let dx, let dy, let d): return "scroll:\(dx),\(dy)@\(d)"
         case .text(let s, let d): return "text:\(s.count)chars@\(d)"
         case .netToggle(let on, let d): return "net:\(on ? "on" : "off")@\(d)"
+        case .attachUSBDisk(let p, let ro, let d): return "attach_usb:\(p)\(ro ? ":ro" : "")@\(d)"
+        case .detachUSBDisk(let d): return "detach_usb@\(d)"
         case .wait(let s): return "wait:\(s)"
         case .capture(let p, let d): return "capture:\(p)@\(d)"
         }
@@ -154,6 +158,8 @@ func printUsage() {
       --virtio-gpu-scanout          Present/capture Virtio-GPU KMS scanout frames instead of AF_VSOCK frames
       --network <nat|unplugged|none> Guest networking mode: nat (default), unplugged (NIC without link), or none (omit NIC)
       --network-toggle <on|off>[@s] Hot-plug or unplug NAT link live after settle (repeatable)
+      --attach-usb-disk <img[:ro]>[@s] Hot-plug a raw disk image as a USB Mass Storage device after settle (repeatable)
+      --detach-usb-disk[@s]         Hot-unplug the most recently attached USB Mass Storage device (repeatable)
       --mac-address <addr>          Virtio-NET MAC address (default: 52:54:00:4d:43:01)
       --no-audio                    Disable Virtio-SND CoreAudio device
       --enable-mic                  Enable Virtio-SND CoreAudio microphone input stream
@@ -199,6 +205,22 @@ func parseResizeSpec(_ spec: String) -> ResizeSpec {
     }
     let delay = atParts.count == 2 ? (Double(atParts[1]) ?? 0.0) : 0.0
     return ResizeSpec(width: w, height: h, delaySec: max(0.0, delay))
+}
+
+func parseAttachUSBDiskSpec(_ spec: String) -> HeadlessInputAction {
+    let atParts = spec.split(separator: "@", maxSplits: 1).map(String.init)
+    var pathPart = atParts[0]
+    var readOnly = false
+    if pathPart.hasSuffix(":ro") {
+        readOnly = true
+        pathPart = String(pathPart.dropLast(3))
+    }
+    guard !pathPart.isEmpty else {
+        fputs("Invalid --attach-usb-disk '\(spec)': expected <path[:ro]>[@<delay_s>]\n", stderr)
+        exit(2)
+    }
+    let delay = atParts.count == 2 ? max(0.0, Double(atParts[1]) ?? 0.0) : 0.0
+    return .attachUSBDisk(path: pathPart, readOnly: readOnly, delaySec: delay)
 }
 
 func parseInputAction(_ spec: String) -> HeadlessInputAction {
@@ -287,6 +309,14 @@ func parseInputAction(_ spec: String) -> HeadlessInputAction {
         let delay = atParts.count == 2 ? (Double(atParts[1]) ?? 0.0) : 0.0
         return .capture(path: atParts[0], delaySec: max(0.0, delay))
     }
+    if spec.hasPrefix("attach_usb:") {
+        return parseAttachUSBDiskSpec(String(spec.dropFirst("attach_usb:".count)))
+    }
+    if spec == "detach_usb" || spec.hasPrefix("detach_usb@") {
+        let atParts = spec.split(separator: "@", maxSplits: 1).map(String.init)
+        let delay = atParts.count == 2 ? max(0.0, Double(atParts[1]) ?? 0.0) : 0.0
+        return .detachUSBDisk(delaySec: delay)
+    }
     fputs("Unknown --input-action '\(spec)'\n", stderr)
     exit(2)
 }
@@ -366,6 +396,15 @@ func loadInputScript(_ path: String) -> [HeadlessInputAction] {
             case "wait", "sleep":
                 let sec = (obj["seconds"] as? NSNumber)?.doubleValue ?? delay
                 actions.append(.wait(seconds: max(0.0, sec)))
+            case "attach_usb", "attach_usb_disk":
+                guard let imgPath = obj["path"] as? String, !imgPath.isEmpty else {
+                    fputs("Invalid attach_usb entry in --input-script \(path)\n", stderr)
+                    exit(2)
+                }
+                let ro = (obj["readOnly"] as? Bool) ?? (obj["read_only"] as? Bool) ?? false
+                actions.append(.attachUSBDisk(path: imgPath, readOnly: ro, delaySec: max(0.0, delay)))
+            case "detach_usb", "detach_usb_disk":
+                actions.append(.detachUSBDisk(delaySec: max(0.0, delay)))
             default:
                 fputs("Unknown action type '\(kind)' in --input-script \(path)\n", stderr)
                 exit(2)
@@ -504,6 +543,21 @@ func parseArgs() -> CLIConfig {
                 fputs("Invalid --network-toggle '\(raw)': expected on|off[@delay_s]\n", stderr)
                 exit(2)
             }
+        case "--attach-usb-disk":
+            cfg.inputActions.append(parseAttachUSBDiskSpec(nextValue(arg)))
+        case "--detach-usb-disk":
+            var delay: Double = 0.0
+            if i + 1 < args.count, !args[i + 1].hasPrefix("-") {
+                let candidate = args[i + 1].hasPrefix("@") ? String(args[i + 1].dropFirst()) : args[i + 1]
+                if let parsed = Double(candidate), parsed >= 0.0 {
+                    delay = parsed
+                    i += 1
+                }
+            }
+            cfg.inputActions.append(.detachUSBDisk(delaySec: delay))
+        case let s where s.hasPrefix("--detach-usb-disk@"):
+            let delay = max(0.0, Double(s.dropFirst("--detach-usb-disk@".count)) ?? 0.0)
+            cfg.inputActions.append(.detachUSBDisk(delaySec: delay))
         case "--mac-address":
             cfg.macAddress = nextValue(arg)
         case "--no-audio":
@@ -594,6 +648,9 @@ final class HeadlessCaptureState: @unchecked Sendable {
     private(set) var afterInputFrameStats: DisplayFrameStats?
     private(set) var afterInputFrameSeq: UInt64 = 0
     private(set) var inputActionsExecuted: Int = 0
+    private(set) var usbDiskAttachCount: Int = 0
+    private(set) var usbDiskDetachCount: Int = 0
+    private var attachedUSBMassStorageDevices: [VZUSBMassStorageDevice] = []
     private(set) var resizeObservedDims: (UInt32, UInt32)?
     private(set) var clipboardH2GOk: Bool = false
     private(set) var clipboardG2HOk: Bool = false
@@ -1064,6 +1121,48 @@ final class HeadlessCaptureState: @unchecked Sendable {
                     let cy = curSnap.state?.y ?? -1
                     print("INLINE_FRAME_CAPTURED path=\(outPath) cursor=(\(cx),\(cy)) ok=\(ok ? "true" : "false")")
                     fflush(stdout)
+
+                case .attachUSBDisk(let imgPath, let readOnly, let delay):
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    if let vm = self.vm {
+                        do {
+                            let dev = try vm.attachUSBMassStorage(
+                                imageURL: URL(fileURLWithPath: imgPath),
+                                readOnly: readOnly
+                            )
+                            self.lock.lock()
+                            self.attachedUSBMassStorageDevices.append(dev)
+                            self.usbDiskAttachCount += 1
+                            self.inputActionsExecuted += 1
+                            self.lock.unlock()
+                            print("USB_DISK_ATTACHED path=\(imgPath) read_only=\(readOnly ? "true" : "false")")
+                        } catch {
+                            print("USB_DISK_ATTACH_FAILED path=\(imgPath) error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    }
+
+                case .detachUSBDisk(let delay):
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    self.lock.lock()
+                    let dev = self.attachedUSBMassStorageDevices.popLast()
+                    self.lock.unlock()
+                    if let vm = self.vm, let dev {
+                        do {
+                            try vm.detachUSBMassStorage(dev)
+                            self.lock.lock()
+                            self.usbDiskDetachCount += 1
+                            self.inputActionsExecuted += 1
+                            self.lock.unlock()
+                            print("USB_DISK_DETACHED")
+                        } catch {
+                            print("USB_DISK_DETACH_FAILED error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    } else {
+                        print("USB_DISK_DETACH_FAILED error=no_attached_usb_disk")
+                        fflush(stdout)
+                    }
                 }
             }
 
@@ -1888,6 +1987,8 @@ func runHeadless(
             "afterInputFrameUniqueColors": afterStats?.uniqueColors ?? 0,
             "afterInputFrameSeq": state.afterInputFrameSeq,
             "inputActionsExecuted": state.inputActionsExecuted,
+            "usbDiskAttachCount": state.usbDiskAttachCount,
+            "usbDiskDetachCount": state.usbDiskDetachCount,
             "inputConnectCount": stats.inputConnectCount,
             "inputPacketsSent": stats.inputPacketsSent,
             "clipboardConnectCount": stats.clipboardConnectCount,
@@ -2322,6 +2423,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             let actions = cfg.inputActions
             let settleDelay = max(14.0, cfg.settleSeconds)
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + settleDelay) { [weak vm] in
+                var attachedUSBDisks: [VZUSBMassStorageDevice] = []
                 for action in actions {
                     guard let vm else { break }
                     switch action {
@@ -2359,6 +2461,32 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
                         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                         let res = counters.captureComposited(vm: vm, to: outPath)
                         print("INLINE_FRAME_CAPTURED path=\(outPath) cursor=(\(res.cx),\(res.cy)) ok=\(res.ok ? "true" : "false")")
+                        fflush(stdout)
+                    case .attachUSBDisk(let imgPath, let readOnly, let delay):
+                        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                        do {
+                            let dev = try vm.attachUSBMassStorage(
+                                imageURL: URL(fileURLWithPath: imgPath),
+                                readOnly: readOnly
+                            )
+                            attachedUSBDisks.append(dev)
+                            print("USB_DISK_ATTACHED path=\(imgPath) read_only=\(readOnly ? "true" : "false")")
+                        } catch {
+                            print("USB_DISK_ATTACH_FAILED path=\(imgPath) error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    case .detachUSBDisk(let delay):
+                        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                        if let dev = attachedUSBDisks.popLast() {
+                            do {
+                                try vm.detachUSBMassStorage(dev)
+                                print("USB_DISK_DETACHED")
+                            } catch {
+                                print("USB_DISK_DETACH_FAILED error=\(error.localizedDescription)")
+                            }
+                        } else {
+                            print("USB_DISK_DETACH_FAILED error=no_attached_usb_disk")
+                        }
                         fflush(stdout)
                     }
                 }

@@ -174,6 +174,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public var enableMicrophone: Bool
     public var enableClipboard: Bool
     public var enableSideload: Bool
+    public var autoAttachUSB: Bool
 
     // Host System Sync
     public var syncBattery: Bool
@@ -212,6 +213,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         enableMicrophone: Bool = false,
         enableClipboard: Bool = true,
         enableSideload: Bool = true,
+        autoAttachUSB: Bool = true,
         syncBattery: Bool = true,
         syncNetwork: Bool = true,
         syncTimezoneAndAppearance: Bool = true,
@@ -247,6 +249,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         self.enableMicrophone = enableMicrophone
         self.enableClipboard = enableClipboard
         self.enableSideload = enableSideload
+        self.autoAttachUSB = autoAttachUSB
         self.syncBattery = syncBattery
         self.syncNetwork = syncNetwork
         self.syncTimezoneAndAppearance = syncTimezoneAndAppearance
@@ -287,6 +290,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         enableMicrophone = try c.decodeIfPresent(Bool.self, forKey: .enableMicrophone) ?? d.enableMicrophone
         enableClipboard = try c.decodeIfPresent(Bool.self, forKey: .enableClipboard) ?? d.enableClipboard
         enableSideload = try c.decodeIfPresent(Bool.self, forKey: .enableSideload) ?? d.enableSideload
+        autoAttachUSB = try c.decodeIfPresent(Bool.self, forKey: .autoAttachUSB) ?? d.autoAttachUSB
         syncBattery = try c.decodeIfPresent(Bool.self, forKey: .syncBattery) ?? d.syncBattery
         syncNetwork = try c.decodeIfPresent(Bool.self, forKey: .syncNetwork) ?? d.syncNetwork
         syncTimezoneAndAppearance = try c.decodeIfPresent(Bool.self, forKey: .syncTimezoneAndAppearance) ?? d.syncTimezoneAndAppearance

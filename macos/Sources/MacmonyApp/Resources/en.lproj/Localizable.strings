@@ -146,6 +146,8 @@
 "settings.devices.clipboard" = "Bidirectional Clipboard & IME";
 "settings.devices.sideload" = "Official .hap Sideloading";
 "settings.devices.section.usb" = "USB Passthrough";
+"settings.devices.usb.autoAttach" = "Auto-Attach Assigned USB Accessories";
+"settings.devices.usb.connectedBadge" = "Connected";
 "settings.devices.usb.noDevices" = "No USB accessories detected";
 "settings.devices.usb.attach" = "Attach";
 "settings.devices.usb.detach" = "Detach";

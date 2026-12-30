@@ -225,20 +225,29 @@ struct ContainerSettingsView: View {
 
             Section {
                 if store.usbPassthroughEntitled {
+                    Toggle(L10n.tr("settings.devices.usb.autoAttach"), isOn: $store.profile.autoAttachUSB)
+
                     if store.usbAccessories.isEmpty {
                         Text(L10n.tr("settings.devices.usb.noDevices"))
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.usbAccessories) { item in
                             LabeledContent {
-                                Button(
-                                    item.isAttached
-                                        ? L10n.tr("settings.devices.usb.detach")
-                                        : L10n.tr("settings.devices.usb.attach")
-                                ) {
-                                    store.toggleUSBAccessoryAttachment(item)
+                                HStack(spacing: 8) {
+                                    if item.isAttached {
+                                        Label(L10n.tr("settings.devices.usb.connectedBadge"), systemImage: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
+                                    Button(
+                                        item.isAttached
+                                            ? L10n.tr("settings.devices.usb.detach")
+                                            : L10n.tr("settings.devices.usb.attach")
+                                    ) {
+                                        store.toggleUSBAccessoryAttachment(item)
+                                    }
+                                    .disabled(store.runState != .running || store.usbBusyAccessoryIDs.contains(item.id))
                                 }
-                                .disabled(store.runState != .running)
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.displayTitle)

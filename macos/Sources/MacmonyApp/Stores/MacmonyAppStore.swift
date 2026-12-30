@@ -79,6 +79,7 @@ public final class MacmonyAppStore {
     public var usbPassthroughEntitled: Bool = false
     public var usbPassthroughBundleID: String = "org.macmony.app"
     public var usbAccessories: [USBAccessoryItem] = []
+    public var usbBusyAccessoryIDs: Set<UInt64> = []
     public var usbPassthroughError: String?
 
     /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
@@ -114,6 +115,14 @@ public final class MacmonyAppStore {
                 self?.usbAccessories = items
             }
         }
+        usbManager.onAccessoryConnected = { [weak self] item in
+            Task { @MainActor [weak self] in
+                guard let self, self.runState == .running, self.profile.autoAttachUSB, !item.isAttached else {
+                    return
+                }
+                self.attachUSBAccessory(item)
+            }
+        }
         usbManager.onStatusError = { [weak self] err in
             Task { @MainActor [weak self] in
                 self?.usbPassthroughError = err
@@ -127,25 +136,39 @@ public final class MacmonyAppStore {
 
     // MARK: - USB Passthrough Controls
 
+    public func attachUSBAccessory(_ item: USBAccessoryItem) {
+        guard let instance = vm, runState == .running, !usbBusyAccessoryIDs.contains(item.id) else { return }
+        usbPassthroughError = nil
+        usbBusyAccessoryIDs.insert(item.id)
+        let regID = item.id
+        usbManager.attach(registryID: regID, to: instance) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.usbBusyAccessoryIDs.remove(regID)
+                if case .failure(let error) = result {
+                    self.usbPassthroughError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     public func toggleUSBAccessoryAttachment(_ item: USBAccessoryItem) {
-        guard let instance = vm, runState == .running else { return }
+        guard let instance = vm, runState == .running, !usbBusyAccessoryIDs.contains(item.id) else { return }
         usbPassthroughError = nil
         if item.isAttached {
-            usbManager.detach(registryID: item.id, from: instance) { [weak self] result in
-                if case .failure(let error) = result {
-                    Task { @MainActor [weak self] in
-                        self?.usbPassthroughError = error.localizedDescription
+            usbBusyAccessoryIDs.insert(item.id)
+            let regID = item.id
+            usbManager.detach(registryID: regID, from: instance) { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.usbBusyAccessoryIDs.remove(regID)
+                    if case .failure(let error) = result {
+                        self.usbPassthroughError = error.localizedDescription
                     }
                 }
             }
         } else {
-            usbManager.attach(registryID: item.id, to: instance) { [weak self] result in
-                if case .failure(let error) = result {
-                    Task { @MainActor [weak self] in
-                        self?.usbPassthroughError = error.localizedDescription
-                    }
-                }
-            }
+            attachUSBAccessory(item)
         }
     }
 
@@ -320,6 +343,7 @@ public final class MacmonyAppStore {
         fresh.enableMicrophone = profile.enableMicrophone
         fresh.enableClipboard = profile.enableClipboard
         fresh.enableSideload = profile.enableSideload
+        fresh.autoAttachUSB = profile.autoAttachUSB
         fresh.syncBattery = profile.syncBattery
         fresh.syncNetwork = profile.syncNetwork
         fresh.syncTimezoneAndAppearance = profile.syncTimezoneAndAppearance
@@ -930,6 +954,7 @@ public final class MacmonyAppStore {
         systemMonitorHub?.stop()
         systemMonitorHub = nil
         usbManager.markAllDetached()
+        usbBusyAccessoryIDs.removeAll()
         inputBridge.setVM(nil)
         vm?.setExternalVsyncEnabled(false)
         vm = nil

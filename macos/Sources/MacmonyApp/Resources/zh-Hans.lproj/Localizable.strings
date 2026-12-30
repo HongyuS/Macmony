@@ -146,6 +146,8 @@
 "settings.devices.clipboard" = "双向剪贴板与输入法";
 "settings.devices.sideload" = "官方 .hap 应用安装";
 "settings.devices.section.usb" = "USB 直通";
+"settings.devices.usb.autoAttach" = "自动连接分配的 USB 外设";
+"settings.devices.usb.connectedBadge" = "已连接";
 "settings.devices.usb.noDevices" = "未检测到 USB 外设";
 "settings.devices.usb.attach" = "连接";
 "settings.devices.usb.detach" = "断开";
