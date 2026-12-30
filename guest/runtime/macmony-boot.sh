@@ -95,12 +95,15 @@ if [ -f "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml" ]; then
     sed -i "s|<dpi>[0-9][0-9]*</dpi>|<dpi>${CFG_DPI}</dpi>|" "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml" 2>/dev/null || true
 fi
 
-# Ensure DRM render/card and ALSA sound nodes are accessible to guest services
+# Ensure DRM render/card, ALSA sound, and FUSE nodes are accessible to guest services
 if [ -d /dev/dri ]; then
     chmod 0666 /dev/dri/* 2>/dev/null || true
 fi
 if [ -d /dev/snd ]; then
     chmod 0666 /dev/snd/* 2>/dev/null || true
+fi
+if [ -e /dev/fuse ]; then
+    chmod 0666 /dev/fuse 2>/dev/null || true
 fi
 
 # Sync guest network state into HarmonyOS rootfs (/etc/resolv.conf and $RUN/net).
@@ -277,9 +280,9 @@ if [ -w /proc/sys/net/core/wmem_max ]; then
     echo 8388608 > /proc/sys/net/core/wmem_max || true
 fi
 
-# Clean stale runtime files and per-boot dev/unix + dev/__parameters__ state
-rm -rf "$ROOT/dev/unix" "$ROOT/dev/__parameters__"
-mkdir -p "$ROOT/dev/unix/socket" "$ROOT/dev/__parameters__" "$ROOT/dev/memcg" "$ROOT/dev/cpuset" "$ROOT/dev/cpuctl"
+# Clean stale runtime files and per-boot dev/unix + dev/block + dev/__parameters__ state
+rm -rf "$ROOT/dev/unix" "$ROOT/dev/block" "$ROOT/dev/__parameters__"
+mkdir -p "$ROOT/dev/unix/socket" "$ROOT/dev/block" "$ROOT/dev/__parameters__" "$ROOT/dev/memcg" "$ROOT/dev/cpuset" "$ROOT/dev/cpuctl"
 rm -f "$RUN/arena" "$RUN/rt.log" "$RUN/kmsg" "$RUN"/ns.*
 : > "$RUN/rt.log"
 : > "$RUN/kmsg"
@@ -447,7 +450,7 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
                 tee /tmp/hilog.log | \
                 while IFS= read -r line; do
                     case "$line" in
-                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*mshsys*|*mshgnss*|*msh.wifi*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
+                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*mshsys*|*mshgnss*|*msh.wifi*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*StorageDaemon*|*StorageManager*|*DiskManager*|*disk_manager*|*storage_daemon*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
                             echo "[HILOG] $line"
                             ;;
                     esac
@@ -564,6 +567,24 @@ kill_rootfs_holders() {
     done
 }
 
+# Cleanly unmount any mounted external USB/FUSE volumes under $ROOT/mnt/data/
+# by inspecting /proc/mounts directly (handles FUSE ENOTCONN even after daemon exit;
+# FUSE overlay first, then underlying block mount) so USB volumes flush cleanly and
+# /mnt/rootfs unmounts without a dirty journal.
+unmount_external_volumes() {
+    for sub in external_fuse external dvr voldata; do
+        prefix="$ROOT/mnt/data/$sub/"
+        awk -v p="$prefix" 'index($2, p) == 1 { print $2 }' /proc/mounts 2>/dev/null | \
+        while IFS= read -r mp; do
+            [ -n "$mp" ] || continue
+            umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        done
+    done
+}
+
+# Flush & unmount external USB/FUSE filesystems before terminating FUSE daemons
+unmount_external_volumes
+
 kill_rootfs_holders TERM
 sleep 0.4
 kill_rootfs_holders KILL
@@ -574,6 +595,7 @@ exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 if [ -n "${SHARED_BIND_DIR:-}" ]; then
     umount "$SHARED_BIND_DIR" 2>/dev/null || umount -l "$SHARED_BIND_DIR" 2>/dev/null || true
 fi
+unmount_external_volumes
 sync
 echo "MACMONY_GRACEFUL_SHUTDOWN_DONE rc=$RC"
 exit "$RC"

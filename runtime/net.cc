@@ -2,6 +2,7 @@
 // kernel's side of that talk (netlink, interface ioctls, DHCP) is played here: "wlan0" while Android is on Wi-Fi, "rmnet0" for mobile data (drivers/sim/ril.cc), a cable "eth0" for anything else, all with the address Android gave the phone.
 // Data goes straight through Android's own sockets.
 #include "arena.h"
+#include "usb_util.h"
 extern char root[]; extern int rootlen;
 struct Nlh{ u32 len; u16 type,flags; u32 seq,pid; };
 struct Un{ u16 fam; char p[108]; };
@@ -38,6 +39,17 @@ void net_changed(){ static u32 last=~0u; Cfg c=cfg(); bool on=carrier(ETH,c); if
 /// The kernel's news about devices (uevents), as far as the app tells any (the battery): `msh -d` gives what it writes into run/uevent to whoever listens; lines there, strings with a zero at the end on the way.
 void uev_tell(){ static u64 last; char b[400]; memcpy(b,root,rootlen); memcpy(b+rootlen,"/../run/uevent",15); i64 f=sc(N_openat,-100,(u64)b,02000000); if(f<0)return; static char m[2048]; i64 n=sc(N_read,(u64)f,(u64)m,sizeof m); sc(N_close,(u64)f); if(n<=0)return;
   u64 h=1469598103934665603ull; for(i64 i=0;i<n;i++){ h=(h^(u8)m[i])*1099511628211ull; if(m[i]=='\n')m[i]=0; } if(h==last)return; last=h; tell_all(15,m,(u32)n); } // the same as before: another file of run has changed
+/// Relay real Linux kernel USB/block hot-plug uevents from `kfd` (NETLINK_KOBJECT_UEVENT, nl_groups=1)
+/// to HarmonyOS listeners (`storage_daemon`, `usb_service`), excluding internal VM disks (vd*, loop*, ram*, zram*).
+void uev_kernel(int kfd){
+  static char m[4096];
+  for(;;){
+    i64 n=sc(207,kfd,(u64)m,sizeof m-1,0x40,0,0);
+    if(n<=0)break;
+    m[n]=0;
+    if(msh_usb::uev_want(m,n))tell_all(15,m,(u32)n);
+  }
+}
 /// HarmonyOS counts the traffic of each interface with a program in the kernel (bpf), which Android does not let an app have. Its table is played here, from what the app writes into /dev/msh/traffic:
 /// a line per interface, its number and the packets and bytes that came and went. They are those of this app alone, so of all that runs in HarmonyOS. Other tables do not exist.
 i64 net_bpf(int cmd,u32*a,u64 size){ static u64 ino; if(!a||size<32)return -EINVAL; u64 st[16]; auto same=[&](u32 fd){ return ino&&!sc(N_fstat,fd,(u64)st)&&st[1]==ino; };
@@ -63,7 +75,7 @@ bool net_send(u64*x,i64&r){ int p=which(x[0]); if(p<0)return false; r=asked(x[0]
 bool net_sendmsg(u64*x,i64&r){ int p=which(x[0]); if(p<0)return false; u64*h=(u64*)x[1]; u64(*v)[2]=(u64(*)[2])h[2]; alignas(8) u8 b[4096]; u64 n=0; for(u64 i=0;i<h[3];i++){ if(n+v[i][1]>sizeof b){ r=-90; return true; } memcpy(b+n,(void*)v[i][0],v[i][1]); n+=v[i][1]; } r=asked(x[0],p,b,n); return true; }
 bool net_bind(u64*x,bool conn,i64&r){ u32 id; if(!x[1])return false; u16 fam=*(u16*)x[1]; if(fam==2&&*(u16*)(x[1]+2)==(conn?0x4300:0x4400)){ r=conn?-101:0; return true; } if(fam!=16&&fam!=17)return false; int p=which(x[0],&id); if(p<0)return false; if(p>=IP){ if(p<=ARP)listen_on(p,id); r=0; return true; } if(!conn&&x[2]>=12&&((u32*)x[1])[2])listen_on(p,id); r=0; return true; }
 bool net_opt(u64*x,i64&r){ if(x[1]==1&&(x[2]==36||x[2]==25)){ r=0; return true; } if(x[1]==1&&x[2]==26&&which(x[0])>=IP){ r=0; return true; } if(x[1]!=270)return false; u32 id; int p=which(x[0],&id); if(p<0)return false; if(x[2]==1)listen_on(p,id); r=0; return true; } // marks and "use this cable" are how HarmonyOS picks a network: there is one
-void net_name(u64 a,u32*l,bool self){ if(!used||!a||!l)return; int p=ours((void*)a,*l); if(p<0||p>=IP)return; u32 o[3]={16,self?mypid():0,0}; memcpy((void*)a,o,12); *l=12; } // the sender is the kernel
+void net_name(u64 fd,u64 a,u32*l,bool self){ if(!used||!a||!l)return; int p=ours((void*)a,*l); if(p<0&&!self)p=which(fd); if(p<0||p>=IP)return; u32 o[3]={16,self?mypid():0,(!self&&p==15)?1u:0u}; memcpy((void*)a,o,12); *l=12; } // the sender is the kernel
 // ---- ioctls ----
 bool net_ioctl(u32 cmd,u64 arg,i64&r){ if(((cmd<0x8910||cmd>0x8946)&&cmd!=0x89f0)||!arg||!arena_have())return false; char*n=(char*)arg; u32*v=(u32*)(arg+16); if(cmd==0x8910&&*v>=2&&*v<=LAST){ const char*k=IF[*v]; memcpy(n,k,strlen(k)+1); r=0; return true; } if(cmd==0x8912)return false; int i=byname(n); if(i<ETH)return false; Cfg c=cfg(); r=0; Mac a=mac(i);
   auto in=[&](u32 a){ if(!has(A->net.addr,i)){ r=-99; return; } v[0]=2; v[1]=a; v[2]=v[3]=0; };

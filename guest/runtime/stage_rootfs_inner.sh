@@ -59,6 +59,8 @@ backup_orig "chip_prod/etc/init/CameraDaemon.cfg"
 backup_orig "vendor/etc/audio/audio_policy_config.xml"
 backup_orig "system/etc/init/resource_schedule_service.cfg"
 backup_orig "sys_prod/etc/graphic/hgm_policy_config.xml"
+backup_orig "system/etc/storage_daemon/disk_config"
+backup_orig "system/etc/disk_manager/disk_config"
 
 # 2. Move hardware vendor/etc/init aside (Firmware.kt::adjust for kind=pc)
 if [ -d "$ROOT/vendor/etc/init" ] && [ ! -e "$ROOT/vendor/etc/init.hw" ]; then
@@ -79,7 +81,7 @@ ensure_link init system/bin/init
 ensure_link chipset vendor
 
 for d in data dev log mnt mnt/sandbox mnt/data storage config tmp updater eng_system eng_chipset module_update \
-         dev/msh dev/msh_shaders dev/unix/socket dev/memcg dev/cpuset dev/cpuctl dev/__parameters__ data/log; do
+         dev/block dev/msh dev/msh_shaders dev/unix/socket dev/memcg dev/cpuset dev/cpuctl dev/__parameters__ data/log; do
     mkdir -p "$ROOT/$d"
 done
 chmod 1777 "$ROOT/tmp" "$ROOT/dev/msh_shaders"
@@ -304,6 +306,18 @@ if [ -f "$ORIG/sys_prod/etc/graphic/hgm_policy_config.xml" ]; then
         --input "$ORIG/sys_prod/etc/graphic/hgm_policy_config.xml" \
         --output "$ROOT/sys_prod/etc/graphic/hgm_policy_config.xml"
 fi
+
+# 5b. Register PCIe XHCI USB mass-storage sysPaths in storage_daemon & disk_manager
+#     (narrowed to */usb* so Virtio-BLK /dev/vda rootfs is never matched as removable storage).
+for dc in system/etc/storage_daemon/disk_config system/etc/disk_manager/disk_config; do
+    if [ -f "$ORIG/$dc" ]; then
+        cp -f "$ORIG/$dc" "$ROOT/$dc"
+        cat >> "$ROOT/$dc" <<'DISKCFG'
+sysPattern /devices/platform/40000000.pci/pci0000:00/*/usb* label disk flag 0
+sysPattern /devices/pci0000:00/*/usb* label disk flag 0
+DISKCFG
+    fi
+done
 
 # 6. Patch ld-musl-aarch64.so.1 -> patched binary + companion .stubs
 python3 /repo/guest/runtime/patch_musl.py patch-musl \
