@@ -11,9 +11,17 @@ import Metal
 import Observation
 import UniformTypeIdentifiers
 
-/// Main-actor observable store driving the `MacmonyApp` VM lifecycle, OOBE onboarding flow,
-/// automatic runtime upgrades, full-bleed display presentation, low-latency evdev input dispatch,
-/// clipboard synchronization, and `.hap` sideloading.
+/// Initial scene presented on application launch so Macmony never flashes or mutates window sizes.
+public enum LaunchWindowTarget: Equatable, Sendable {
+    case setup
+    case control
+    case display
+}
+
+/// Main-actor observable store driving the `MacmonyApp` VM lifecycle, calm first-run setup,
+/// automatic runtime upgrades, transactional firmware updates, opaque data directory migration,
+/// disk space reclamation (TRIM), full-bleed display presentation, low-latency evdev input
+/// dispatch, clipboard synchronization, and `.hap` sideloading.
 @MainActor
 @Observable
 public final class MacmonyAppStore {
@@ -59,19 +67,27 @@ public final class MacmonyAppStore {
             if !runState.isActive {
                 currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
             }
-            if oldValue.rootfsDiskPath != profile.rootfsDiskPath {
+            if oldValue.rootfsDiskPath != profile.rootfsDiskPath || oldValue.dataDirectoryPath != profile.dataDirectoryPath {
                 refreshDiskUsage()
+                refreshInstalledFirmware()
             }
         }
     }
 
+    // Independent scene launch & transition routing
+    public let initialLaunchTarget: LaunchWindowTarget
+    public var isAutoStartingOnLaunch: Bool = false
+    public var isTransitioningWindows: Bool = false
+    public var isTerminating: Bool = false
+    public var displayClosedByUser: Bool = false
+
+    // VM lifecycle
     public var runState: VMRunState = .stopped
     public var isRebooting: Bool = false
     public var isDisplayFullScreen: Bool = false
     public var sideloadBanner: SideloadBanner?
 
-    // Onboarding & automatic runtime upgrade state
-    public var showingOnboardingWizard: Bool = false
+    // Boot phase & automatic runtime upgrade state
     public var bootPhase: OOBEVMBootPhase = .startingVM
     public var isUpgradingRuntime: Bool = false
     public var runtimeUpgradeProgress: Double = 0.0
@@ -83,11 +99,29 @@ public final class MacmonyAppStore {
     public var lastErrorIsDiskRelated: Bool = false
     public var displayMetalError: String?
 
-    // Storage management state
+    // Installed HarmonyOS firmware & transactional upgrade state
+    public var installedFirmware: OOBEInstalledFirmwareInfo?
+    public var isCheckingFirmwareUpdates: Bool = false
+    public var firmwareUpdateCheckResult: OOBEFirmwareUpdateCheckResult?
+    public var pendingLocalUpgradeCandidate: OOBEFirmwareUpgradeCandidate?
+    public var isUpgradingFirmware: Bool = false
+    public var firmwareUpgradeProgress: Double = 0.0
+    public var firmwareUpgradeStatus: String = ""
+    public var firmwareUpgradeSuccessMessage: String?
+    public var firmwareUpdateError: String?
+
+    // Opaque data directory migration & switch state
+    public var isMigratingData: Bool = false
+    public var dataMigrationProgress: OOBEDataMigrationProgress?
+    public var dataDirectoryStatusMessage: String?
+    public var dataDirectoryError: String?
+
+    // Storage management state (TRIM, expand, repair, reset)
     public var diskUsage: DiskUsageInfo?
     public var hasFactoryBaseImage: Bool = false
     public var diskOperationInProgress: Bool = false
     public var diskOperationStatus: String = ""
+    public var diskSuccessMessage: String?
     public var diskOperationError: String?
 
     // Live telemetry (published at 2 Hz only when values change)
@@ -124,8 +158,12 @@ public final class MacmonyAppStore {
     /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
     public var onInstallDroppedHAP: ((URL) -> Void)?
 
-    /// Optional callback invoked when the store wants the Display window opened (e.g. from Finder `.hap` open).
+    /// Scene routing closures registered when any primary scene mounts.
     public var onRequestOpenDisplayWindow: (() -> Void)?
+    public var onRequestOpenControlWindow: (() -> Void)?
+    public var onRequestOpenSetupWindow: (() -> Void)?
+    public var onRequestDismissControlWindow: (() -> Void)?
+    public var onRequestDismissSetupWindow: (() -> Void)?
 
     private var vm: MacmonyVirtualMachine?
     private let inputBridge = ActiveVMInputBridge()
@@ -139,6 +177,11 @@ public final class MacmonyAppStore {
     private let usbManager = USBPassthroughManager()
     @ObservationIgnored private var bootPhaseSubscription: OOBEBootPhaseSubscription?
     @ObservationIgnored private var upgradeTask: Task<Void, Never>?
+    @ObservationIgnored private var firmwareUpgradeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeFirmwareDownloader: OOBEFirmwareDownloader?
+    @ObservationIgnored private var dataMigrationTask: Task<Void, Never>?
+    @ObservationIgnored private var windowTransitionResetTask: Task<Void, Never>?
+    @ObservationIgnored private var hasCompletedInitialLaunchRouting: Bool = false
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
     private var telemetryTimer: Timer?
     private weak var attachedMetalView: DisplayMetalView?
@@ -150,7 +193,17 @@ public final class MacmonyAppStore {
 
     public init(profile: ContainerProfile = .resolvedDefault()) {
         self.profile = profile
-        self.showingOnboardingWizard = !profile.isReadyToBoot
+        if !profile.isReadyToBoot {
+            self.initialLaunchTarget = .setup
+            self.isAutoStartingOnLaunch = false
+        } else if profile.autoStartOnLaunch {
+            self.initialLaunchTarget = .display
+            self.isAutoStartingOnLaunch = true
+        } else {
+            self.initialLaunchTarget = .control
+            self.isAutoStartingOnLaunch = false
+        }
+
         self.currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
         self.activeDPI = profile.effectiveDPI
         self.usbPassthroughEntitled = usbManager.isEntitled
@@ -221,6 +274,108 @@ public final class MacmonyAppStore {
             }
         }
         refreshDiskUsage()
+        refreshInstalledFirmware()
+    }
+
+    // MARK: - Scene Routing & Launch Helpers
+
+    public var isAnyMaintenanceBusy: Bool {
+        diskOperationInProgress || isMigratingData || isUpgradingFirmware
+    }
+
+    public func consumePendingAutoStartOnLaunch() -> Bool {
+        hasCompletedInitialLaunchRouting = true
+        guard isAutoStartingOnLaunch else { return false }
+        isAutoStartingOnLaunch = false
+        return profile.isReadyToBoot && !runState.isActive && !isUpgradingRuntime && !isAnyMaintenanceBusy
+    }
+
+    /// One-shot launch-routing guard: if macOS restored a different scene than `initialLaunchTarget`
+    /// on launch (for example restoring `control` when no system is installed yet), returns the
+    /// intended target scene so the appearing view can transition immediately.
+    public func consumeInitialLaunchRedirect(from appearingScene: LaunchWindowTarget) -> LaunchWindowTarget? {
+        guard !hasCompletedInitialLaunchRouting else { return nil }
+        hasCompletedInitialLaunchRouting = true
+        guard appearingScene != initialLaunchTarget else { return nil }
+        switch initialLaunchTarget {
+        case .setup:
+            return !profile.isReadyToBoot ? .setup : nil
+        case .display:
+            return (profile.isReadyToBoot && isAutoStartingOnLaunch) ? .display : nil
+        case .control:
+            return profile.isReadyToBoot ? .control : nil
+        }
+    }
+
+    /// Briefly suppresses `applicationShouldTerminateAfterLastWindowClosed` while swapping
+    /// between independent fixed-size scenes (`setup`, `control`, `display`).
+    public func beginWindowTransition() {
+        isTransitioningWindows = true
+        windowTransitionResetTask?.cancel()
+        windowTransitionResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self?.isTransitioningWindows = false
+        }
+    }
+
+    /// Opens the appropriate primary scene when the user clicks the Dock icon with no visible windows.
+    public func reopenPrimaryWindow() {
+        if runState.isActive || isUpgradingRuntime {
+            onRequestOpenDisplayWindow?()
+        } else if profile.isReadyToBoot {
+            onRequestOpenControlWindow?()
+        } else {
+            onRequestOpenSetupWindow?()
+        }
+    }
+
+    // MARK: - Installed Firmware & Quiet Display Summaries
+
+    public func refreshInstalledFirmware() {
+        guard profile.rootfsExists else {
+            installedFirmware = nil
+            return
+        }
+        installedFirmware = OOBEBridge.installedFirmware(for: profile.containerDirectoryURL)
+    }
+
+    public var installedFirmwareShortLabel: String {
+        if let fw = installedFirmware, !fw.version.isEmpty {
+            return "HarmonyOS \(fw.version)"
+        }
+        return L10n.tr("window.display.title")
+    }
+
+    public var installedFirmwareDetailLabel: String {
+        if let fw = installedFirmware, !fw.version.isEmpty {
+            if !fw.model.isEmpty {
+                return "HarmonyOS \(fw.version) (\(fw.model))"
+            }
+            return "HarmonyOS \(fw.version)"
+        }
+        if profile.rootfsExists {
+            return L10n.tr("settings.system.installedUnknownVersion")
+        }
+        return L10n.tr("settings.system.notInstalled")
+    }
+
+    /// Single quiet human subtitle shown on the compact Control Window.
+    public var controlWindowSubtitle: String {
+        guard profile.isReadyToBoot else {
+            return L10n.tr("control.subtitle.notConfigured")
+        }
+        let versionPart = installedFirmwareShortLabel
+        if isUpgradingRuntime && runState != .stopping {
+            return L10n.fmt("control.subtitle.stateAndVersion", L10n.tr("overlay.upgrading.shortTitle"), versionPart)
+        }
+        if runState.isActive || runState == .stopping {
+            return L10n.fmt("control.subtitle.stateAndVersion", runState.label, versionPart)
+        }
+        if let usage = diskUsage {
+            return L10n.fmt("control.subtitle.versionAndDisk", versionPart, usage.formattedAllocated)
+        }
+        return versionPart
     }
 
     // MARK: - Onboarding & Recovery Convenience
@@ -242,12 +397,7 @@ public final class MacmonyAppStore {
     }
 
     public var canRepairSystemDisk: Bool {
-        profile.rootfsExists && !runState.isActive && !diskOperationInProgress && lastErrorIsDiskRelated
-    }
-
-    public func openOnboardingWizard() {
-        guard !runState.isActive else { return }
-        showingOnboardingWizard = true
+        profile.rootfsExists && !runState.isActive && !isAnyMaintenanceBusy && lastErrorIsDiskRelated
     }
 
     public func revealBootLogInFinder() {
@@ -258,6 +408,18 @@ public final class MacmonyAppStore {
             let dir = profile.containerDirectoryURL
             if FileManager.default.fileExists(atPath: dir.path) {
                 NSWorkspace.shared.open(dir)
+            }
+        }
+    }
+
+    public func revealDataDirectoryInFinder() {
+        let url = profile.resolvedDataDirectoryURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            let parent = url.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: parent.path) {
+                NSWorkspace.shared.open(parent)
             }
         }
     }
@@ -425,7 +587,332 @@ public final class MacmonyAppStore {
         }
     }
 
-    // MARK: - Storage Inspection & Management
+    // MARK: - Firmware Update Check & Transactional Upgrade
+
+    public func checkForFirmwareUpdates() {
+        guard !isCheckingFirmwareUpdates && !isUpgradingFirmware else { return }
+        isCheckingFirmwareUpdates = true
+        firmwareUpdateError = nil
+        firmwareUpgradeSuccessMessage = nil
+        let containerDir = profile.containerDirectoryURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await OOBEBridge.checkForFirmwareUpdates(containerDir: containerDir)
+            self.isCheckingFirmwareUpdates = false
+            self.firmwareUpdateCheckResult = result
+            self.refreshInstalledFirmware()
+        }
+    }
+
+    public func chooseLocalFirmwareForUpgrade() {
+        guard !runState.isActive && !isAnyMaintenanceBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("settings.system.chooseLocalPackage.title")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        firmwareUpdateError = nil
+        firmwareUpgradeSuccessMessage = nil
+        let currentInstalled = installedFirmware
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result: Result<OOBEFirmwareUpgradeCandidate, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try OOBEBridge.inspectUpgradeCandidate(zipURL: url, installed: currentInstalled) }
+            }.value
+            switch result {
+            case .success(let candidate):
+                self.pendingLocalUpgradeCandidate = candidate
+            case .failure(let error):
+                self.pendingLocalUpgradeCandidate = nil
+                self.firmwareUpdateError = OOBEBridge.localizedFirmwareError(error)
+            }
+        }
+    }
+
+    public func startLocalFirmwareUpgrade(_ candidate: OOBEFirmwareUpgradeCandidate) {
+        pendingLocalUpgradeCandidate = nil
+        runFirmwareUpgrade(
+            localZipURL: candidate.inspected.url,
+            onlineEntry: nil,
+            targetVersionFallback: candidate.inspected.version,
+            targetVersionCodeFallback: candidate.inspected.versionCode,
+            targetModelFallback: candidate.inspected.model
+        )
+    }
+
+    public func startOnlineFirmwareUpgrade(_ entry: OOBEFirmwareCatalogEntry) {
+        runFirmwareUpgrade(
+            localZipURL: nil,
+            onlineEntry: entry,
+            targetVersionFallback: entry.version,
+            targetVersionCodeFallback: entry.versionCode,
+            targetModelFallback: entry.model
+        )
+    }
+
+    public func cancelFirmwareUpgrade() {
+        activeFirmwareDownloader?.cancel()
+        activeFirmwareDownloader = nil
+        firmwareUpgradeTask?.cancel()
+        firmwareUpgradeTask = nil
+        isUpgradingFirmware = false
+        firmwareUpgradeProgress = 0.0
+        firmwareUpgradeStatus = ""
+    }
+
+    private func runFirmwareUpgrade(
+        localZipURL: URL?,
+        onlineEntry: OOBEFirmwareCatalogEntry?,
+        targetVersionFallback: String,
+        targetVersionCodeFallback: String,
+        targetModelFallback: String
+    ) {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        guard profile.rootfsExists else {
+            firmwareUpdateError = OOBEBridge.localizedDiskError(DiskImageError.fileNotFound(profile.rootfsDiskPath))
+            return
+        }
+        guard let runtime = OOBEBridge.discoverBundledRuntime(), runtime.supportsProvisioning else {
+            firmwareUpdateError = OOBEBridge.localizedMaintenanceError(MaintenanceError.runtimeMissingProvisioningSupport)
+            return
+        }
+
+        isUpgradingFirmware = true
+        firmwareUpgradeProgress = 0.0
+        firmwareUpdateError = nil
+        firmwareUpgradeSuccessMessage = nil
+        firmwareUpgradeStatus = L10n.tr("settings.system.upgrade.preparing")
+
+        let rootfsURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        let containerDir = profile.containerDirectoryURL
+        let dataRoot = profile.resolvedDataDirectoryURL
+
+        firmwareUpgradeTask?.cancel()
+        firmwareUpgradeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let zipURL: URL
+                let deleteZipAfter: Bool
+                if let entry = onlineEntry {
+                    let remoteURL = try OOBEBridge.validateHOTAURL(entry.url)
+                    let firmwareDir = dataRoot.appendingPathComponent("firmware").appendingPathComponent(entry.id)
+                    let destURL = firmwareDir.appendingPathComponent("update_full_base.zip")
+                    let downloader = OOBEBridge.makeFirmwareDownloader()
+                    self.activeFirmwareDownloader = downloader
+                    self.firmwareUpgradeStatus = L10n.tr("settings.system.upgrade.downloading")
+                    zipURL = try await downloader.download(
+                        url: remoteURL,
+                        expectedBytes: entry.expectedBytes > 0 ? entry.expectedBytes : nil,
+                        destinationURL: destURL
+                    ) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isUpgradingFirmware else { return }
+                            self.firmwareUpgradeProgress = progress.fractionCompleted * 0.5
+                            self.firmwareUpgradeStatus = L10n.fmt(
+                                "settings.system.upgrade.downloadingProgress",
+                                OOBEFormatters.byteCount(progress.bytesDownloaded),
+                                OOBEFormatters.byteCount(max(progress.totalBytes, entry.expectedBytes)),
+                                OOBEFormatters.speed(progress.bytesPerSecond)
+                            )
+                        }
+                    }
+                    self.activeFirmwareDownloader = nil
+                    deleteZipAfter = true
+                } else if let localZipURL {
+                    zipURL = localZipURL
+                    deleteZipAfter = false
+                } else {
+                    throw FirmwareError.invalidArchive(L10n.tr("error.firmware.fileNotFound"))
+                }
+
+                let baseProgress = onlineEntry != nil ? 0.5 : 0.05
+                let span = 1.0 - baseProgress
+                self.firmwareUpgradeStatus = L10n.tr("settings.system.upgrade.installing")
+
+                let result = try await OOBEBridge.upgradeFirmware(
+                    zipURL: zipURL,
+                    rootfsURL: rootfsURL,
+                    containerDir: containerDir,
+                    runtimeBundle: runtime,
+                    includeLLM: false,
+                    deleteZipAfter: deleteZipAfter
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isUpgradingFirmware else { return }
+                        let frac = Double(max(0, min(100, progress.percent))) / 100.0
+                        self.firmwareUpgradeProgress = min(0.99, baseProgress + frac * span)
+                        if !progress.detail.isEmpty {
+                            self.firmwareUpgradeStatus = progress.detail
+                        }
+                    }
+                }
+
+                guard result.ok else {
+                    throw MaintenanceError.operationFailed(
+                        op: "upgrade-firmware",
+                        detail: result.error.isEmpty ? L10n.tr("settings.system.upgrade.failed") : result.error
+                    )
+                }
+
+                if let rtVer = result.runtimeVersion ?? runtime.manifest?.runtimeVersion, !rtVer.isEmpty {
+                    try? OOBEBridge.saveInstalledRuntimeVersion(rtVer, for: containerDir)
+                }
+
+                if OOBEBridge.installedFirmware(for: containerDir) == nil, !targetVersionFallback.isEmpty {
+                    let iso = ISO8601DateFormatter().string(from: Date())
+                    let info = OOBEInstalledFirmwareInfo(
+                        model: targetModelFallback.isEmpty ? "HAD-W24" : targetModelFallback,
+                        version: targetVersionFallback,
+                        versionCode: targetVersionCodeFallback,
+                        updatedAt: iso
+                    )
+                    try? OOBEBridge.saveInstalledFirmware(info, for: containerDir)
+                }
+
+                self.refreshInstalledFirmware()
+                self.refreshDiskUsage()
+                self.firmwareUpgradeProgress = 1.0
+                self.isUpgradingFirmware = false
+                self.firmwareUpgradeTask = nil
+                self.firmwareUpdateCheckResult = .upToDate(installed: self.installedFirmware)
+                self.firmwareUpgradeSuccessMessage = L10n.fmt(
+                    "settings.system.upgrade.succeeded",
+                    self.installedFirmwareShortLabel
+                )
+            } catch is CancellationError {
+                self.activeFirmwareDownloader = nil
+                self.firmwareUpgradeTask = nil
+                self.isUpgradingFirmware = false
+                self.firmwareUpgradeStatus = ""
+            } catch let fwErr as FirmwareError where fwErr == .cancelled {
+                self.activeFirmwareDownloader = nil
+                self.firmwareUpgradeTask = nil
+                self.isUpgradingFirmware = false
+                self.firmwareUpgradeStatus = ""
+            } catch let maintErr as MaintenanceError where maintErr == .cancelled {
+                self.activeFirmwareDownloader = nil
+                self.firmwareUpgradeTask = nil
+                self.isUpgradingFirmware = false
+                self.firmwareUpgradeStatus = ""
+            } catch {
+                self.activeFirmwareDownloader = nil
+                self.firmwareUpgradeTask = nil
+                self.isUpgradingFirmware = false
+                self.firmwareUpgradeStatus = ""
+                self.firmwareUpdateError = OOBEBridge.localizedFirmwareError(error)
+            }
+        }
+    }
+
+    // MARK: - Opaque Data Directory Switch & Migration
+
+    @discardableResult
+    public func chooseExistingDataDirectory() -> Bool {
+        guard !runState.isActive && !isAnyMaintenanceBusy else { return false }
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("panel.dataFolder.title")
+        panel.message = L10n.tr("panel.dataFolder.message")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if !profile.dataDirectoryPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: profile.dataDirectoryPath).deletingLastPathComponent()
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        return switchExistingDataDirectory(to: url)
+    }
+
+    @discardableResult
+    public func switchExistingDataDirectory(to url: URL) -> Bool {
+        dataDirectoryError = nil
+        dataDirectoryStatusMessage = nil
+        do {
+            let summary = try OOBEBridge.inspectExistingDataDirectory(url)
+            var updated = profile
+            updated.applyDataDirectory(summary.rootURL, preferredContainerName: summary.containerName)
+            profile = updated
+            clearErrorDiagnostics()
+            refreshDiskUsage()
+            refreshInstalledFirmware()
+            dataDirectoryStatusMessage = L10n.fmt("store.status.loadedDataFolder", summary.rootURL.lastPathComponent)
+            lastStatusMessage = dataDirectoryStatusMessage ?? L10n.tr("store.status.ready")
+            return profile.isReadyToBoot
+        } catch {
+            let localized = OOBEBridge.localizedDataDirectoryError(error)
+            dataDirectoryError = localized
+            return false
+        }
+    }
+
+    public func chooseDestinationAndMigrateDataDirectory() {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("settings.storage.migrate.panelTitle")
+        panel.message = L10n.tr("settings.storage.migrate.panelMessage")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = profile.resolvedDataDirectoryURL.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        migrateDataDirectory(to: destination)
+    }
+
+    public func migrateDataDirectory(to destinationURL: URL) {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        let sourceURL = profile.resolvedDataDirectoryURL
+        let currentContainerName = profile.name
+
+        isMigratingData = true
+        dataMigrationProgress = OOBEDataMigrationProgress(phase: "preparing", fractionCompleted: 0, bytesCopied: 0, totalBytes: 0)
+        dataDirectoryError = nil
+        dataDirectoryStatusMessage = nil
+
+        dataMigrationTask?.cancel()
+        dataMigrationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let movedRoot = try await OOBEBridge.migrateDataDirectory(
+                    from: sourceURL,
+                    to: destinationURL
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.dataMigrationProgress = progress
+                    }
+                }
+                var updated = self.profile
+                updated.applyDataDirectory(movedRoot, preferredContainerName: currentContainerName)
+                self.profile = updated
+                self.isMigratingData = false
+                self.dataMigrationProgress = nil
+                self.dataMigrationTask = nil
+                self.dataDirectoryStatusMessage = L10n.tr("settings.storage.migrate.succeeded")
+                self.refreshDiskUsage()
+                self.refreshInstalledFirmware()
+            } catch is CancellationError {
+                self.isMigratingData = false
+                self.dataMigrationProgress = nil
+                self.dataMigrationTask = nil
+            } catch {
+                self.isMigratingData = false
+                self.dataMigrationProgress = nil
+                self.dataMigrationTask = nil
+                self.dataDirectoryError = OOBEBridge.localizedDataDirectoryError(error)
+            }
+        }
+    }
+
+    public func cancelDataMigration() {
+        dataMigrationTask?.cancel()
+        dataMigrationTask = nil
+        isMigratingData = false
+        dataMigrationProgress = nil
+    }
+
+    // MARK: - Storage Inspection, TRIM, Expand, Repair, Reset & Reinstall
 
     public func refreshDiskUsage() {
         guard !profile.rootfsDiskPath.isEmpty else {
@@ -440,12 +927,54 @@ public final class MacmonyAppStore {
             && baseURL.standardizedFileURL.path != diskURL.standardizedFileURL.path
     }
 
-    public func expandRootfsDisk(toGB targetGB: Int) {
-        guard !runState.isActive && runState != .stopping && !diskOperationInProgress else { return }
+    public func reclaimUnusedDiskSpace() {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        guard profile.rootfsExists else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let runtimeBundle = OOBEBridge.discoverBundledRuntime()
         diskOperationInProgress = true
         diskOperationError = nil
+        diskSuccessMessage = nil
+        diskOperationStatus = L10n.tr("store.disk.stage.trimming")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await OOBEBridge.reclaimUnusedSpace(
+                    diskURL: diskURL,
+                    runtimeBundle: runtimeBundle
+                ) { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.diskOperationStatus = stage.localizedDescription
+                    }
+                }
+                self.diskUsage = result.updatedUsage
+                self.diskOperationInProgress = false
+                self.diskOperationStatus = ""
+                if result.reclaimedBytes >= 1_000_000 {
+                    self.diskSuccessMessage = L10n.fmt(
+                        "store.disk.trimReclaimed",
+                        OOBEFormatters.byteCount(result.reclaimedBytes)
+                    )
+                } else {
+                    self.diskSuccessMessage = L10n.tr("store.disk.trimAlreadyCompact")
+                }
+                self.lastStatusMessage = self.diskSuccessMessage ?? L10n.tr("store.status.ready")
+            } catch {
+                self.diskOperationInProgress = false
+                self.diskOperationStatus = ""
+                self.diskOperationError = OOBEBridge.localizedDiskError(error)
+            }
+        }
+    }
+
+    public func expandRootfsDisk(toGB targetGB: Int) {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        let runtimeBundle = OOBEBridge.discoverBundledRuntime()
+        diskOperationInProgress = true
+        diskOperationError = nil
+        diskSuccessMessage = nil
         diskOperationStatus = L10n.fmt("store.disk.preparingExpand", targetGB)
 
         Task { @MainActor [weak self] in
@@ -462,8 +991,9 @@ public final class MacmonyAppStore {
                 }
                 self.diskUsage = updated
                 self.diskOperationInProgress = false
-                self.diskOperationStatus = L10n.fmt("store.disk.expandedTo", updated.formattedLogical)
-                self.lastStatusMessage = self.diskOperationStatus
+                self.diskOperationStatus = ""
+                self.diskSuccessMessage = L10n.fmt("store.disk.expandedTo", updated.formattedLogical)
+                self.lastStatusMessage = self.diskSuccessMessage ?? L10n.tr("store.status.ready")
             } catch {
                 self.diskOperationInProgress = false
                 self.diskOperationStatus = ""
@@ -473,12 +1003,13 @@ public final class MacmonyAppStore {
     }
 
     public func repairRootfsDisk() {
-        guard !runState.isActive && runState != .stopping && !diskOperationInProgress else { return }
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
         guard profile.rootfsExists else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let runtimeBundle = OOBEBridge.discoverBundledRuntime()
         diskOperationInProgress = true
         diskOperationError = nil
+        diskSuccessMessage = nil
         diskOperationStatus = OOBEDiskProgressStage.repairing.localizedDescription
 
         Task { @MainActor [weak self] in
@@ -494,8 +1025,9 @@ public final class MacmonyAppStore {
                 }
                 self.diskUsage = updated
                 self.diskOperationInProgress = false
-                self.diskOperationStatus = L10n.tr("store.disk.repairDone")
-                self.lastStatusMessage = self.diskOperationStatus
+                self.diskOperationStatus = ""
+                self.diskSuccessMessage = L10n.tr("store.disk.repairDone")
+                self.lastStatusMessage = self.diskSuccessMessage ?? L10n.tr("store.status.ready")
                 self.lastErrorIsDiskRelated = false
                 self.lastBootFailureKind = nil
                 if case .error = self.runState {
@@ -510,11 +1042,12 @@ public final class MacmonyAppStore {
     }
 
     public func resetRootfsToFactoryBase() {
-        guard !runState.isActive && runState != .stopping && !diskOperationInProgress else { return }
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let saveURL = profile.saveStatePath.isEmpty ? nil : URL(fileURLWithPath: profile.saveStatePath)
         diskOperationInProgress = true
         diskOperationError = nil
+        diskSuccessMessage = nil
         diskOperationStatus = OOBEDiskProgressStage.cloningFactory.localizedDescription
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -524,8 +1057,9 @@ public final class MacmonyAppStore {
                     guard let self else { return }
                     self.diskUsage = updated
                     self.diskOperationInProgress = false
-                    self.diskOperationStatus = L10n.tr("store.disk.resetFactoryDone")
-                    self.lastStatusMessage = self.diskOperationStatus
+                    self.diskOperationStatus = ""
+                    self.diskSuccessMessage = L10n.tr("store.disk.resetFactoryDone")
+                    self.lastStatusMessage = self.diskSuccessMessage ?? L10n.tr("store.status.ready")
                 }
             } catch {
                 Task { @MainActor [weak self] in
@@ -538,9 +1072,63 @@ public final class MacmonyAppStore {
         }
     }
 
+    /// Erases the installed HarmonyOS container images cleanly under the exclusive disk lock
+    /// (preserving `Shared/`) and routes directly back to the independent Setup Window.
+    public func eraseAndReinstall() {
+        guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
+        let fm = FileManager.default
+        let containerDir = profile.containerDirectoryURL
+        let rootfsURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        let baseURL = DiskImageManager.factoryBaseURL(for: rootfsURL)
+
+        diskOperationError = nil
+        diskSuccessMessage = nil
+
+        do {
+            try DiskImageManager.withExclusiveDiskLock(for: rootfsURL) {
+                let filesToRemove: [URL] = [
+                    rootfsURL,
+                    baseURL,
+                    containerDir.appendingPathComponent("vm.vzsave"),
+                    containerDir.appendingPathComponent("firmware-version.json"),
+                    containerDir.appendingPathComponent("runtime-version.json"),
+                    containerDir.appendingPathComponent("container.json"),
+                ]
+                for file in filesToRemove where fm.fileExists(atPath: file.path) {
+                    try fm.removeItem(at: file)
+                }
+                if !profile.saveStatePath.isEmpty {
+                    let saveURL = URL(fileURLWithPath: profile.saveStatePath)
+                    if fm.fileExists(atPath: saveURL.path) {
+                        try fm.removeItem(at: saveURL)
+                    }
+                    let sidecar = VMSavedStateMetadata.sidecarURL(for: saveURL)
+                    if fm.fileExists(atPath: sidecar.path) {
+                        try fm.removeItem(at: sidecar)
+                    }
+                }
+            }
+        } catch {
+            diskOperationError = OOBEBridge.localizedDiskError(error)
+            return
+        }
+
+        clearErrorDiagnostics()
+        firmwareUpdateCheckResult = nil
+        firmwareUpgradeSuccessMessage = nil
+        firmwareUpdateError = nil
+        refreshDiskUsage()
+        refreshInstalledFirmware()
+
+        beginWindowTransition()
+        onRequestOpenSetupWindow?()
+        onRequestDismissControlWindow?()
+    }
+
     public func attachMetalView(_ view: DisplayMetalView) {
         attachedMetalView = view
         displayMetalError = nil
+        displayClosedByUser = false
         view.preferredFramesPerSecond = max(60, profile.refreshHz)
         view.autoResizeGuestDisplay = true
         view.rememberWindowState = profile.rememberWindowState
@@ -584,8 +1172,10 @@ public final class MacmonyAppStore {
             self.isDisplayFullScreen = false
             self.displayBridge.detachView()
             self.vm?.setExternalVsyncEnabled(false)
-            guard self.runState.isActive else { return }
-            self.stopVM()
+            if self.runState.isActive || self.isUpgradingRuntime {
+                self.displayClosedByUser = true
+                self.stopVM()
+            }
         }
         let fallbackSize = NSSize(width: profile.width, height: profile.height)
         if profile.rememberWindowState, let savedFrame = DisplayWindowFrameStore.load() {
@@ -606,95 +1196,10 @@ public final class MacmonyAppStore {
         attachedMetalView?.toggleFullScreen()
     }
 
-    // MARK: - Path Pickers & Discovery
-
-    public func autoDetectDataDirectory() {
-        var fresh = ContainerProfile.resolvedDefault(
-            defaults: UserDefaults(suiteName: "org.macmony.app.autodetect.empty") ?? .standard
-        )
-        fresh.cpuCount = profile.cpuCount
-        fresh.memoryMB = profile.memoryMB
-        fresh.refreshHz = profile.refreshHz
-        fresh.width = profile.width
-        fresh.height = profile.height
-        fresh.enableRetinaHiDPI = profile.enableRetinaHiDPI
-        fresh.dpiScaleMode = profile.dpiScaleMode
-        fresh.enableEDR = profile.enableEDR
-        fresh.enableHardwareGPU = profile.enableHardwareGPU
-        fresh.vulkanBackend = profile.vulkanBackend
-        fresh.gpuSharedMemoryMB = profile.gpuSharedMemoryMB
-        fresh.enableVideoToolbox = profile.enableVideoToolbox
-        fresh.enableVulkanValidation = profile.enableVulkanValidation
-        fresh.autoResizeDisplay = true
-        fresh.rememberWindowState = profile.rememberWindowState
-        fresh.networkMode = profile.networkMode
-        fresh.macAddress = profile.macAddress
-        fresh.enableAudio = profile.enableAudio
-        fresh.enableMicrophone = profile.enableMicrophone
-        fresh.enableCamera = profile.enableCamera
-        fresh.enableClipboard = profile.enableClipboard
-        fresh.enableSideload = profile.enableSideload
-        fresh.autoAttachUSB = profile.autoAttachUSB
-        fresh.syncBattery = profile.syncBattery
-        fresh.syncNetwork = profile.syncNetwork
-        fresh.syncTimezoneAndAppearance = profile.syncTimezoneAndAppearance
-        fresh.syncLocation = profile.syncLocation
-        if !profile.sharedFolderPath.isEmpty {
-            fresh.sharedFolderPath = profile.sharedFolderPath
-        }
-        fresh.sharedFolderReadOnly = profile.sharedFolderReadOnly
-        profile = fresh
-        if profile.isReadyToBoot {
-            showingOnboardingWizard = false
-        }
-        lastStatusMessage = profile.isReadyToBoot
-            ? L10n.tr("store.status.autoDetected")
-            : (profile.missingPathsSummary ?? L10n.tr("store.status.filesNotFound"))
-    }
+    // MARK: - Path Pickers & MAC Address
 
     public func randomizeMACAddress() {
         profile.macAddress = ContainerProfile.randomLocallyAdministeredMAC()
-    }
-
-    @discardableResult
-    public func chooseDataFolder() -> Bool {
-        let panel = NSOpenPanel()
-        panel.title = L10n.tr("panel.dataFolder.title")
-        panel.message = L10n.tr("panel.dataFolder.message")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if !profile.dataDirectoryPath.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: profile.dataDirectoryPath)
-        }
-        if panel.runModal() == .OK, let url = panel.url {
-            var updated = profile
-            updated.applyDataDirectory(url)
-            profile = updated
-            if profile.isReadyToBoot {
-                showingOnboardingWizard = false
-                clearErrorDiagnostics()
-            }
-            lastStatusMessage = profile.isReadyToBoot
-                ? L10n.fmt("store.status.loadedDataFolder", url.lastPathComponent)
-                : (profile.missingPathsSummary ?? L10n.tr("store.status.selectedFolder"))
-            return profile.isReadyToBoot
-        }
-        return false
-    }
-
-    public func browseFile(title: String, initialPath: String, assign: (String) -> Void) {
-        let panel = NSOpenPanel()
-        panel.title = title
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if !initialPath.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: initialPath).deletingLastPathComponent()
-        }
-        if panel.runModal() == .OK, let url = panel.url {
-            assign(url.path)
-        }
     }
 
     public func browseDirectory(title: String, initialPath: String, assign: (String) -> Void) {
@@ -735,7 +1240,7 @@ public final class MacmonyAppStore {
     // MARK: - VM Lifecycle
 
     public func startVM() {
-        guard !runState.isActive && !isUpgradingRuntime && !diskOperationInProgress else { return }
+        guard !runState.isActive && !isUpgradingRuntime && !isAnyMaintenanceBusy else { return }
         guard profile.isReadyToBoot else {
             let msg = profile.missingPathsSummary ?? L10n.tr("store.status.selectValidPaths")
             runState = .error(msg)
@@ -744,6 +1249,7 @@ public final class MacmonyAppStore {
         }
 
         clearErrorDiagnostics()
+        displayClosedByUser = false
         profile.ensureDefaultSharedFolderIfNeeded()
 
         // Transparently auto-upgrade bundled guest runtime if this container tracks an older
@@ -762,9 +1268,9 @@ public final class MacmonyAppStore {
     private func runAutomaticRuntimeUpgradeAndBoot(bundled: OOBEGuestRuntimeBundle) {
         isUpgradingRuntime = true
         runtimeUpgradeProgress = 0.0
-        runtimeUpgradeDetail = L10n.tr("overlay.upgrading.subtitle")
+        runtimeUpgradeDetail = L10n.tr("overlay.upgrading.caption")
         runState = .starting
-        lastStatusMessage = L10n.tr("overlay.upgrading.title")
+        lastStatusMessage = L10n.tr("overlay.upgrading.caption")
 
         let rootfsURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let containerDir = profile.containerDirectoryURL
@@ -803,7 +1309,6 @@ public final class MacmonyAppStore {
                     try? OOBEBridge.saveInstalledRuntimeVersion(version, for: containerDir)
                 }
                 self.isUpgradingRuntime = false
-                self.runState = .stopped
                 self.bootVirtualMachineNow()
             } catch is CancellationError {
                 self.upgradeTask = nil
@@ -836,7 +1341,6 @@ public final class MacmonyAppStore {
     }
 
     private func bootVirtualMachineNow() {
-        // Ensure any prior VM / renderer resources are fully released before re-initializing.
         cleanupResources()
 
         let bootW = profile.effectiveBootWidth
@@ -987,7 +1491,6 @@ public final class MacmonyAppStore {
                     }
                 }
             }
-            // Off-main-thread frame submission directly to CAMetalDisplayLink renderer (zero main-thread hops).
             instance.onFrame = { frame in
                 dispBridge.submitCPUFrame(frame)
             }
@@ -1134,8 +1637,6 @@ public final class MacmonyAppStore {
             pendingStopCompletions.append(completion)
         }
 
-        // Wait for an in-flight maintenance upgrade microVM to stop cleanly and release its
-        // ext4 disk lock before draining stop/termination completions.
         if let activeUpgrade = upgradeTask, vm == nil {
             if runState != .stopping {
                 userRequestedStop = true
@@ -1367,6 +1868,7 @@ public final class MacmonyAppStore {
         let totalFrames = snap.zeroCopyFrames + snap.vsockCopyFrames
         cleanupResources()
         refreshDiskUsage()
+        refreshInstalledFirmware()
 
         switch reason {
         case .guestStoppedCleanly:

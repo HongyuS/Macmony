@@ -1,33 +1,18 @@
+import AppKit
 import SwiftUI
 
-/// Compact single-machine Control Window showing live VM status, active hardware/display summary,
-/// actionable error recovery, quick Shared Folder access, and automatic 4-step OOBE Setup Wizard
-/// presentation when no HarmonyOS PC container is ready yet.
+/// Ultra-clean, fixed-size (~380×290) native Mac Control Window showing the strictly centered
+/// HarmonyOS PC identity, subtle corner status dot on the app icon, quiet version + disk usage
+/// line, single primary action, and Settings-only toolbar.
 struct ControlWindowView: View {
     @Bindable var store: MacmonyAppStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.dismiss) private var dismiss
+    @State private var isRedirectingAway = false
+    @State private var hostingWindow: NSWindow?
 
-    private var summaryLine: String {
-        let resText = store.profile.enableRetinaHiDPI
-            ? L10n.fmt("control.summary.retina", store.profile.width, store.profile.height)
-            : L10n.fmt("control.summary.standard", store.profile.width, store.profile.height)
-        var parts: [String] = [
-            L10n.fmt("control.summary.vcpus", store.profile.cpuCount),
-            L10n.fmt("control.summary.memory", store.profile.memoryMB / 1024),
-            store.profile.enableHardwareGPU
-                ? store.profile.vulkanBackend.shortLabel
-                : L10n.tr("control.summary.softwareGPU"),
-            resText,
-            L10n.fmt("control.summary.refreshHz", store.profile.refreshHz),
-            store.profile.networkMode.shortLabel,
-        ]
-        if !store.profile.enableAudio {
-            parts.append(L10n.tr("control.summary.noAudio"))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private var statusColor: Color {
+    private var statusDotColor: Color? {
         if store.isUpgradingRuntime && store.runState != .stopping {
             return .accentColor
         }
@@ -35,239 +20,201 @@ struct ControlWindowView: View {
         case .running: return .green
         case .paused, .starting, .stopping: return .orange
         case .error: return .red
-        case .stopped: return .secondary
+        case .stopped: return nil
         }
     }
 
-    private var statusText: String {
-        if store.isUpgradingRuntime && store.runState != .stopping {
-            return L10n.tr("overlay.upgrading.shortTitle")
+    private var activeMaintenanceMessage: String? {
+        if store.isUpgradingFirmware {
+            return store.firmwareUpgradeStatus.isEmpty
+                ? L10n.tr("settings.system.upgrade.installing")
+                : store.firmwareUpgradeStatus
         }
-        return store.runState.label
+        if store.isMigratingData {
+            return OOBEBridge.localizedMigrationPhase(store.dataMigrationProgress?.phase ?? "copying")
+        }
+        if store.diskOperationInProgress {
+            return store.diskOperationStatus
+        }
+        return nil
+    }
+
+    private var isShowingError: Bool {
+        if case .error = store.runState { return true }
+        return false
     }
 
     var body: some View {
-        Group {
-            if store.showingOnboardingWizard {
-                OnboardingWizardView(store: store)
-            } else {
-                controlDashboard
-            }
-        }
-        .onAppear {
-            store.onRequestOpenDisplayWindow = {
-                openWindow(id: "display", value: "primary")
-            }
-        }
-    }
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(WindowDragGesture())
+                .allowsWindowActivationEvents(true)
 
-    private var controlDashboard: some View {
-        VStack(spacing: 18) {
-            MacmonyAppIconView(size: 92)
+            VStack(spacing: isShowingError ? 10 : 14) {
+                Spacer(minLength: 0)
 
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
+                ZStack(alignment: .bottomTrailing) {
+                    MacmonyAppIconView(size: isShowingError ? 56 : 80)
+
+                    if let dotColor = statusDotColor {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 13, height: 13)
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2.5)
+                            }
+                            .offset(x: -4, y: -4)
+                    }
+                }
+
+                VStack(spacing: 5) {
                     Text(L10n.tr("window.display.title"))
                         .font(.title2.weight(.semibold))
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(statusColor)
-                            .frame(width: 7, height: 7)
-                        Text(statusText)
-                            .font(.caption.weight(.medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(statusColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(statusColor)
-                }
 
-                Text(summaryLine)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let usage = store.diskUsage, store.profile.isReadyToBoot {
-                    Text(L10n.fmt("settings.storage.diskCapacity.summary", usage.formattedLogical, usage.formattedAllocated))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-
-            if let banner = store.sideloadBanner {
-                controlSideloadBanner(banner)
-            }
-
-            if store.isUpgradingRuntime && store.runState != .stopping {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.tr("overlay.upgrading.title"))
-                        .font(.caption)
+                    Text(store.controlWindowSubtitle)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else if store.diskOperationInProgress {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    Text(store.diskOperationStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else if case .error(let errText) = store.runState {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+
+                if case .error(let errText) = store.runState {
+                    VStack(spacing: 8) {
                         Text(errText)
                             .font(.caption)
                             .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .help(errText)
+                        VMErrorRecoveryButtons(store: store, openDisplayOnRetry: true)
                     }
-                    VMErrorRecoveryButtons(store: store, openDisplayOnRetry: true)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if let diskErr = store.diskOperationError {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(diskErr)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else if !store.profile.isReadyToBoot {
-                Text(store.profile.missingPathsSummary ?? L10n.tr("control.chooseDataHint"))
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
-            }
-
-            HStack(spacing: 10) {
-                if store.runState.isActive || store.isUpgradingRuntime {
-                    Button {
-                        openWindow(id: "display", value: "primary")
-                    } label: {
-                        Label(L10n.tr("control.action.showDisplay"), systemImage: "macwindow")
-                            .frame(minWidth: 120)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.red.opacity(0.35), lineWidth: 1)
+                            }
+                    )
+                } else if let busyMsg = activeMaintenanceMessage {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(busyMsg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    Button(role: .destructive) {
-                        store.stopVM()
-                    } label: {
-                        Label(L10n.tr("control.action.stop"), systemImage: "stop.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                } else if store.profile.isReadyToBoot {
-                    Button {
-                        store.startVM()
-                        if store.runState.isActive || store.isUpgradingRuntime {
-                            openWindow(id: "display", value: "primary")
-                        }
-                    } label: {
-                        Label(L10n.tr("control.action.start"), systemImage: "play.fill")
-                            .frame(minWidth: 112)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(store.diskOperationInProgress)
-
-                    if store.profile.sharedFolderExists {
-                        Button {
-                            store.openSharedFolderInFinder()
-                        } label: {
-                            Label(L10n.tr("control.action.openSharedFolder"), systemImage: "folder")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                    }
+                    .padding(.vertical, 6)
                 } else {
-                    Button {
-                        store.openOnboardingWizard()
-                    } label: {
-                        Label(L10n.tr("control.action.setupAssistant"), systemImage: "wand.and.stars")
-                            .frame(minWidth: 140)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                    Button {
-                        store.chooseDataFolder()
-                    } label: {
-                        Label(L10n.tr("control.action.chooseDataFolder"), systemImage: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    actionControls
+                        .padding(.top, 4)
                 }
+
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 26)
+            .padding(.vertical, 16)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 26)
-        .frame(width: 472)
+        .frame(width: 380, height: 290)
+        .opacity(isRedirectingAway ? 0 : 1)
+        .background(HostingWindowAccessor { window in
+            hostingWindow = window
+        })
         .navigationTitle(L10n.tr("window.control.title"))
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if store.profile.sharedFolderExists {
-                    Button {
-                        store.openSharedFolderInFinder()
-                    } label: {
-                        Label(L10n.tr("control.toolbar.sharedFolder"), systemImage: "folder")
-                    }
-                    .help(L10n.tr("control.toolbar.sharedFolder.help"))
-                }
-
-                if !store.runState.isActive && !store.isUpgradingRuntime {
-                    Button {
-                        store.openOnboardingWizard()
-                    } label: {
-                        Label(L10n.tr("control.toolbar.setupAssistant"), systemImage: "wand.and.stars")
-                    }
-                    .help(L10n.tr("control.toolbar.setupAssistant.help"))
-                }
-
+            ToolbarSpacer(.flexible)
+            ToolbarItem(placement: .primaryAction) {
                 SettingsLink {
                     Label(L10n.tr("control.toolbar.settings"), systemImage: "gearshape")
                 }
                 .help(L10n.tr("control.toolbar.settings.help"))
             }
         }
+        .onAppear {
+            if let redirect = store.consumeInitialLaunchRedirect(from: .control) {
+                isRedirectingAway = true
+                store.beginWindowTransition()
+                switch redirect {
+                case .setup:
+                    openWindow(id: "setup")
+                case .display:
+                    openWindow(id: "display", value: "primary")
+                case .control:
+                    break
+                }
+                Task { @MainActor in
+                    await Task.yield()
+                    dismiss()
+                    dismissWindow(id: "control")
+                    try? await Task.sleep(for: .milliseconds(50))
+                    dismiss()
+                    dismissWindow(id: "control")
+                    if let win = hostingWindow, win.isVisible {
+                        win.close()
+                    }
+                }
+                return
+            }
+            store.refreshDiskUsage()
+            store.refreshInstalledFirmware()
+        }
     }
 
-    private func controlSideloadBanner(_ banner: SideloadBanner) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "shippingbox.fill")
-                .foregroundStyle(banner.isError ? .red : .accentColor)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(banner.title).font(.callout.weight(.semibold))
-                Text(banner.detail).font(.caption).foregroundStyle(.secondary)
+    @ViewBuilder
+    private var actionControls: some View {
+        if store.runState.isActive || store.isUpgradingRuntime {
+            HStack(spacing: 10) {
+                Button {
+                    openWindow(id: "display", value: "primary")
+                } label: {
+                    Label(L10n.tr("control.action.showDisplay"), systemImage: "macwindow")
+                        .frame(minWidth: 112)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+
+                Button(role: .destructive) {
+                    store.stopVM()
+                } label: {
+                    Label(L10n.tr("control.action.stop"), systemImage: "stop.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
             }
-            Spacer(minLength: 8)
+        } else if store.profile.isReadyToBoot {
             Button {
-                store.sideloadBanner = nil
+                store.startVM()
+                if store.runState.isActive || store.isUpgradingRuntime {
+                    store.beginWindowTransition()
+                    openWindow(id: "display", value: "primary")
+                    dismissWindow(id: "control")
+                }
             } label: {
-                Image(systemName: "xmark")
-                    .font(.caption)
+                Label(L10n.tr("control.action.start"), systemImage: "play.fill")
+                    .frame(minWidth: 120)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.tr("common.dismiss"))
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+            .disabled(store.isAnyMaintenanceBusy)
+        } else {
+            Button {
+                store.beginWindowTransition()
+                openWindow(id: "setup")
+                dismissWindow(id: "control")
+            } label: {
+                Text(L10n.tr("control.action.setup"))
+                    .frame(minWidth: 120)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -277,14 +224,34 @@ struct VMErrorRecoveryButtons: View {
     let store: MacmonyAppStore
     let openDisplayOnRetry: Bool
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 8) {
+        WrappingHStack(horizontalSpacing: 8, verticalSpacing: 6) {
+            if openDisplayOnRetry && !store.canRetryWithMoltenVK && !store.canRepairSystemDisk && store.profile.isReadyToBoot {
+                Button {
+                    store.clearErrorDiagnostics()
+                    store.startVM()
+                    if store.runState.isActive || store.isUpgradingRuntime {
+                        store.beginWindowTransition()
+                        openWindow(id: "display", value: "primary")
+                        dismissWindow(id: "control")
+                    }
+                } label: {
+                    Label(L10n.tr("common.retry"), systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.isAnyMaintenanceBusy)
+            }
+
             if store.canRetryWithMoltenVK {
                 Button {
                     store.retryWithMoltenVK()
                     if openDisplayOnRetry && (store.runState.isActive || store.isUpgradingRuntime) {
+                        store.beginWindowTransition()
                         openWindow(id: "display", value: "primary")
+                        dismissWindow(id: "control")
                     }
                 } label: {
                     Label(L10n.tr("recovery.retryMoltenVK"), systemImage: "arrow.clockwise")
@@ -301,7 +268,7 @@ struct VMErrorRecoveryButtons: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(store.diskOperationInProgress)
+                .disabled(store.isAnyMaintenanceBusy)
             }
 
             Button {
@@ -322,8 +289,32 @@ struct VMErrorRecoveryButtons: View {
     }
 }
 
+/// Lightweight AppKit bridge exposing the hosting `NSWindow` for safe deferred close during
+/// one-shot launch redirection.
+struct HostingWindowAccessor: NSViewRepresentable {
+    let onWindow: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            if let win = view?.window {
+                onWindow(win)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let win = nsView.window {
+            DispatchQueue.main.async {
+                onWindow(win)
+            }
+        }
+    }
+}
+
 /// Lightweight flow layout wrapping action buttons onto subsequent rows without clipping.
-private struct WrappingHStack: Layout {
+struct WrappingHStack: Layout {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 8
 

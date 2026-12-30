@@ -17,13 +17,6 @@ public enum VulkanBackendChoice: String, CaseIterable, Identifiable, Codable, Se
         case .moltenvk: return "MoltenVK"
         }
     }
-
-    public var detailLabel: String {
-        switch self {
-        case .kosmickrisp: return L10n.tr("vulkan.kosmickrisp.detail")
-        case .moltenvk: return L10n.tr("vulkan.moltenvk.detail")
-        }
-    }
 }
 
 /// Guest networking attachment mode.
@@ -134,8 +127,8 @@ public struct DisplayResolutionPreset: Identifiable, Hashable, Sendable {
     ]
 }
 
-/// Configurable container paths, display/Retina scaling, hardware/GPU options, and device toggles
-/// for the HarmonyOS PC VM instance.
+/// Configurable container paths, launch behavior, display/Retina scaling, hardware/GPU options,
+/// and device toggles for the HarmonyOS PC VM instance.
 public struct ContainerProfile: Codable, Equatable, Sendable {
     public static let userDefaultsKey = "org.macmony.app.containerProfile.v1"
     public static let defaultContainerName = "harmonyos-pc"
@@ -150,6 +143,9 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public var saveStatePath: String
     public var sharedFolderPath: String
     public var sharedFolderReadOnly: Bool
+
+    // Launch behavior
+    public var autoStartOnLaunch: Bool
 
     // Hardware & Graphics
     public var cpuCount: Int
@@ -196,6 +192,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         saveStatePath: String = "",
         sharedFolderPath: String = "",
         sharedFolderReadOnly: Bool = false,
+        autoStartOnLaunch: Bool = false,
         cpuCount: Int = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount),
         memoryMB: Int = 6144,
         enableHardwareGPU: Bool = true,
@@ -233,6 +230,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         self.saveStatePath = saveStatePath
         self.sharedFolderPath = sharedFolderPath
         self.sharedFolderReadOnly = sharedFolderReadOnly
+        self.autoStartOnLaunch = autoStartOnLaunch
         self.cpuCount = cpuCount
         self.memoryMB = memoryMB
         self.enableHardwareGPU = enableHardwareGPU
@@ -265,7 +263,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = ContainerProfile()
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? Self.legacyContainerName
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? Self.defaultContainerName
         dataDirectoryPath = try c.decodeIfPresent(String.self, forKey: .dataDirectoryPath) ?? d.dataDirectoryPath
         kernelPath = try c.decodeIfPresent(String.self, forKey: .kernelPath) ?? d.kernelPath
         initrdPath = try c.decodeIfPresent(String.self, forKey: .initrdPath) ?? d.initrdPath
@@ -274,6 +272,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         saveStatePath = try c.decodeIfPresent(String.self, forKey: .saveStatePath) ?? d.saveStatePath
         sharedFolderPath = try c.decodeIfPresent(String.self, forKey: .sharedFolderPath) ?? d.sharedFolderPath
         sharedFolderReadOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedFolderReadOnly) ?? d.sharedFolderReadOnly
+        autoStartOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .autoStartOnLaunch) ?? d.autoStartOnLaunch
         cpuCount = try c.decodeIfPresent(Int.self, forKey: .cpuCount) ?? d.cpuCount
         memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? d.memoryMB
         enableHardwareGPU = try c.decodeIfPresent(Bool.self, forKey: .enableHardwareGPU) ?? d.enableHardwareGPU
@@ -365,6 +364,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
 
         var profile = ContainerProfile(
             name: Self.defaultContainerName,
+            autoStartOnLaunch: false,
             cpuCount: cpuCount,
             memoryMB: memoryMB,
             enableHardwareGPU: true,
@@ -470,9 +470,9 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         return String(format: "52:54:00:%02x:%02x:%02x", b3, b4, b5)
     }
 
-    /// Populates kernel, initrd, rootfs, sideload, saved-state, and default shared folder paths
-    /// from a Macmony data folder while automatically recognizing both `harmonyos-pc` and legacy
-    /// `matebook-dev` containers.
+    /// Populates internal kernel, initrd, rootfs, sideload, saved-state, and default shared folder
+    /// paths from an opaque Macmony data directory while recognizing both `harmonyos-pc` and
+    /// legacy `matebook-dev` containers.
     public mutating func applyDataDirectory(
         _ dirURL: URL,
         preferredContainerName: String? = nil,
@@ -485,8 +485,6 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         let root = dirURL.standardizedFileURL
         dataDirectoryPath = root.path
 
-        // Auto-resolve container name: prefer explicit request, then existing container on disk
-        // (checking current name, `harmonyos-pc`, and legacy `matebook-dev`), else default.
         let containersRoot = root.appendingPathComponent("containers")
         if let preferred = preferredContainerName, !preferred.isEmpty {
             name = preferred
@@ -555,24 +553,20 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         return try? JSONDecoder().decode(ContainerProfile.self, from: data)
     }
 
-    /// Auto-discovers candidate data directories relative to the current user's home directory
-    /// (zero hardcoded usernames), checking both standard macOS Application Support and legacy
-    /// developer data directories.
+    /// Strictly checks only the standard macOS Application Support directory for Macmony.
+    /// Never auto-scans private user directories (`~/Data`, `~/Documents`, etc.).
     public static func candidateDataDirectories(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [URL] {
         [
             defaultApplicationSupportDataDirectory(homeDirectory: homeDirectory),
-            homeDirectory.appendingPathComponent("Data/MacmonyData"),
-            homeDirectory.appendingPathComponent("Documents/MacmonyData"),
         ]
     }
 
     /// Resolves default container paths using priority:
     /// 1. Explicit environment variables (`MACMONY_DATA_DIR`, `MACMONY_KERNELS_DIR`, `MACMONY_CONTAINERS_DIR`)
-    /// 2. Persisted `UserDefaults` profile (preserving existing user/developer setups untouched)
-    /// 3. Auto-discovered ready containers across `~/Library/Application Support/Macmony` and `~/Data/MacmonyData`
-    ///    supporting both `harmonyos-pc` and legacy `matebook-dev`
+    /// 2. Persisted `UserDefaults` profile (preserving user-selected custom directories)
+    /// 3. Existing container under `~/Library/Application Support/Macmony`
     /// 4. Hardware-adaptive fresh-install defaults under `~/Library/Application Support/Macmony`
     @MainActor
     public static func resolvedDefault(
@@ -583,7 +577,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         let fm = FileManager.default
         let backendEnv = (environment["MACMONY_VULKAN_BACKEND"] ?? "").lowercased()
 
-        // 1. Explicit environment override
+        // 1. Explicit environment override (for developer & CLI workflows)
         let envDataRoot = environment["MACMONY_DATA_DIR"] ?? ""
         let envKernels = environment["MACMONY_KERNELS_DIR"] ?? ""
         let envContainers = environment["MACMONY_CONTAINERS_DIR"] ?? ""
@@ -631,7 +625,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
             return saved
         }
 
-        // 3. Hardware-adaptive defaults + auto-discovery of existing installations
+        // 3. Hardware-adaptive defaults under ~/Library/Application Support/Macmony
         var profile = recommendedDefaults(homeDirectory: homeDirectory)
         if backendEnv == "moltenvk" {
             profile.vulkanBackend = .moltenvk
@@ -685,7 +679,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
                 return DiscoveredContainer(directory: dir, containerName: name)
             }
         }
-        // Pass 2: Any candidate directory containing an existing rootfs (even if kernel isn't yet present).
+        // Pass 2: Any candidate directory containing an existing rootfs.
         for dir in candidates {
             let containersURL = dir.appendingPathComponent("containers")
             if let name = discoverContainerName(in: containersURL, preferred: nil, fm: fm) {
@@ -723,24 +717,6 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         return initrdPath
     }
 
-    /// Returns `true` when booting uses the kernel bundled inside `Macmony.app` / `GuestRuntime`.
-    public var usingBundledKernel: Bool {
-        let fm = FileManager.default
-        if !kernelPath.isEmpty && fm.fileExists(atPath: kernelPath) {
-            return false
-        }
-        return OOBEBridge.discoverBundledRuntime() != nil
-    }
-
-    /// Returns `true` when booting uses the initramfs bundled inside `Macmony.app` / `GuestRuntime`.
-    public var usingBundledInitrd: Bool {
-        let fm = FileManager.default
-        if !initrdPath.isEmpty && fm.fileExists(atPath: initrdPath) {
-            return false
-        }
-        return OOBEBridge.discoverBundledRuntime() != nil
-    }
-
     public var containerDirectoryURL: URL {
         if !rootfsDiskPath.isEmpty {
             return URL(fileURLWithPath: rootfsDiskPath).deletingLastPathComponent()
@@ -749,6 +725,13 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
             ? Self.defaultApplicationSupportDataDirectory()
             : URL(fileURLWithPath: dataDirectoryPath)
         return base.appendingPathComponent("containers").appendingPathComponent(name)
+    }
+
+    public var resolvedDataDirectoryURL: URL {
+        if !dataDirectoryPath.isEmpty {
+            return URL(fileURLWithPath: dataDirectoryPath)
+        }
+        return Self.defaultApplicationSupportDataDirectory()
     }
 
     public var bootSerialLogURL: URL {

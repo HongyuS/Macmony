@@ -1,19 +1,28 @@
 import SwiftUI
 
 /// Dedicated full-bleed VM Display window with live auto-adaptive guest resolution,
-/// native macOS Space Full Screen support, translucent boot/shutdown/upgrade overlays,
-/// actionable error recovery, and clean Liquid Glass toolbar grouping.
-/// Closing this window gracefully shuts down the VM to prevent rootfs disk corruption.
+/// native macOS Space Full Screen support, minimalist pure-black HarmonyOS boot & shutdown
+/// surfaces (zero glass cards), actionable error recovery, and clean Liquid Glass toolbar grouping.
 struct DisplayWindowView: View {
     @Bindable var store: MacmonyAppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @State private var isDropTargeted = false
     @State private var showingStatusPopover = false
 
-    private var showBootOverlay: Bool {
-        guard !store.isUpgradingRuntime, store.displayMetalError == nil else { return false }
+    private var showBootScreen: Bool {
+        guard store.displayMetalError == nil, store.runState != .stopping else { return false }
+        if case .error = store.runState { return false }
+        if store.isAutoStartingOnLaunch || store.isUpgradingRuntime { return true }
         return store.runState == .starting
             || (store.runState == .running && !store.hasRenderedFirstFrame)
+    }
+
+    private var bootBarProgress: Double {
+        if store.isUpgradingRuntime {
+            return max(0.06, min(0.95, store.runtimeUpgradeProgress))
+        }
+        return store.bootPhase.progressFraction
     }
 
     private var windowSubtitle: String {
@@ -21,14 +30,9 @@ struct DisplayWindowView: View {
             return L10n.tr("overlay.upgrading.shortTitle")
         }
         switch store.runState {
-        case .running:
-            if !store.hasRenderedFirstFrame {
-                return store.bootPhase.localizedTitle
-            }
-            return L10n.fmt("display.subtitle.running", store.currentResolution, store.liveFPS)
-        case .paused, .starting, .stopping:
+        case .paused, .stopping:
             return store.runState.label
-        case .stopped, .error:
+        case .running, .starting, .stopped, .error:
             return ""
         }
     }
@@ -62,27 +66,21 @@ struct DisplayWindowView: View {
                         store.startVM()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!store.profile.isReadyToBoot || store.diskOperationInProgress)
+                    .disabled(!store.profile.isReadyToBoot || store.isAnyMaintenanceBusy)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .preferredColorScheme(.dark)
             }
 
-            // Live Boot Progress Overlay — smoothly fades out (0.25s) on first rendered frame.
-            bootProgressOverlay
-                .opacity(showBootOverlay ? 1.0 : 0.0)
-                .allowsHitTesting(showBootOverlay)
-                .animation(.easeOut(duration: 0.25), value: showBootOverlay)
+            // Minimalist pure-black boot screen — fades out cleanly (0.25s) on first rendered frame.
+            minimalistBootScreen
+                .opacity(showBootScreen ? 1.0 : 0.0)
+                .allowsHitTesting(showBootScreen)
+                .animation(.easeOut(duration: 0.25), value: showBootScreen)
 
-            // Automatic Runtime Driver Upgrade Overlay.
-            if store.isUpgradingRuntime && store.runState != .stopping {
-                runtimeUpgradeOverlay
-                    .transition(.opacity)
-            }
-
-            // Graceful Shutdown Overlay.
+            // Minimalist dark shutdown scrim — zero glass card.
             if store.runState == .stopping {
-                shutdownOverlay
+                minimalistShutdownScrim
                     .transition(.opacity)
             }
 
@@ -95,7 +93,6 @@ struct DisplayWindowView: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: store.isUpgradingRuntime)
         .animation(.easeInOut(duration: 0.2), value: store.runState == .stopping)
         .overlay {
             if isDropTargeted {
@@ -110,9 +107,18 @@ struct DisplayWindowView: View {
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }
+        .onAppear {
+            if store.consumePendingAutoStartOnLaunch() {
+                store.startVM()
+            }
+        }
         .onChange(of: store.runState) { _, newState in
             guard !store.isRebooting && !store.isUpgradingRuntime else { return }
             if case .stopped = newState {
+                if !store.isTerminating && !store.displayClosedByUser && store.profile.isReadyToBoot {
+                    store.beginWindowTransition()
+                    openWindow(id: "control")
+                }
                 dismiss()
             }
         }
@@ -171,91 +177,68 @@ struct DisplayWindowView: View {
         }
     }
 
-    // MARK: - Translucent Lifecycle Overlays
+    // MARK: - Minimalist Boot & Shutdown Surfaces (Zero Glass Cards)
 
-    private var bootProgressOverlay: some View {
-        VStack(spacing: 18) {
-            MacmonyAppIconView(size: 68)
+    private var minimalistBootScreen: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
 
-            VStack(spacing: 6) {
-                Text(L10n.tr("overlay.boot.title"))
-                    .font(.title3.weight(.semibold))
-                Text(store.bootPhase.localizedTitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
-            }
+            VStack(spacing: 32) {
+                // Pure-white HarmonyOS-inspired geometric ring + horizon bar.
+                VStack(spacing: 9) {
+                    Circle()
+                        .stroke(Color.white.opacity(0.92), lineWidth: 3.5)
+                        .frame(width: 56, height: 56)
 
-            VStack(spacing: 8) {
-                ProgressView(value: store.bootPhase.progressFraction, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .frame(width: 240)
-                ProgressView()
-                    .controlSize(.small)
+                    Capsule()
+                        .fill(Color.white.opacity(0.88))
+                        .frame(width: 28, height: 2)
+                }
+                .accessibilityHidden(true)
+
+                // Crisp macOS-style thin white horizontal progress bar.
+                VStack(spacing: 12) {
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.20))
+                            .frame(width: 180, height: 3.5)
+
+                        Capsule()
+                            .fill(Color.white.opacity(0.92))
+                            .frame(width: max(12, 180 * bootBarProgress), height: 3.5)
+                            .animation(.easeInOut(duration: 0.35), value: bootBarProgress)
+                    }
+
+                    if store.isUpgradingRuntime {
+                        Text(L10n.tr("overlay.upgrading.caption"))
+                            .font(.caption)
+                            .foregroundStyle(Color.white.opacity(0.62))
+                    }
+                }
             }
         }
-        .padding(.horizontal, 36)
-        .padding(.vertical, 28)
-        .frame(minWidth: 340)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .preferredColorScheme(.dark)
     }
 
-    private var shutdownOverlay: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.regular)
-            Text(L10n.tr("overlay.stopping.title"))
-                .font(.headline)
-            Text(L10n.tr("overlay.stopping.subtitle"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 32)
-        .padding(.vertical, 24)
-        .frame(minWidth: 320)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .preferredColorScheme(.dark)
-    }
+    private var minimalistShutdownScrim: some View {
+        ZStack {
+            Color.black.opacity(0.88).ignoresSafeArea()
 
-    private var runtimeUpgradeOverlay: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "arrow.triangle.2.circlepath.circle")
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(Color.accentColor)
-
-            VStack(spacing: 6) {
-                Text(L10n.tr("overlay.upgrading.title"))
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
-                Text(store.runtimeUpgradeDetail.isEmpty
-                     ? L10n.tr("overlay.upgrading.subtitle")
-                     : store.runtimeUpgradeDetail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-
-            if store.runtimeUpgradeProgress > 0.01 {
-                ProgressView(value: store.runtimeUpgradeProgress, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .frame(width: 260)
-            } else {
+            VStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.small)
+                    .tint(.white)
+                Text(L10n.tr("overlay.stopping.caption"))
+                    .font(.callout)
+                    .foregroundStyle(Color.white.opacity(0.76))
             }
         }
-        .padding(.horizontal, 34)
-        .padding(.vertical, 26)
-        .frame(maxWidth: 440)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .preferredColorScheme(.dark)
     }
 
     private func displayErrorOverlay(title: String, detail: String) -> some View {
         VStack(spacing: 16) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 36))
+                .font(.system(size: 34))
                 .foregroundStyle(.red)
 
             VStack(spacing: 6) {
@@ -285,18 +268,22 @@ struct DisplayWindowView: View {
                     store.startVM()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!store.profile.isReadyToBoot || store.diskOperationInProgress)
+                .disabled(!store.profile.isReadyToBoot || store.isAnyMaintenanceBusy)
 
                 Button(L10n.tr("common.close")) {
                     store.clearErrorDiagnostics()
+                    if store.profile.isReadyToBoot {
+                        store.beginWindowTransition()
+                        openWindow(id: "control")
+                    }
                     dismiss()
                 }
                 .buttonStyle(.bordered)
             }
         }
         .padding(28)
-        .frame(maxWidth: 480)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .frame(maxWidth: 460)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .preferredColorScheme(.dark)
     }
 

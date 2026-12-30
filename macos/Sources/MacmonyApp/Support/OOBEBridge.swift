@@ -4,10 +4,11 @@ import MacmonyVMM
 // ============================================================================
 // OOBEBridge.swift
 //
-// Thin adapter delegating MacmonyApp's runtime discovery, firmware downloading
-// and inspection, maintenance microVM operations, async disk maintenance,
-// live boot phase tracking, and structured lifecycle classification directly
-// to `MacmonyVMM`, paired with localized `en` / `zh-Hans` presentation helpers.
+// Thin adapter delegating MacmonyApp's runtime discovery, firmware catalog &
+// downloading, maintenance microVM operations, opaque data directory
+// management, disk space reclamation, live boot phase tracking, and structured
+// lifecycle classification directly to `MacmonyVMM`, paired with localized
+// `en` / `zh-Hans` presentation helpers.
 // ============================================================================
 
 // MARK: - Direct MacmonyVMM Type Aliases
@@ -20,13 +21,33 @@ public typealias OOBEInspectedFirmwareZip = InspectedFirmwareZip
 public typealias OOBEFirmwareDownloadProgress = FirmwareDownloadProgress
 public typealias OOBEFirmwareError = FirmwareError
 public typealias OOBEFirmwareDownloader = FirmwareDownloader
+public typealias OOBEInstalledFirmwareInfo = InstalledFirmwareInfo
+public typealias OOBEFirmwareCatalogEntry = FirmwareCatalogEntry
+public typealias OOBEFirmwareUpdateCheckResult = FirmwareUpdateCheckResult
 public typealias OOBEMaintenanceProgress = MaintenanceProgress
 public typealias OOBEMaintenanceResult = MaintenanceResult
 public typealias OOBEMaintenanceError = MaintenanceError
 public typealias OOBEDiskProgressStage = DiskProgressStage
+public typealias OOBEDiskTrimResult = DiskTrimResult
+public typealias OOBEDataDirectorySummary = DataDirectorySummary
+public typealias OOBEDataMigrationProgress = DataMigrationProgress
+public typealias OOBEDataDirectoryError = DataDirectoryError
 public typealias OOBEVMBootPhase = VMBootPhase
 public typealias OOBEBootFailureKind = BootFailureKind
 public typealias OOBEDetailedGuestStopOutcome = DetailedGuestStopOutcome
+
+/// Value wrapper around `FirmwareCatalog.inspectUpgradeCandidate` for SwiftUI confirmation state.
+public struct OOBEFirmwareUpgradeCandidate: Equatable, Sendable {
+    public let inspected: InspectedFirmwareZip
+    public let isDowngrade: Bool
+    public let isSameVersion: Bool
+
+    public init(inspected: InspectedFirmwareZip, isDowngrade: Bool, isSameVersion: Bool) {
+        self.inspected = inspected
+        self.isDowngrade = isDowngrade
+        self.isSameVersion = isSameVersion
+    }
+}
 
 // MARK: - Localized Presentation Extensions
 
@@ -43,6 +64,8 @@ public extension DiskProgressStage {
             return L10n.tr("store.disk.stage.verifying")
         case .repairing:
             return L10n.tr("store.disk.stage.repairing")
+        case .trimming:
+            return L10n.tr("store.disk.stage.trimming")
         case .cloningFactory:
             return L10n.tr("store.disk.cloningFactory")
         }
@@ -50,31 +73,10 @@ public extension DiskProgressStage {
 }
 
 public extension VMBootPhase {
-    var localizedTitle: String {
-        switch self {
-        case .startingVM:
-            return L10n.tr("boot.phase.startingVM")
-        case .bootingKernel:
-            return L10n.tr("boot.phase.bootingKernel")
-        case .mountingRootfs:
-            return L10n.tr("boot.phase.mountingRootfs")
-        case .startingRuntime:
-            return L10n.tr("boot.phase.startingRuntime")
-        case .startingHarmonyOS:
-            return L10n.tr("boot.phase.startingHarmonyOS")
-        case .startingDisplay:
-            return L10n.tr("boot.phase.startingDisplay")
-        case .waitingFirstFrame:
-            return L10n.tr("boot.phase.waitingFirstFrame")
-        case .ready:
-            return L10n.tr("boot.phase.ready")
-        }
-    }
-
     var progressFraction: Double {
         let total = Double(Self.ready.rawValue)
         guard total > 0 else { return 0.0 }
-        return min(1.0, max(0.05, Double(rawValue) / total))
+        return min(1.0, max(0.06, Double(rawValue) / total))
     }
 }
 
@@ -118,13 +120,6 @@ public enum OOBEBridge {
         try GuestRuntimeLocator.saveInstalledRuntimeVersion(version, for: containerDir)
     }
 
-    public static func runtimeUpgradeStatus(
-        containerDir: URL,
-        bundled: GuestRuntimeBundle
-    ) -> RuntimeUpgradeStatus {
-        GuestRuntimeLocator.upgradeStatus(containerDir: containerDir, bundled: bundled)
-    }
-
     public static func needsRuntimeUpgrade(
         containerDir: URL,
         bundled: GuestRuntimeBundle
@@ -132,7 +127,48 @@ public enum OOBEBridge {
         GuestRuntimeLocator.needsRuntimeUpgrade(containerDir: containerDir, bundled: bundled)
     }
 
-    // MARK: Firmware Validation, Inspection & Download
+    // MARK: Firmware Catalog, Validation, Inspection & Download
+
+    public static var builtInFirmwareEntries: [FirmwareCatalogEntry] {
+        FirmwareCatalog.builtInEntries
+    }
+
+    public static func installedFirmware(for containerDir: URL) -> InstalledFirmwareInfo? {
+        FirmwareCatalog.installedFirmware(for: containerDir)
+    }
+
+    public static func saveInstalledFirmware(
+        _ info: InstalledFirmwareInfo,
+        for containerDir: URL
+    ) throws {
+        try FirmwareCatalog.saveInstalledFirmware(info, for: containerDir)
+    }
+
+    public static func compareVersionCodes(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        FirmwareCatalog.compareVersionCodes(lhs, rhs)
+    }
+
+    public static func checkForFirmwareUpdates(
+        containerDir: URL
+    ) async -> FirmwareUpdateCheckResult {
+        await FirmwareCatalog.checkForUpdates(
+            containerDir: containerDir,
+            catalogURL: FirmwareCatalog.defaultCatalogURL,
+            cacheDir: containerDir
+        )
+    }
+
+    public static func inspectUpgradeCandidate(
+        zipURL: URL,
+        installed: InstalledFirmwareInfo?
+    ) throws -> OOBEFirmwareUpgradeCandidate {
+        let candidate = try FirmwareCatalog.inspectUpgradeCandidate(zipURL: zipURL, installed: installed)
+        return OOBEFirmwareUpgradeCandidate(
+            inspected: candidate.inspected,
+            isDowngrade: candidate.isDowngrade,
+            isSameVersion: candidate.isSameVersion
+        )
+    }
 
     public static func validateHOTAURL(_ raw: String) throws -> URL {
         try FirmwareDownloader.validateHOTAURL(raw)
@@ -147,7 +183,25 @@ public enum OOBEBridge {
     }
 
     public static func inspectLocalFirmwareZip(at url: URL) throws -> InspectedFirmwareZip {
-        try FirmwareDownloader.inspectLocalZip(at: url)
+        try FirmwareCatalog.inspectUpgradeCandidate(zipURL: url, installed: nil).inspected
+    }
+
+    // MARK: Opaque Data Directory Inspection & Migration
+
+    public static func inspectExistingDataDirectory(_ dirURL: URL) throws -> DataDirectorySummary {
+        try DataDirectoryManager.inspectExistingDataDirectory(dirURL)
+    }
+
+    public static func migrateDataDirectory(
+        from sourceRoot: URL,
+        to destinationRoot: URL,
+        onProgress: @escaping @Sendable (DataMigrationProgress) -> Void
+    ) async throws -> URL {
+        try await DataDirectoryManager.migrateDataDirectory(
+            from: sourceRoot,
+            to: destinationRoot,
+            onProgress: onProgress
+        )
     }
 
     // MARK: Maintenance MicroVM Operations
@@ -188,7 +242,27 @@ public enum OOBEBridge {
         )
     }
 
-    // MARK: Disk Expansion & Repair
+    public static func upgradeFirmware(
+        zipURL: URL,
+        rootfsURL: URL,
+        containerDir: URL,
+        runtimeBundle: GuestRuntimeBundle,
+        includeLLM: Bool = false,
+        deleteZipAfter: Bool = false,
+        onProgress: @escaping @Sendable (MaintenanceProgress) -> Void
+    ) async throws -> MaintenanceResult {
+        try await MaintenanceVMRunner.upgradeFirmware(
+            zipURL: zipURL,
+            rootfsURL: rootfsURL,
+            containerDir: containerDir,
+            runtimeBundle: runtimeBundle,
+            includeLLM: includeLLM,
+            deleteZipAfter: deleteZipAfter,
+            onProgress: onProgress
+        )
+    }
+
+    // MARK: Disk Expansion, Repair & Space Reclamation (TRIM)
 
     public static func expandDisk(
         diskURL: URL,
@@ -210,6 +284,21 @@ public enum OOBEBridge {
         onProgressStage: @escaping @Sendable (DiskProgressStage) -> Void
     ) async throws -> DiskUsageInfo {
         try await DiskImageManager.repairExt4Disk(
+            at: diskURL,
+            runtimeBundle: runtimeBundle,
+            onProgressStage: onProgressStage
+        )
+    }
+
+    public static func reclaimUnusedSpace(
+        diskURL: URL,
+        runtimeBundle: GuestRuntimeBundle?,
+        onProgressStage: @escaping @Sendable (DiskProgressStage) -> Void
+    ) async throws -> DiskTrimResult {
+        guard let runtimeBundle, runtimeBundle.supportsProvisioning else {
+            throw MaintenanceError.runtimeMissingProvisioningSupport
+        }
+        return try await DiskImageManager.reclaimUnusedSpace(
             at: diskURL,
             runtimeBundle: runtimeBundle,
             onProgressStage: onProgressStage
@@ -288,6 +377,9 @@ public enum OOBEBridge {
                 return L10n.fmt("error.firmware.networkError", detail)
             }
         }
+        if error is DataDirectoryError {
+            return localizedDataDirectoryError(error)
+        }
         return localizedMaintenanceError(error)
     }
 
@@ -312,6 +404,9 @@ public enum OOBEBridge {
         }
         if error is DiskImageError {
             return localizedDiskError(error)
+        }
+        if error is DataDirectoryError {
+            return localizedDataDirectoryError(error)
         }
         return error.localizedDescription
     }
@@ -340,6 +435,53 @@ public enum OOBEBridge {
         }
         return error.localizedDescription
     }
+
+    public static func localizedDataDirectoryError(_ error: Error) -> String {
+        if let dirErr = error as? DataDirectoryError {
+            switch dirErr {
+            case .destinationInsideSource:
+                return L10n.tr("error.dataDir.destinationInsideSource")
+            case .sourceInsideDestination:
+                return L10n.tr("error.dataDir.sourceInsideDestination")
+            case .sameDirectory:
+                return L10n.tr("error.dataDir.sameDirectory")
+            case .destinationNotEmpty(let name):
+                return L10n.fmt("error.dataDir.destinationNotEmpty", (name as NSString).lastPathComponent)
+            case .destinationInsideGitRepo:
+                return L10n.tr("error.dataDir.destinationInsideGitRepo")
+            case .invalidDataDirectory(let name):
+                return L10n.fmt("error.dataDir.invalid", name)
+            case .insufficientSpace(let available, let required):
+                return L10n.fmt(
+                    "error.firmware.insufficientSpace",
+                    OOBEFormatters.byteCount(available),
+                    OOBEFormatters.byteCount(required)
+                )
+            case .migrationFailed(let detail):
+                return L10n.fmt("error.dataDir.migrationFailed", detail)
+            case .diskBusy:
+                return L10n.tr("error.disk.busy")
+            }
+        }
+        return localizedDiskError(error)
+    }
+
+    public static func localizedMigrationPhase(_ phase: String) -> String {
+        switch phase {
+        case "scanning", "preparing":
+            return L10n.tr("settings.storage.migrate.phase.preparing")
+        case "moving":
+            return L10n.tr("settings.storage.migrate.phase.moving")
+        case "copying":
+            return L10n.tr("settings.storage.migrate.phase.copying")
+        case "verifying":
+            return L10n.tr("settings.storage.migrate.phase.verifying")
+        case "cleaning", "finalizing", "done":
+            return L10n.tr("settings.storage.migrate.phase.finalizing")
+        default:
+            return L10n.tr("settings.storage.migrate.phase.copying")
+        }
+    }
 }
 
 // MARK: - Formatting Helpers
@@ -351,6 +493,10 @@ public enum OOBEFormatters {
         fmt.allowedUnits = [.useGB, .useMB, .useKB]
         fmt.isAdaptive = true
         return fmt.string(fromByteCount: max(0, bytes))
+    }
+
+    public static func byteCount(_ bytes: UInt64) -> String {
+        byteCount(Int64(min(bytes, UInt64(Int64.max))))
     }
 
     public static func speed(_ bytesPerSecond: Double) -> String {
@@ -369,11 +515,11 @@ public enum OOBEFormatters {
         let m = (total % 3600) / 60
         let s = total % 60
         if h > 0 {
-            return L10n.fmt("onboarding.eta.hoursMinutes", h, m)
+            return L10n.fmt("setup.eta.hoursMinutes", h, m)
         }
         if m > 0 {
-            return L10n.fmt("onboarding.eta.minutesSeconds", m, s)
+            return L10n.fmt("setup.eta.minutesSeconds", m, s)
         }
-        return L10n.fmt("onboarding.eta.seconds", s)
+        return L10n.fmt("setup.eta.seconds", s)
     }
 }
