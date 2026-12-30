@@ -10,9 +10,14 @@ public enum VideoWire {
 
     public static let headerSize = 16
     public static let openReqSize = 16
+    public static let setReqSize = 32
     public static let inReqSize = 32
     public static let outReqSize = 32
     public static let replySize = 48
+
+    public static let openFlagScanoutEncode: UInt32 = 1
+    public static let encFlagSync: UInt32 = 1
+    public static let encFlagConfig: UInt32 = 2
 
     public static let statusNone: Int32 = 0
     public static let statusPicture: Int32 = 1
@@ -32,6 +37,7 @@ public enum VideoOp: UInt16, Sendable, Equatable {
     case output = 3
     case flush = 4
     case close = 5
+    case configure = 6
 }
 
 public enum VideoCodec: UInt32, Sendable, Equatable {
@@ -112,6 +118,62 @@ public struct VideoOpenRequest: Sendable, Equatable {
         writeUInt32LE(&out, isEncoder, at: 4)
         writeUInt32LE(&out, width, at: 8)
         writeUInt32LE(&out, height, at: 12)
+        return out
+    }
+}
+
+public struct VideoSetRequest: Sendable, Equatable {
+    public var width: UInt32
+    public var height: UInt32
+    public var color: UInt32
+    public var bitrate: UInt32
+    public var framerate: UInt32
+    public var gop: UInt32
+    public var bitrateMode: UInt32
+    public var forceKey: UInt32
+
+    public init(
+        width: UInt32,
+        height: UInt32,
+        color: UInt32 = 24,
+        bitrate: UInt32 = 10_000_000,
+        framerate: UInt32 = 30 << 16,
+        gop: UInt32 = 60,
+        bitrateMode: UInt32 = 1,
+        forceKey: UInt32 = 0
+    ) {
+        self.width = width
+        self.height = height
+        self.color = color
+        self.bitrate = bitrate
+        self.framerate = framerate
+        self.gop = gop
+        self.bitrateMode = bitrateMode
+        self.forceKey = forceKey
+    }
+
+    public init?(decoding data: Data) {
+        guard data.count >= VideoWire.setReqSize else { return nil }
+        self.width = readUInt32LE(data, at: 0)
+        self.height = readUInt32LE(data, at: 4)
+        self.color = readUInt32LE(data, at: 8)
+        self.bitrate = readUInt32LE(data, at: 12)
+        self.framerate = readUInt32LE(data, at: 16)
+        self.gop = readUInt32LE(data, at: 20)
+        self.bitrateMode = readUInt32LE(data, at: 24)
+        self.forceKey = readUInt32LE(data, at: 28)
+    }
+
+    public func encode() -> Data {
+        var out = Data(count: VideoWire.setReqSize)
+        writeUInt32LE(&out, width, at: 0)
+        writeUInt32LE(&out, height, at: 4)
+        writeUInt32LE(&out, color, at: 8)
+        writeUInt32LE(&out, bitrate, at: 12)
+        writeUInt32LE(&out, framerate, at: 16)
+        writeUInt32LE(&out, gop, at: 20)
+        writeUInt32LE(&out, bitrateMode, at: 24)
+        writeUInt32LE(&out, forceKey, at: 28)
         return out
     }
 }

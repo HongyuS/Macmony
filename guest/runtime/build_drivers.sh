@@ -103,7 +103,7 @@ program() {
 
 program hdfload hdfload "$T/libhdi.z.so"
 program zone msh_zone
-program follow msh_follow
+program follow msh_follow "$T/libhilog.so"
 
 clang $H -O1 -fPIC -fvisibility=hidden -Wall -c "$REPO/chip/teec.c" -o "$T/teec.o"
 ld.lld -shared -z max-page-size=16384 -soname libteec.so --no-undefined "$T/teec.o" "$S/lib/libc.so" -o "$B/libteec.so"
@@ -205,6 +205,14 @@ clang -O2 -Wall -Wextra -Werror -I"$REPO/guest/runtime" \
 clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
     "$REPO/guest/runtime/tests/test_vendor_gnss.cc" -o "$OUT/tests/test_vendor_gnss_musl"
 "$OUT/tests/test_vendor_gnss_musl"
+
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$REPO/drivers/camera" \
+    "$REPO/guest/runtime/tests/test_vsock_cam.cc" -o "$OUT/tests/test_vsock_cam_musl"
+"$OUT/tests/test_vsock_cam_musl"
+
+clang -O2 -Wall -Wextra -Werror -DMACMONY_INPUTD_UNIT_TEST -I"$REPO/drivers/display" \
+    "$REPO/guest/runtime/macmony_inputd.c" -o "$OUT/tests/test_macmony_inputd_musl"
+"$OUT/tests/test_macmony_inputd_musl"
 
 COUNT=$(find "$O" "$B" -type f | wc -l)
 echo "[drivers] built $COUNT artifacts into $OUT/drivers"

@@ -734,7 +734,7 @@ struct DisplayTests {
         let topLeft = InputEventBuilder.normalizedToTouchpad(x: 0.0, y: 1.0)
         #expect(topLeft.x == 0 && topLeft.y == 0)
         let bottomRight = InputEventBuilder.normalizedToTouchpad(x: 1.0, y: 0.0)
-        #expect(bottomRight.x == 1200 && bottomRight.y == 800)
+        #expect(bottomRight.x == 4800 && bottomRight.y == 3200)
 
         // 2-finger gesture begin
         let twoFinger = InputEventBuilder.touchpadFrame(
@@ -1532,6 +1532,149 @@ struct DisplayTests {
 
         // Lead covering the full frame period fires immediately instead of negative delay
         #expect(VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: 1.0 / 120.0, phaseLeadMs: 9.0) == 0.0)
+    }
+
+    @Test("MCLP v2 rich clipboard encodes/decodes PNG images, HTML+plain, TIFF->PNG transcoding, and loop suppression")
+    @MainActor
+    func richMediaClipboardProtocolSessionAndPasteboardTranscode() throws {
+        // 1. HTML wire format (u32 html_len + u32 plain_len + html + plain) & empty 0B response
+        let htmlPayload = ClipboardHTMLPayload(html: "<b>Hello</b> 鸿蒙", plainText: "Hello 鸿蒙")
+        let htmlPkt = try ClipboardMessage.setHTML(htmlPayload).encodePacket()
+        let htmlHdr = try ClipboardPacketHeader.decode(from: htmlPkt.prefix(ClipboardWireProtocol.headerSize))
+        #expect(htmlHdr.type == .setHTML && htmlHdr.version == 1)
+        let decodedHTML = try ClipboardMessage.decode(header: htmlHdr, payload: htmlPkt.dropFirst(ClipboardWireProtocol.headerSize))
+        #expect(decodedHTML == .setHTML(htmlPayload))
+
+        let emptyHTMLPkt = try ClipboardMessage.setHTML(ClipboardHTMLPayload(html: "", plainText: "")).encodePacket()
+        let emptyHdr = try ClipboardPacketHeader.decode(from: emptyHTMLPkt.prefix(ClipboardWireProtocol.headerSize))
+        #expect(emptyHdr.payloadLength == 0)
+        #expect(try ClipboardMessage.decode(header: emptyHdr, payload: Data()) == .setHTML(ClipboardHTMLPayload(html: "", plainText: "")))
+
+        // 2. TIFF -> PNG transcoding via ImageIO produces valid PNG header
+        let bitmapRep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 8,
+            pixelsHigh: 8,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let tiffData = try #require(bitmapRep.tiffRepresentation)
+        let pngData = try #require(HostPasteboardSynchronizer.transcodeToPNG(tiffData))
+        let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        #expect(Array(pngData.prefix(8)) == pngMagic)
+
+        // 3. Isolated NSPasteboard write & read round-trip + loop suppression fingerprint
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        let sync = HostPasteboardSynchronizer(onHostContentChanged: { _ in })
+        sync.applyGuestContent(.html(htmlPayload), to: pb)
+        #expect(HostPasteboardSynchronizer.readPasteboardHTML(from: pb) == htmlPayload)
+        sync.applyGuestContent(.imagePNG(pngData), to: pb)
+        #expect(HostPasteboardSynchronizer.readPasteboardPNG(from: pb) == pngData)
+        #expect(ClipboardContentFingerprint.compute(for: .imagePNG(pngData)) == ClipboardContentFingerprint.compute(for: .imagePNG(pngData)))
+        #expect(ClipboardContentFingerprint.compute(for: .text("a")) != ClipboardContentFingerprint.compute(for: .text("b")))
+
+        // 4. Live socketpair ClipboardSession round-trip for setImage/getImage and setHTML/getHTML
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let hostFD = fds[0]
+        let guestFD = fds[1]
+        defer { Darwin.close(guestFD) }
+
+        let imgSem = DispatchSemaphore(value: 0)
+        let htmlSem = DispatchSemaphore(value: 0)
+        let recvImgBox = LockedBox<Data>()
+        let recvHTMLBox = LockedBox<ClipboardHTMLPayload>()
+
+        let session = ClipboardSession(fileDescriptor: hostFD, closeFileDescriptorOnStop: true)
+        session.onGuestImageReceived = { data in
+            recvImgBox.set(data)
+            imgSem.signal()
+        }
+        session.onHostImageRequested = { pngData }
+        session.onGuestHTMLReceived = { payload in
+            recvHTMLBox.set(payload)
+            htmlSem.signal()
+        }
+        session.onHostHTMLRequested = { htmlPayload }
+        session.start()
+        defer { session.stop() }
+
+        // Guest sends PNG image -> Host receives & ACKs
+        try DisplaySession.writeFully(fd: guestFD, data: try ClipboardMessage.setImage(pngData).encodePacket())
+        #expect(imgSem.wait(timeout: .now() + 2.0) == .success)
+        #expect(recvImgBox.get() == pngData)
+        let ack1 = try ClipboardPacketHeader.decode(from: try DisplaySession.readFully(fd: guestFD, count: 16))
+        #expect(ack1.type == .ack && ack1.flags == 0)
+
+        // Guest sends HTML -> Host receives & ACKs
+        try DisplaySession.writeFully(fd: guestFD, data: try ClipboardMessage.setHTML(htmlPayload).encodePacket())
+        #expect(htmlSem.wait(timeout: .now() + 2.0) == .success)
+        #expect(recvHTMLBox.get() == htmlPayload)
+        let ack2 = try ClipboardPacketHeader.decode(from: try DisplaySession.readFully(fd: guestFD, count: 16))
+        #expect(ack2.type == .ack && ack2.flags == 0)
+
+        // Guest requests host PNG image -> Host responds with MCLP_SET_IMAGE
+        try DisplaySession.writeFully(fd: guestFD, data: try ClipboardMessage.getImage.encodePacket())
+        let imgHdr = try ClipboardPacketHeader.decode(from: try DisplaySession.readFully(fd: guestFD, count: 16))
+        let imgPay = try DisplaySession.readFully(fd: guestFD, count: Int(imgHdr.payloadLength))
+        #expect(try ClipboardMessage.decode(header: imgHdr, payload: imgPay) == .setImage(pngData))
+
+        // Guest requests host HTML -> Host responds with MCLP_SET_HTML
+        try DisplaySession.writeFully(fd: guestFD, data: try ClipboardMessage.getHTML.encodePacket())
+        let gHtmlHdr = try ClipboardPacketHeader.decode(from: try DisplaySession.readFully(fd: guestFD, count: 16))
+        let gHtmlPay = try DisplaySession.readFully(fd: guestFD, count: Int(gHtmlHdr.payloadLength))
+        #expect(try ClipboardMessage.decode(header: gHtmlHdr, payload: gHtmlPay) == .setHTML(htmlPayload))
+    }
+
+    @Test("keyDown IME guard rejects AppKit PUA arrow/function keys while preserving CJK IME commits")
+    func imeKeyGuardRejectsAppKitFunctionKeys() {
+        // Arrow keys (U+F700..U+F703), Home/End/FwdDel/F1 must NEVER route through IME commitText
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x7B, modifiers: [], characters: "\u{F702}") == false) // Left
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x7C, modifiers: [], characters: "\u{F703}") == false) // Right
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x7E, modifiers: [], characters: "\u{F700}") == false) // Up
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x7D, modifiers: [], characters: "\u{F701}") == false) // Down
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x75, modifiers: [], characters: "\u{F728}") == false) // Fwd Delete
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x73, modifiers: [], characters: "\u{F729}") == false) // Home
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x7A, modifiers: [], characters: "\u{F704}") == false) // F1
+        // Even with an arbitrary keyCode, any PUA or control scalar is rejected
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [], characters: "\u{F702}") == false)
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [], characters: "\u{0008}") == false)
+        // Plain ASCII & Space go via EV_KEY, not IME
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x31, modifiers: [], characters: " ") == false)
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [], characters: "a") == false)
+        // Real CJK / Unicode text commits pass cleanly when no Cmd/Ctrl/Opt modifier is held
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [], characters: "你好") == true)
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [], characters: "é") == true)
+        #expect(DisplayMetalView.shouldCommitCharactersAsIME(keyCode: 0x00, modifiers: [.command], characters: "你好") == false)
+    }
+
+    @Test("Touchpad MT-B frames pack host NSEvent.timestamp delta in 0.1 ms units into SYN_REPORT.reserved")
+    func touchpadFramePacksTimestampDeltaInReserved() throws {
+        // 8.33 ms -> 83 tenths of a ms
+        #expect(InputEventBuilder.encodeDeltaTenthsMs(0.00833) == 83)
+        #expect(InputEventBuilder.encodeDeltaTenthsMs(nil) == 0)
+        #expect(InputEventBuilder.encodeDeltaTenthsMs(0.0) == 0)
+        #expect(InputEventBuilder.encodeDeltaTenthsMs(0.5) == 0) // > 250 ms resets to guest wall clock
+
+        let frame = InputEventBuilder.touchpadFrame(
+            activeContacts: [
+                .init(slot: 0, trackingID: 1, x: 400, y: 400, isNew: false),
+                .init(slot: 1, trackingID: 2, x: 600, y: 400, isNew: false),
+            ],
+            releasedSlots: [],
+            previousFingerCount: 2,
+            deltaTenthsMs: 83
+        )
+        let syn = try #require(frame.last)
+        #expect(syn.device == .touchpad && syn.evType == 0 && syn.evCode == 0 && syn.reserved == 83)
+        let decoded = try #require(InputPacket.decode(from: syn.encode()))
+        #expect(decoded == syn && decoded.reserved == 83)
     }
 }
 

@@ -26,7 +26,7 @@ struct MacmonyInputPacket {
     uint16_t device;   // MacmonyInputDevice (0..4)
     uint16_t ev_type;  // Linux EV_SYN(0), EV_KEY(1), EV_REL(2), EV_ABS(3)
     uint16_t ev_code;  // Linux ABS_MT_*, BTN_*, KEY_*, REL_*
-    uint16_t reserved; // 0
+    uint16_t reserved; // 0 normally; on MINPUT_DEV_TOUCHPAD EV_SYN/SYN_REPORT: host hardware delta in 100 us units (0 = anchor)
     int32_t ev_value;
 };
 

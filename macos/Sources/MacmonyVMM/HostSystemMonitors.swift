@@ -4,6 +4,7 @@ import CoreWLAN
 import Foundation
 import IOKit.ps
 import Network
+import os
 
 /// Controls which host system signals are synchronized to the guest via `macmony_sysd`.
 public struct HostSystemSyncPolicy: Sendable, Equatable {
@@ -188,15 +189,19 @@ public final class HostBatteryMonitor: @unchecked Sendable {
     }
 }
 
-/// Monitors macOS host network state (`NWPathMonitor`) and active Wi-Fi metadata (`CoreWLAN`),
-/// distinguishing Wi-Fi vs wired Ethernet vs offline and gracefully falling back to `"Mac Wi-Fi"`
-/// when Location Services authorization is not yet granted.
+/// Monitors macOS host network state (`NWPathMonitor`) and live Wi-Fi metadata (`CoreWLAN`
+/// `CWEventDelegate` + periodic 5 s RF refresh), distinguishing Wi-Fi vs wired Ethernet vs offline
+/// and gracefully falling back to `"Mac Wi-Fi"` only when Location Services authorization is not yet granted.
 public final class HostNetworkMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.macmony.vmm.net-monitor", qos: .utility)
     private let lock = NSLock()
+    private let wifiClient = CWWiFiClient()
+    private var wifiEventBridge: CoreWLANEventBridge?
     private var monitor: NWPathMonitor?
+    private var pollTimer: DispatchSourceTimer?
     private var lastPath: NWPath?
     private var lastSnapshot: NetworkSnapshot = .offline
+    private var hasEmittedInitial = false
     private var vmNetworkAllowed: Bool = true
     private var callback: (@Sendable (NetworkSnapshot) -> Void)?
 
@@ -213,9 +218,9 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         lock.unlock()
         guard allowed else { return .offline }
         if let path {
-            return Self.buildSnapshot(for: path)
+            return buildSnapshot(for: path)
         }
-        return Self.probeCurrentSnapshotWithoutPath()
+        return probeCurrentSnapshotWithoutPath()
     }
 
     public func setVMNetworkAllowed(_ allowed: Bool) {
@@ -224,7 +229,7 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         vmNetworkAllowed = allowed
         lock.unlock()
         if changed {
-            refreshNow()
+            refreshNow(force: true)
         }
     }
 
@@ -240,15 +245,37 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         }
         let pathMonitor = NWPathMonitor()
         self.monitor = pathMonitor
+        let bridge = CoreWLANEventBridge { [weak self] in
+            self?.refreshNow(force: false)
+        }
+        self.wifiEventBridge = bridge
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            self?.pollWiFiIfActive()
+        }
+        self.pollTimer = timer
         lock.unlock()
+
+        wifiClient.delegate = bridge
+        for eventType: CWEventType in [
+            .ssidDidChange,
+            .bssidDidChange,
+            .linkDidChange,
+            .linkQualityDidChange,
+            .powerDidChange,
+        ] {
+            try? wifiClient.startMonitoringEvent(with: eventType)
+        }
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             self?.handlePathUpdate(path)
         }
         pathMonitor.start(queue: queue)
+        timer.resume()
     }
 
-    public func refreshNow() {
+    public func refreshNow(force: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -261,21 +288,44 @@ public final class HostNetworkMonitor: @unchecked Sendable {
             if !allowed {
                 snap = .offline
             } else if let path {
-                snap = Self.buildSnapshot(for: path)
+                snap = self.buildSnapshot(for: path)
             } else {
-                snap = Self.probeCurrentSnapshotWithoutPath()
+                snap = self.probeCurrentSnapshotWithoutPath()
             }
-            self.emitIfChanged(snap, callback: cb)
+            self.emitIfNeeded(snap, force: force, callback: cb)
         }
     }
 
     public func stop() {
         lock.lock()
         let existing = monitor
+        let timer = pollTimer
         monitor = nil
+        pollTimer = nil
+        wifiEventBridge = nil
         callback = nil
+        hasEmittedInitial = false
         lock.unlock()
         existing?.cancel()
+        timer?.cancel()
+        try? wifiClient.stopMonitoringAllEvents()
+        wifiClient.delegate = nil
+    }
+
+    private func pollWiFiIfActive() {
+        lock.lock()
+        let allowed = vmNetworkAllowed
+        let path = lastPath
+        let cb = callback
+        lock.unlock()
+        guard allowed else { return }
+        let snap: NetworkSnapshot
+        if let path {
+            snap = buildSnapshot(for: path)
+        } else {
+            snap = probeCurrentSnapshotWithoutPath()
+        }
+        emitIfNeeded(snap, force: false, callback: cb)
     }
 
     private func handlePathUpdate(_ path: NWPath) {
@@ -284,28 +334,31 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         let allowed = vmNetworkAllowed
         let cb = callback
         lock.unlock()
-        let snap = allowed ? Self.buildSnapshot(for: path) : .offline
-        emitIfChanged(snap, callback: cb)
+        let snap = allowed ? buildSnapshot(for: path) : .offline
+        emitIfNeeded(snap, force: false, callback: cb)
     }
 
-    private func emitIfChanged(_ snap: NetworkSnapshot, callback: (@Sendable (NetworkSnapshot) -> Void)?) {
+    private func emitIfNeeded(_ snap: NetworkSnapshot, force: Bool, callback: (@Sendable (NetworkSnapshot) -> Void)?) {
         lock.lock()
-        let changed = (snap != lastSnapshot)
-        lastSnapshot = snap
+        let shouldEmit = force || !hasEmittedInitial || NetworkSnapshot.shouldEmitUpdate(from: lastSnapshot, to: snap)
+        if shouldEmit {
+            lastSnapshot = snap
+            hasEmittedInitial = true
+        }
         lock.unlock()
-        if changed {
+        if shouldEmit {
             callback?(snap)
         }
     }
 
-    private static func probeCurrentSnapshotWithoutPath() -> NetworkSnapshot {
-        if let iface = CWWiFiClient.shared().interface(), iface.powerOn(), iface.wlanChannel() != nil {
-            return buildWiFiSnapshot(interface: iface)
+    private func probeCurrentSnapshotWithoutPath() -> NetworkSnapshot {
+        if let iface = wifiClient.interface(), iface.powerOn(), iface.wlanChannel() != nil {
+            return Self.buildWiFiSnapshot(interface: iface)
         }
         return .ethernet(speedMbps: 1000)
     }
 
-    private static func buildSnapshot(for path: NWPath) -> NetworkSnapshot {
+    private func buildSnapshot(for path: NWPath) -> NetworkSnapshot {
         guard path.status == .satisfied else {
             return .offline
         }
@@ -313,9 +366,18 @@ public final class HostNetworkMonitor: @unchecked Sendable {
             return .ethernet(speedMbps: 1000)
         }
         if path.usesInterfaceType(.wifi) {
-            return buildWiFiSnapshot(interface: CWWiFiClient.shared().interface())
+            return Self.buildWiFiSnapshot(interface: wifiClient.interface())
         }
-        // VPN / Thunderbolt Bridge / cellular hotspot fallback treated as wired connected transport.
+        // When a full-tunnel VPN (utun) is active over MacBook Wi-Fi, NWPath can report `.other`
+        // while CoreWLAN still exposes the active associated Wi-Fi interface.
+        if let iface = wifiClient.interface(),
+           iface.powerOn(),
+           iface.wlanChannel() != nil,
+           iface.rssiValue() < 0
+        {
+            return Self.buildWiFiSnapshot(interface: iface)
+        }
+        // Wired Thunderbolt Bridge / cellular hotspot fallback treated as wired connected transport.
         return .ethernet(speedMbps: 1000)
     }
 
@@ -336,6 +398,43 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         }
     }
 
+    /// Maps `CoreWLAN` `CWSecurity` into the guest Wi-Fi driver security code
+    /// (`0`=Open, `1`=WEP, `2`=WPA/WPA2-PSK, `3`=802.1X/EAP, `4`=WPA3-SAE, `6`=OWE).
+    public static func mapCWSecurity(_ security: CWSecurity) -> Int {
+        switch security {
+        case .none:
+            return 0
+        case .WEP, .dynamicWEP:
+            return 1
+        case .wpaPersonal, .wpaPersonalMixed, .wpa2Personal, .personal:
+            return 2
+        case .wpaEnterprise, .wpaEnterpriseMixed, .wpa2Enterprise, .enterprise, .wpa3Enterprise:
+            return 3
+        case .wpa3Personal, .wpa3Transition:
+            return 4
+        case .OWE, .oweTransition:
+            return 6
+        default:
+            return 2
+        }
+    }
+
+    /// Maps `CoreWLAN` `CWPHYMode` into the guest Wi-Fi generation (`4`=Wi-Fi 4, `5`=Wi-Fi 5, `6`=Wi-Fi 6/6E, `7`=Wi-Fi 7).
+    public static func mapCWPHYMode(_ mode: CWPHYMode) -> Int {
+        switch mode {
+        case .mode11be:
+            return 7
+        case .mode11ax:
+            return 6
+        case .mode11ac:
+            return 5
+        case .mode11n, .mode11a, .mode11b, .mode11g:
+            return 4
+        default:
+            return 6
+        }
+    }
+
     private static func buildWiFiSnapshot(interface iface: CWInterface?) -> NetworkSnapshot {
         guard let iface else {
             return .wifi()
@@ -352,28 +451,8 @@ public final class HostNetworkMonitor: @unchecked Sendable {
         }
         let txRate = Int(iface.transmitRate().rounded())
         let speed = txRate > 0 ? txRate : 866
-
-        let security: Int
-        switch iface.security() {
-        case .none:
-            security = 0
-        case .WEP:
-            security = 1
-        default:
-            security = 2
-        }
-
-        let standard: Int
-        switch iface.activePHYMode() {
-        case .mode11ax:
-            standard = 6
-        case .mode11ac:
-            standard = 5
-        case .mode11n:
-            standard = 4
-        default:
-            standard = 6
-        }
+        let security = mapCWSecurity(iface.security())
+        let standard = mapCWPHYMode(iface.activePHYMode())
 
         return .wifi(
             ssid: rawSSID,
@@ -384,6 +463,35 @@ public final class HostNetworkMonitor: @unchecked Sendable {
             security: security,
             standard: standard
         )
+    }
+}
+
+private final class CoreWLANEventBridge: NSObject, CWEventDelegate, @unchecked Sendable {
+    private let onWiFiEvent: @Sendable () -> Void
+
+    init(onWiFiEvent: @escaping @Sendable () -> Void) {
+        self.onWiFiEvent = onWiFiEvent
+        super.init()
+    }
+
+    func ssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        onWiFiEvent()
+    }
+
+    func bssidDidChangeForWiFiInterface(withName interfaceName: String) {
+        onWiFiEvent()
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        onWiFiEvent()
+    }
+
+    func linkQualityDidChangeForWiFiInterface(withName interfaceName: String, rssi: Int, transmitRate: Double) {
+        onWiFiEvent()
+    }
+
+    func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        onWiFiEvent()
     }
 }
 
@@ -539,23 +647,40 @@ public final class HostTimezoneAppearanceMonitor: @unchecked Sendable {
 
 /// On-demand CoreLocation bridge (`CLLocationManager`) that ONLY activates GPS/Wi-Fi location
 /// updates while BOTH the user opted in via Settings AND the guest GNSS adapter has requested
-/// location (`{"type":"location_req","enable":1}`).
+/// location (`{"type":"location_req","enable":1}`), while also providing an explicit one-shot
+/// macOS TCC prompt so users can grant Location access (unlocking real CoreWLAN SSID/BSSID).
 @MainActor
 public final class HostLocationMonitor: NSObject, CLLocationManagerDelegate {
+    private nonisolated static let logger = Logger(subsystem: "org.macmony.app", category: "location")
     private let manager = CLLocationManager()
     private var userEnabled = false
     private var guestRequested = false
     private var isUpdating = false
+    private var isProbingAuthorization = false
+    private var probeResetWorkItem: DispatchWorkItem?
 
     public private(set) var authorizationStatus: CLAuthorizationStatus
     public var onLocationFix: (@Sendable (LocationFix) -> Void)?
     public var onAuthorizationChanged: (@MainActor (CLAuthorizationStatus) -> Void)?
+    public var onAuthorizationFailure: (@MainActor (Error) -> Void)?
 
     public override init() {
         self.authorizationStatus = manager.authorizationStatus
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+    }
+
+    public static var locationServicesEnabled: Bool {
+        CLLocationManager.locationServicesEnabled()
+    }
+
+    public static func isAuthorizedStatus(_ status: CLAuthorizationStatus) -> Bool {
+        status == .authorizedAlways || status == .authorized
+    }
+
+    public var isAuthorized: Bool {
+        Self.isAuthorizedStatus(authorizationStatus)
     }
 
     public func setUserEnabled(_ enabled: Bool) {
@@ -571,23 +696,63 @@ public final class HostLocationMonitor: NSObject, CLLocationManagerDelegate {
         reconcileUpdatingState()
     }
 
+    @discardableResult
+    public func refreshAuthorizationStatus() -> CLAuthorizationStatus {
+        let latest = manager.authorizationStatus
+        if latest != authorizationStatus {
+            authorizationStatus = latest
+            if latest != .notDetermined {
+                endAuthorizationProbe()
+            }
+            reconcileUpdatingState()
+            onAuthorizationChanged?(latest)
+        }
+        return latest
+    }
+
+    /// Triggers macOS's Location Services TCC sheet cleanly when status is `.notDetermined`.
+    /// On macOS, `requestWhenInUseAuthorization()` paired with a temporary `startUpdatingLocation()`
+    /// probe guarantees `locationd` surfaces the system authorization dialog immediately; the probe
+    /// stops as soon as authorization resolves so GPS hardware never stays active when idle.
     public func requestAuthorizationIfNeeded() {
         authorizationStatus = manager.authorizationStatus
-        if authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+        Self.logger.info("requestAuthorizationIfNeeded status=\(self.authorizationStatus.rawValue) servicesEnabled=\(CLLocationManager.locationServicesEnabled())")
+        guard authorizationStatus == .notDetermined else { return }
+        manager.requestWhenInUseAuthorization()
+        if !isProbingAuthorization {
+            isProbingAuthorization = true
+            isUpdating = true
+            manager.startUpdatingLocation()
+            probeResetWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isProbingAuthorization else { return }
+                    self.endAuthorizationProbe()
+                    self.reconcileUpdatingState()
+                }
+            }
+            probeResetWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60.0, execute: work)
         }
     }
 
     public func stop() {
         guestRequested = false
+        endAuthorizationProbe()
         if isUpdating {
             manager.stopUpdatingLocation()
             isUpdating = false
         }
     }
 
+    private func endAuthorizationProbe() {
+        isProbingAuthorization = false
+        probeResetWorkItem?.cancel()
+        probeResetWorkItem = nil
+    }
+
     private func reconcileUpdatingState() {
-        let shouldRun = userEnabled && guestRequested && isAuthorized(authorizationStatus)
+        let shouldRun = isProbingAuthorization || (userEnabled && guestRequested && Self.isAuthorizedStatus(authorizationStatus))
         if shouldRun && !isUpdating {
             isUpdating = true
             manager.startUpdatingLocation()
@@ -597,15 +762,14 @@ public final class HostLocationMonitor: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private func isAuthorized(_ status: CLAuthorizationStatus) -> Bool {
-        status == .authorizedAlways || status == .authorized
-    }
-
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.authorizationStatus = status
+            if status != .notDetermined {
+                self.endAuthorizationProbe()
+            }
             self.reconcileUpdatingState()
             self.onAuthorizationChanged?(status)
         }
@@ -623,12 +787,33 @@ public final class HostLocationMonitor: NSObject, CLLocationManagerDelegate {
             tsMs: Int64((loc.timestamp.timeIntervalSince1970 * 1000.0).rounded())
         )
         Task { @MainActor [weak self] in
-            self?.onLocationFix?(fix)
+            guard let self else { return }
+            if self.isProbingAuthorization {
+                self.endAuthorizationProbe()
+                self.reconcileUpdatingState()
+            }
+            if self.userEnabled && self.guestRequested {
+                self.onLocationFix?(fix)
+            }
         }
     }
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Non-fatal: transient CoreLocation lookup failures simply skip pushing a fix.
+        let nsErr = error as NSError
+        let latest = manager.authorizationStatus
+        Self.logger.warning("CLLocationManager didFailWithError: \(nsErr.domain, privacy: .public) (\(nsErr.code)) \(nsErr.localizedDescription, privacy: .public)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if latest != self.authorizationStatus {
+                self.authorizationStatus = latest
+                if latest != .notDetermined {
+                    self.endAuthorizationProbe()
+                }
+                self.reconcileUpdatingState()
+                self.onAuthorizationChanged?(latest)
+            }
+            self.onAuthorizationFailure?(error)
+        }
     }
 }
 
@@ -642,14 +827,21 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
     private let networkMonitor = HostNetworkMonitor()
     private let tzAppearanceMonitor = HostTimezoneAppearanceMonitor()
     private var locationMonitor: HostLocationMonitor?
+    private let sharedLocationMonitor: HostLocationMonitor?
     private var isStarted = false
     private let useCoreLocation: Bool
 
     public var onLocationAuthorizationChanged: (@MainActor (CLAuthorizationStatus) -> Void)?
+    public var onNetworkSnapshotChanged: (@Sendable (NetworkSnapshot) -> Void)?
 
-    public init(policy: HostSystemSyncPolicy = HostSystemSyncPolicy(), useCoreLocation: Bool = true) {
+    public init(
+        policy: HostSystemSyncPolicy = HostSystemSyncPolicy(),
+        useCoreLocation: Bool = true,
+        sharedLocationMonitor: HostLocationMonitor? = nil
+    ) {
         self.policy = policy
         self.useCoreLocation = useCoreLocation
+        self.sharedLocationMonitor = sharedLocationMonitor
     }
 
     deinit {
@@ -675,7 +867,9 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
             activeVM.sendSystemSyncMessageAsync(.battery(batteryMonitor.currentSnapshot))
         }
         if !oldPolicy.syncNetwork && newPolicy.syncNetwork {
-            activeVM.sendSystemSyncMessageAsync(.network(networkMonitor.currentSnapshot))
+            let snap = networkMonitor.currentSnapshot
+            activeVM.sendSystemSyncMessageAsync(.network(snap))
+            onNetworkSnapshotChanged?(snap)
         }
         if !oldPolicy.syncTimezoneAndAppearance && newPolicy.syncTimezoneAndAppearance {
             activeVM.sendSystemSyncMessageAsync(.timezone(tzAppearanceMonitor.currentTimezone))
@@ -685,6 +879,12 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
 
     public func setVMNetworkAllowed(_ allowed: Bool) {
         networkMonitor.setVMNetworkAllowed(allowed)
+    }
+
+    /// Forces an immediate CoreWLAN/NWPath re-probe and pushes the fresh network snapshot
+    /// to the guest (called right after macOS Location authorization is granted).
+    public func refreshNetworkNow(force: Bool = true) {
+        networkMonitor.refreshNow(force: force)
     }
 
     public func attach(to vm: MacmonyVirtualMachine, vmNetworkAllowed: Bool = true) {
@@ -709,6 +909,7 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
             self?.forwardIfEnabled(.battery(snap))
         }
         networkMonitor.start(vmNetworkAllowed: vmNetworkAllowed) { [weak self] snap in
+            self?.onNetworkSnapshotChanged?(snap)
             self?.forwardIfEnabled(.network(snap))
         }
         tzAppearanceMonitor.start(
@@ -721,16 +922,19 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
         )
 
         if useCoreLocation {
+            let externalLoc = sharedLocationMonitor
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let loc = HostLocationMonitor()
+                let loc = externalLoc ?? HostLocationMonitor()
                 loc.onLocationFix = { [weak self] fix in
                     self?.forwardIfEnabled(.location(fix))
                 }
-                loc.onAuthorizationChanged = { [weak self] status in
-                    guard let self else { return }
-                    self.networkMonitor.refreshNow()
-                    self.onLocationAuthorizationChanged?(status)
+                if externalLoc == nil {
+                    loc.onAuthorizationChanged = { [weak self] status in
+                        guard let self else { return }
+                        self.networkMonitor.refreshNow(force: true)
+                        self.onLocationAuthorizationChanged?(status)
+                    }
                 }
                 loc.setUserEnabled(initialPolicy.syncLocation)
                 self.lock.withLock {
@@ -753,7 +957,9 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
             activeVM.sendSystemSyncMessageAsync(.battery(batteryMonitor.currentSnapshot))
         }
         if currentPolicy.syncNetwork {
-            activeVM.sendSystemSyncMessageAsync(.network(networkMonitor.currentSnapshot))
+            let snap = networkMonitor.currentSnapshot
+            onNetworkSnapshotChanged?(snap)
+            activeVM.sendSystemSyncMessageAsync(.network(snap))
         }
         if currentPolicy.syncTimezoneAndAppearance {
             activeVM.sendSystemSyncMessageAsync(.timezone(tzAppearanceMonitor.currentTimezone))
@@ -767,6 +973,7 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
         vm = nil
         let loc = locationMonitor
         locationMonitor = nil
+        let isExternal = (loc != nil && loc === sharedLocationMonitor)
         lock.unlock()
 
         batteryMonitor.stop()
@@ -774,7 +981,11 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
         tzAppearanceMonitor.stop()
         if let loc {
             Task { @MainActor in
-                loc.stop()
+                loc.setGuestRequested(false)
+                loc.onLocationFix = nil
+                if !isExternal {
+                    loc.stop()
+                }
             }
         }
     }
@@ -792,6 +1003,7 @@ public final class HostSystemMonitorHub: @unchecked Sendable {
         case .network: allowed = currentPolicy.syncNetwork
         case .timezone, .appearance: allowed = currentPolicy.syncTimezoneAndAppearance
         case .location: allowed = currentPolicy.syncLocation
+        case .shutdown: allowed = true
         }
         guard allowed else { return }
         activeVM.sendSystemSyncMessageAsync(message)

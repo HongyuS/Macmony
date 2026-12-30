@@ -48,6 +48,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     public let saveRestoreSupported: Bool
     public let saveRestoreValidationError: String
     public let videoService = VideoSocketService()
+    public let cameraService: CameraSocketService
 
     private let vmQueue: DispatchQueue
     private let consoleInputPipe = Pipe()
@@ -60,6 +61,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     private let videoSocketListener = VZVirtioSocketListener()
     private let sideloadSocketListener = VZVirtioSocketListener()
     private let sysdSocketListener = VZVirtioSocketListener()
+    private let cameraSocketListener = VZVirtioSocketListener()
     private let sysdTxQueue = DispatchQueue(label: "org.macmony.vmm.sysd.tx", qos: .utility)
     private var customSocketListeners: [UInt32: VZVirtioSocketListener] = [:]
 
@@ -87,6 +89,10 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     public var onClipboardClientConnected: (@Sendable (UInt32) -> Void)?
     public var onGuestClipboardText: (@Sendable (String) -> Void)?
     public var onHostClipboardRequested: (@Sendable () -> String?)?
+    public var onGuestClipboardImage: (@Sendable (Data) -> Void)?
+    public var onHostClipboardImageRequested: (@Sendable () -> Data?)?
+    public var onGuestClipboardHTML: (@Sendable (ClipboardHTMLPayload) -> Void)?
+    public var onHostClipboardHTMLRequested: (@Sendable () -> ClipboardHTMLPayload?)?
     public var onClipboardAck: (@Sendable (UInt32) -> Void)?
     public var onSideloadClientConnected: (@Sendable (UInt32) -> Void)?
     public var onSideloadClientReady: (@Sendable (SideloadDaemonInfo) -> Void)?
@@ -145,6 +151,10 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         self.displayGeometry = displayGeometry
         self.displayCapabilities = displayCapabilities
         self.enableVsyncTimer = enableVsyncTimer
+        self.cameraService = CameraSocketService(
+            isEnabled: options.enableCamera || options.useTestCamera,
+            useSyntheticTestCamera: options.useTestCamera
+        )
 
         // Acquire non-blocking exclusive BSD locks on sibling `<disk>.lock` files (never on the disk
         // image itself, which Virtualization.framework's XPC helper opens exclusively) so two Macmony
@@ -264,6 +274,25 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                     completion: completion
                 )
             }
+            self.videoService.directScanoutTextureProvider = { [weak backend] resID, width, height, colorFormat, device in
+                guard let backend else { return nil }
+                let virglFmt: UInt32
+                switch colorFormat {
+                case 20: virglFmt = 1          // B8G8R8A8_UNORM
+                case 34: virglFmt = 0x30334241 // DRM_FORMAT_ABGR2101010 ("AB30")
+                case 13: virglFmt = 134        // R8G8B8X8_UNORM
+                default: virglFmt = 67         // R8G8B8A8_UNORM
+                }
+                backend.setScanoutInfo(
+                    resourceID: resID,
+                    width: width,
+                    height: height,
+                    format: virglFmt,
+                    stride: width * 4,
+                    offset: 0
+                )
+                return backend.exportScanoutTexture(resourceID: resID, device: device)
+            }
         }
 
         vmQueue.sync {
@@ -277,6 +306,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
             self.videoSocketListener.delegate = self.videoService
             self.sideloadSocketListener.delegate = self
             self.sysdSocketListener.delegate = self
+            self.cameraSocketListener.delegate = self.cameraService
             if let socketDevice = self.vm.socketDevices.first as? VZVirtioSocketDevice {
                 socketDevice.setSocketListener(self.displaySocketListener, forPort: options.displayVsockPort)
                 if options.inputVsockPort != options.displayVsockPort {
@@ -312,6 +342,15 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                 {
                     socketDevice.setSocketListener(self.sysdSocketListener, forPort: options.systemSyncVsockPort)
                 }
+                if options.cameraVsockPort != options.displayVsockPort
+                    && options.cameraVsockPort != options.inputVsockPort
+                    && options.cameraVsockPort != options.clipboardVsockPort
+                    && options.cameraVsockPort != options.videoVsockPort
+                    && options.cameraVsockPort != options.sideloadVsockPort
+                    && options.cameraVsockPort != options.systemSyncVsockPort
+                {
+                    socketDevice.setSocketListener(self.cameraSocketListener, forPort: options.cameraVsockPort)
+                }
             }
         }
     }
@@ -341,6 +380,16 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     /// Snapshot of cumulative VideoToolbox decode telemetry.
     public var videoDecoderStats: VideoDecoderStats {
         videoService.stats
+    }
+
+    /// Snapshot of cumulative AF_VSOCK `MCAM` camera passthrough telemetry.
+    public var cameraTransportStats: CameraTransportStats {
+        cameraService.stats
+    }
+
+    /// Enables or disables on-demand host camera passthrough live (disabling immediately stops capture / turns LED off).
+    public func setCameraEnabled(_ enabled: Bool) {
+        cameraService.isEnabled = enabled
     }
 
     /// Snapshot of cumulative AF_VSOCK display, input, and clipboard transport counters.
@@ -647,10 +696,44 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         sendClipboardMessage(.setText(text), countHostToGuest: true)
     }
 
+    /// Sends a PNG clipboard image to connected guest clipboard daemons (`MCLP_SET_IMAGE`).
+    @discardableResult
+    public func sendClipboardImage(_ pngData: Data) -> Bool {
+        sendClipboardMessage(.setImage(pngData), countHostToGuest: true)
+    }
+
+    /// Sends an atomic HTML + plain-text clipboard payload to connected guest daemons (`MCLP_SET_HTML`).
+    @discardableResult
+    public func sendClipboardHTML(_ payload: ClipboardHTMLPayload) -> Bool {
+        sendClipboardMessage(.setHTML(payload), countHostToGuest: true)
+    }
+
+    /// Sends typed host clipboard content (`text`, `imagePNG`, or `html`) to connected guest daemons.
+    @discardableResult
+    public func sendClipboardContent(_ content: ClipboardContent) -> Bool {
+        switch content {
+        case .text(let s): return sendClipboardText(s)
+        case .imagePNG(let png): return sendClipboardImage(png)
+        case .html(let html): return sendClipboardHTML(html)
+        }
+    }
+
     /// Requests the current guest clipboard text (`MCLP_GET_TEXT`; response arrives via `onGuestClipboardText`).
     @discardableResult
     public func requestGuestClipboardText() -> Bool {
         sendClipboardMessage(.getText, countHostToGuest: false)
+    }
+
+    /// Requests the current guest clipboard PNG image (`MCLP_GET_IMAGE`; response arrives via `onGuestClipboardImage`).
+    @discardableResult
+    public func requestGuestClipboardImage() -> Bool {
+        sendClipboardMessage(.getImage, countHostToGuest: false)
+    }
+
+    /// Requests the current guest clipboard HTML (`MCLP_GET_HTML`; response arrives via `onGuestClipboardHTML`).
+    @discardableResult
+    public func requestGuestClipboardHTML() -> Bool {
+        sendClipboardMessage(.getHTML, countHostToGuest: false)
     }
 
     /// Commits UTF-8 / IME text into the focused guest input field (`MCLP_COMMIT_TEXT`).
@@ -821,8 +904,21 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
     }
 
-    /// Requests a graceful ACPI/power-button guest shutdown, falling back to `forceStop` if unsupported or timed out.
+    /// Requests a graceful guest shutdown.
+    ///
+    /// Prefers sending `{"type":"shutdown"}` over `macmony_sysd` (AF_VSOCK port 5005) so the guest
+    /// tears down directly without injecting ACPI `KEY_POWER` into HarmonyOS `mmi_service` (which
+    /// otherwise plays a lockscreen animation before powering off). Falls back to ACPI `requestStop()`
+    /// when `macmony_sysd` is unavailable, and finally to `forceStop()` if the grace window elapses.
     public func stopGracefully(graceSeconds: Double = 5.0) {
+        let isRunning = vmQueue.sync { vm.state == .running }
+        if isRunning && hasConnectedSystemSyncClient && sendSystemSyncMessage(.shutdown) {
+            if stopSemaphore.wait(timeout: .now() + graceSeconds) == .success {
+                cleanupAfterStop()
+                return
+            }
+        }
+
         let requested = vmQueue.sync { () -> Bool in
             guard vm.state == .running else { return false }
             if vm.canRequestStop {
@@ -837,7 +933,8 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
 
         if requested {
-            if stopSemaphore.wait(timeout: .now() + graceSeconds) == .success {
+            let fallbackWait = hasConnectedSystemSyncClient ? min(2.0, graceSeconds) : graceSeconds
+            if stopSemaphore.wait(timeout: .now() + fallbackWait) == .success {
                 cleanupAfterStop()
                 return
             }
@@ -895,10 +992,12 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         for session in clipboardSessions { session.stop() }
         for session in sideloadSessions { session.stop() }
         for session in sysdSessions { session.stop() }
+        videoService.directScanoutTextureProvider = nil
         videoService.directYUVBlitAsyncHandler = nil
         videoService.directYUVBlitHandler = nil
         videoService.directNV12BlitHandler = nil
         videoService.stopAll()
+        cameraService.stopAll()
 
         try? consoleOutputPipe.fileHandleForWriting.close()
         try? consoleInputPipe.fileHandleForWriting.close()
@@ -1155,6 +1254,28 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
         session.onHostTextRequested = { [weak self] in
             self?.onHostClipboardRequested?()
+        }
+        session.onGuestImageReceived = { [weak self] pngData in
+            guard let self else { return }
+            self.lock.lock()
+            self.transportStats.clipboardGuestToHostCount += 1
+            let cb = self.onGuestClipboardImage
+            self.lock.unlock()
+            cb?(pngData)
+        }
+        session.onHostImageRequested = { [weak self] in
+            self?.onHostClipboardImageRequested?()
+        }
+        session.onGuestHTMLReceived = { [weak self] htmlPayload in
+            guard let self else { return }
+            self.lock.lock()
+            self.transportStats.clipboardGuestToHostCount += 1
+            let cb = self.onGuestClipboardHTML
+            self.lock.unlock()
+            cb?(htmlPayload)
+        }
+        session.onHostHTMLRequested = { [weak self] in
+            self?.onHostClipboardHTMLRequested?()
         }
         session.onAckReceived = { [weak self] flags in
             self?.onClipboardAck?(flags)

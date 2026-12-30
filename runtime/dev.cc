@@ -63,11 +63,11 @@ static bool input_ioctl(u64 fd,u32 cmd,u64 arg,i64&r){ if(((cmd>>8)&255)!='E')re
   auto bit=[&](u32 k){ b[k>>6]|=1ul<<(k&63); };
   if(n>=0x40&&n<0x80&&(is_touch||is_pad)){
     u32 a=n-0x40, m=~0u;
-    if(is_pad){ m=a==0||a==0x35?1200u:a==1||a==0x36?800u:a==0x2f?9u:a==0x39?65535u:~0u; }
+    if(is_pad){ m=a==0||a==0x35?4800u:a==1||a==0x36?3200u:a==0x2f?9u:a==0x39?65535u:~0u; }
     else { m=a==0||a==0x35?size_of(0)-1:a==1||a==0x36?size_of(1)-1:a==0x2f?9u:a==0x39?65535u:~0u; }
     if(m==~0u){ r=-EINVAL; return true; }
     ((u32*)b)[2]=m;
-    if(a<2||a==0x35||a==0x36)((u32*)b)[5]=is_pad?10u:16u;
+    if(a<2||a==0x35||a==0x36)((u32*)b)[5]=is_pad?40u:16u;
   }
   else switch(n){ case 1: *(u32*)b=0x10001; break; case 2: ((u16*)b)[0]=6; ((u16*)b)[1]=1; ((u16*)b)[2]=(u16)(kind<2?1:kind); ((u16*)b)[3]=1; break; case 3: if(kind!=2){ r=-ENOSYS; return true; } ((u32*)b)[0]=250; ((u32*)b)[1]=33; break; case 6: switch(kind){ case 1: memcpy(b,"msh keys",9); r=9; break; case 2: memcpy(b,"msh keyboard",13); r=13; break; case 3: memcpy(b,"msh mouse",10); r=10; break; case 4: memcpy(b,"msh touchpad",13); r=13; break; default: memcpy(b,"msh touch screen",17); r=17; } break; case 7: memcpy(b,"msh/input0",11); ((char*)b)[9]=(char)('0'+kind); r=11; break; case 8: r=-ENOENT; return true; case 9: if(is_touch)bit(1); else if(is_pad){ bit(0); bit(2); } break;
     case 0x0a:{ u32 code; memcpy(&code,(void*)arg,4); u32*w=(u32*)b; w[0]=code; for(u32 i=1;i<l/4&&i<190;i++){ w[i]=code==0x39?~0u:0; asm volatile(""); } break; } case 0x18: case 0x19: case 0x1a: case 0x1b: break; case 0x20: bit(0); bit(1); if(is_touch||is_pad)bit(3); if(kind==2)bit(0x14); if(kind==3)bit(2); break; case 0x21: if(kind==1){ for(u32 i=113;i<117;i++)bit(i); bit(158); } else if(kind==2){ for(u32 i=1;i<249;i++)bit(i); } else if(kind==3){ for(u32 i=0x110;i<0x115;i++)bit(i); } else if(is_pad){ bit(0x110); bit(0x145); bit(0x148); bit(0x14a); bit(0x14d); bit(0x14e); bit(0x14f); } else bit(0x14a); break; case 0x22: if(kind==3){ bit(0); bit(1); bit(6); bit(8); bit(11); bit(12); } break; case 0x23: if(!is_touch&&!is_pad)break; bit(0); bit(1); bit(0x2f); bit(0x35); bit(0x36); bit(0x39); break; case 0x90: case 0xa0: r=0; return true; default: if(n>0x20&&n<0x40)break; r=-EINVAL; return true; }

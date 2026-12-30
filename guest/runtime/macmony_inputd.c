@@ -7,8 +7,10 @@
 // Linux struct input_event frames with CLOCK_MONOTONIC timestamps.
 #include <errno.h>
 #include <fcntl.h>
+#ifndef MACMONY_INPUTD_UNIT_TEST
 #include <linux/input.h>
 #include <linux/vm_sockets.h>
+#endif
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -16,12 +18,54 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#ifndef MACMONY_INPUTD_UNIT_TEST
 #include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "vsock_input.h"
+
+struct DeviceClockState {
+    int valid;
+    uint64_t synth_us;
+    uint64_t last_wall_us;
+};
+
+// Reconstruct smooth monotonic frame timestamps from host hardware NSEvent.timestamp
+// deltas (100 us units in SYN_REPORT.reserved) so bursty AF_VSOCK delivery never
+// compresses inter-frame dt and distorts libinput trackpad scroll velocity.
+static uint64_t compute_frame_timestamp_us(struct DeviceClockState* st,
+                                           uint16_t host_dt_100us,
+                                           uint64_t now_mono_us) {
+    if (!st || !st->valid || host_dt_100us == 0u ||
+        now_mono_us < st->last_wall_us ||
+        (now_mono_us - st->last_wall_us) > 250000ULL) {
+        if (st) {
+            st->valid = 1;
+            st->synth_us = now_mono_us;
+            st->last_wall_us = now_mono_us;
+        }
+        return now_mono_us;
+    }
+    uint64_t dt_us = (uint64_t)host_dt_100us * 100ULL;
+    if (dt_us > 250000ULL) dt_us = 250000ULL;
+    uint64_t next_us = st->synth_us + dt_us;
+    if (next_us > now_mono_us + 50000ULL) {
+        next_us = now_mono_us + 50000ULL;
+    } else if (now_mono_us > 50000ULL && next_us < now_mono_us - 50000ULL) {
+        next_us = now_mono_us - 50000ULL;
+    }
+    if (next_us <= st->synth_us) {
+        next_us = st->synth_us + 1000ULL;
+    }
+    st->synth_us = next_us;
+    st->last_wall_us = now_mono_us;
+    return next_us;
+}
+
+#ifndef MACMONY_INPUTD_UNIT_TEST
 
 struct LinuxInputEvent {
     int64_t tv_sec;
@@ -49,15 +93,22 @@ static int connect_host_vsock(uint32_t port) {
     return s;
 }
 
-static void flush_device(int fifo_fd, struct LinuxInputEvent* buf, size_t* count, uint16_t dev, uint64_t* total_syncs) {
+static void flush_device(int fifo_fd, struct LinuxInputEvent* buf, size_t* count,
+                         uint16_t dev, uint16_t host_dt_100us,
+                         struct DeviceClockState* clk, uint64_t* total_syncs) {
     if (*count == 0) return;
     if (fifo_fd >= 0) {
-        // Stamp every event in this hardware frame with a single coherent CLOCK_MONOTONIC
-        // timestamp (matching kernel evdev SYN_REPORT framing for libinput velocity math).
+        // Stamp every event in this hardware frame with a single coherent monotonic
+        // timestamp; for touchpad frames carrying host NSEvent.timestamp deltas,
+        // preserve hardware cadence even when AF_VSOCK delivers multiple frames in a burst.
         struct timespec frame_ts;
         clock_gettime(CLOCK_MONOTONIC, &frame_ts);
-        const int64_t sec = (int64_t)frame_ts.tv_sec;
-        const int64_t usec = (int64_t)(frame_ts.tv_nsec / 1000);
+        uint64_t now_us = (uint64_t)frame_ts.tv_sec * 1000000ULL + (uint64_t)(frame_ts.tv_nsec / 1000ll);
+        uint64_t stamp_us = (dev == MINPUT_DEV_TOUCHPAD)
+            ? compute_frame_timestamp_us(clk, host_dt_100us, now_us)
+            : now_us;
+        const int64_t sec = (int64_t)(stamp_us / 1000000ULL);
+        const int64_t usec = (int64_t)(stamp_us % 1000000ULL);
         for (size_t i = 0; i < *count; i++) {
             buf[i].tv_sec = sec;
             buf[i].tv_usec = usec;
@@ -219,6 +270,8 @@ int main(int argc, char** argv) {
 
     struct LinuxInputEvent batches[kMacmonyInputMaxDevices][kBatchMax];
     size_t batch_len[kMacmonyInputMaxDevices] = {0};
+    struct DeviceClockState dev_clocks[kMacmonyInputMaxDevices];
+    memset(dev_clocks, 0, sizeof(dev_clocks));
     struct MacmonyInputPacket mouse_raw[kBatchMax];
     size_t mouse_raw_len = 0;
     int mouse_has_abs = 0;
@@ -304,7 +357,7 @@ int main(int argc, char** argv) {
                         mouse_has_non_move = 0;
                         batch_len[d] = 0;
                     } else {
-                        flush_device(dev_fds[d], batches[d], &batch_len[d], d, &total_syncs);
+                        flush_device(dev_fds[d], batches[d], &batch_len[d], d, 0u, &dev_clocks[d], &total_syncs);
                         if (d == MINPUT_DEV_MOUSE) { mouse_raw_len = 0; mouse_has_non_move = 0; }
                     }
                 }
@@ -333,7 +386,7 @@ int main(int argc, char** argv) {
                         }
                         batch_len[d] = 0;
                     } else {
-                        flush_device(dev_fds[d], batches[d], &batch_len[d], d, &total_syncs);
+                        flush_device(dev_fds[d], batches[d], &batch_len[d], d, pkt.reserved, &dev_clocks[d], &total_syncs);
                     }
                     if (d == MINPUT_DEV_MOUSE) {
                         mouse_raw_len = 0;
@@ -365,3 +418,30 @@ int main(int argc, char** argv) {
     if (ptr_fd >= 0) close(ptr_fd);
     return 0;
 }
+#else
+#include <assert.h>
+int main(void) {
+    struct DeviceClockState st;
+    memset(&st, 0, sizeof(st));
+    // Gesture start (reserved=0) anchors to wall CLOCK_MONOTONIC.
+    assert(compute_frame_timestamp_us(&st, 0u, 1000000ULL) == 1000000ULL);
+    // 3 burst-delivered frames arriving 10 us apart on vsock with 8.3 ms (83 * 100 us) host cadence
+    // must preserve exact 8.3 ms spacing instead of collapsing dt to 10 us.
+    uint64_t t1 = compute_frame_timestamp_us(&st, 83u, 1000010ULL);
+    uint64_t t2 = compute_frame_timestamp_us(&st, 83u, 1000020ULL);
+    uint64_t t3 = compute_frame_timestamp_us(&st, 84u, 1000030ULL);
+    assert(t1 == 1008300ULL);
+    assert(t2 == 1016600ULL);
+    assert(t3 == 1025000ULL);
+    // Idle gap > 250 ms re-anchors cleanly to wall time.
+    uint64_t t4 = compute_frame_timestamp_us(&st, 83u, 1500000ULL);
+    assert(t4 == 1500000ULL);
+    // Extreme drift clamps within +/- 50 ms of wall clock while staying strictly monotonic.
+    uint64_t t5 = compute_frame_timestamp_us(&st, 1000u, 1501000ULL);
+    assert(t5 == 1551000ULL);
+    uint64_t t6 = compute_frame_timestamp_us(&st, 83u, 1501010ULL);
+    assert(t6 > t5);
+    printf("INPUTD_UNIT_TEST_PASS (6/6 touchpad pacing checks)\n");
+    return 0;
+}
+#endif

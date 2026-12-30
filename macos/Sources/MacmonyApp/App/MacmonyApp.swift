@@ -118,12 +118,6 @@ private struct VirtualMachineCommands: Commands {
 
             Divider()
 
-            Button(L10n.tr("menu.vm.saveState")) {
-                store.saveVMState()
-            }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
-            .disabled(!(store.runState == .running || store.runState == .paused) || !store.saveRestoreSupported)
-
             Button(L10n.tr("menu.vm.installApp")) {
                 store.chooseHAPPackageToSideload()
             }

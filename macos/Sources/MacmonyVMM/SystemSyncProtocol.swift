@@ -128,6 +128,44 @@ public struct NetworkSnapshot: Sendable, Equatable {
             standard: standard
         )
     }
+
+    /// Returns `true` when this snapshot carries a real macOS Wi-Fi SSID (Location permission granted).
+    public var hasRealSSID: Bool {
+        kind == .wifi && connected != 0 && !ssid.isEmpty && ssid != Self.fallbackWiFiSSID
+    }
+
+    /// Human-readable frequency band string (`2.4 GHz`, `5 GHz`, or `6 GHz`).
+    public var bandLabel: String {
+        if freq >= 5925 { return "6 GHz" }
+        if freq >= 4900 { return "5 GHz" }
+        return "2.4 GHz"
+    }
+
+    /// Decides whether transitioning from `previous` to `next` warrants pushing an update over
+    /// port 5005: immediate on any link/SSID/BSSID/frequency/security/standard change, with a
+    /// 3 dBm RSSI / 50 Mbps speed hysteresis so minor RF noise never floods the guest.
+    public static func shouldEmitUpdate(from previous: NetworkSnapshot, to next: NetworkSnapshot) -> Bool {
+        if previous.kind != next.kind
+            || previous.connected != next.connected
+            || previous.ssid != next.ssid
+            || previous.bssid != next.bssid
+            || previous.freq != next.freq
+            || previous.security != next.security
+            || previous.standard != next.standard
+        {
+            return true
+        }
+        guard next.kind == .wifi && next.connected != 0 else {
+            return previous.speed != next.speed
+        }
+        if abs(next.rssi - previous.rssi) >= 3 {
+            return true
+        }
+        if (previous.speed == 0) != (next.speed == 0) || abs(next.speed - previous.speed) >= 50 {
+            return true
+        }
+        return false
+    }
 }
 
 /// Host IANA timezone update (e.g. `"Asia/Shanghai"`).
@@ -184,6 +222,7 @@ public enum SystemSyncMessage: Sendable, Equatable {
     case timezone(TimezoneUpdate)
     case appearance(AppearanceUpdate)
     case location(LocationFix)
+    case shutdown
 }
 
 /// Guest -> Host messages parsed from newline-delimited flat UTF-8 JSON.
@@ -272,6 +311,10 @@ public enum SystemSyncWireProtocol {
                 "speed": l.speed.isFinite ? l.speed : 0.0,
                 "bearing": l.bearing.isFinite ? l.bearing : 0.0,
                 "ts_ms": l.tsMs,
+            ]
+        case .shutdown:
+            obj = [
+                "type": "shutdown",
             ]
         }
         var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])

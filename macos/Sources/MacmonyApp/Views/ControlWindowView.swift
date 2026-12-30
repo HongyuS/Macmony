@@ -116,17 +116,6 @@ struct ControlWindowView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-
-                    if store.profile.hasSavedState {
-                        Button(L10n.tr("control.action.restoreSavedState")) {
-                            store.startVM(restoreFromSavedState: true)
-                            if store.runState.isActive {
-                                openWindow(id: "display", value: "primary")
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                    }
                 } else {
                     Button {
                         store.chooseDataFolder()

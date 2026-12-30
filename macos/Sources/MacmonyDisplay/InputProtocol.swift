@@ -52,9 +52,9 @@ public enum LinuxInputCode {
     public static let btnToolTripletap: UInt16 = 0x14E
     public static let btnToolQuadtap: UInt16 = 0x14F
 
-    /// Virtual PC touchpad coordinate range matching `runtime/dev.cc` `event4` (120mm × 80mm @ 10 units/mm).
-    public static let touchpadMaxX: Int32 = 1200
-    public static let touchpadMaxY: Int32 = 800
+    /// Virtual PC touchpad coordinate range matching `runtime/dev.cc` `event4` (120mm × 80mm @ 40 units/mm).
+    public static let touchpadMaxX: Int32 = 4800
+    public static let touchpadMaxY: Int32 = 3200
     public static let touchpadMaxSlots: Int32 = 10
 
     public static let relX: UInt16 = 0x00
@@ -85,13 +85,14 @@ public struct InputPacket: Sendable, Equatable {
         device: InputDeviceKind,
         evType: UInt16,
         evCode: UInt16,
-        evValue: Int32
+        evValue: Int32,
+        reserved: UInt16 = 0
     ) {
         self.magic = InputWireProtocol.magic
         self.device = device
         self.evType = evType
         self.evCode = evCode
-        self.reserved = 0
+        self.reserved = reserved
         self.evValue = evValue
     }
 
@@ -114,8 +115,9 @@ public struct InputPacket: Sendable, Equatable {
         guard let device = InputDeviceKind(rawValue: data.readLittleEndianUInt16(at: 4)) else { return nil }
         let evType = data.readLittleEndianUInt16(at: 6)
         let evCode = data.readLittleEndianUInt16(at: 8)
+        let reserved = data.readLittleEndianUInt16(at: 10)
         let evValue = Int32(bitPattern: data.readLittleEndianUInt32(at: 12))
-        return InputPacket(device: device, evType: evType, evCode: evCode, evValue: evValue)
+        return InputPacket(device: device, evType: evType, evCode: evCode, evValue: evValue, reserved: reserved)
     }
 }
 
@@ -277,12 +279,25 @@ public enum InputEventBuilder {
         }
     }
 
+    /// Encodes a host inter-event delta in seconds into `0.1 ms` (`100 µs`) units for the
+    /// `SYN_REPORT.reserved` field (`1..65535`, or `0` on gesture start / > 250 ms gap).
+    public static func encodeDeltaTenthsMs(_ deltaSeconds: Double?) -> UInt16 {
+        guard let dt = deltaSeconds, dt.isFinite, dt > 0.0, dt <= 0.25 else {
+            return 0
+        }
+        let units = Int((dt * 10_000.0).rounded())
+        return UInt16(min(65_535, max(1, units)))
+    }
+
     /// Builds a Linux evdev MT Type-B frame for `MINPUT_DEV_TOUCHPAD` (`/dev/input/event4`).
+    /// When `deltaTenthsMs > 0`, packs the true host `NSEvent.timestamp` inter-frame interval
+    /// into `SYN_REPORT.reserved` so guest `macmony_inputd` preserves jitter-free `libinput` velocity.
     public static func touchpadFrame(
         activeContacts: [TouchpadContact],
         releasedSlots: [Int32],
         previousFingerCount: Int,
-        buttonLeft: Bool? = nil
+        buttonLeft: Bool? = nil,
+        deltaTenthsMs: UInt16 = 0
     ) -> [InputPacket] {
         var out: [InputPacket] = []
         out.reserveCapacity(activeContacts.count * 4 + releasedSlots.count * 2 + 8)
@@ -325,7 +340,13 @@ public enum InputEventBuilder {
         }
 
         guard !out.isEmpty else { return [] }
-        out.append(InputPacket(device: .touchpad, evType: LinuxInputEventType.syn.rawValue, evCode: LinuxInputCode.synReport, evValue: 0))
+        out.append(InputPacket(
+            device: .touchpad,
+            evType: LinuxInputEventType.syn.rawValue,
+            evCode: LinuxInputCode.synReport,
+            evValue: 0,
+            reserved: deltaTenthsMs
+        ))
         return out
     }
 

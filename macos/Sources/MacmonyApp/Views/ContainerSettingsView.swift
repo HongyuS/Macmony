@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreLocation
 import MacmonyVMM
 import SwiftUI
 import Virtualization
@@ -199,8 +201,20 @@ struct ContainerSettingsView: View {
             Section {
                 Toggle(L10n.tr("settings.devices.syncBattery"), isOn: $store.profile.syncBattery)
                 Toggle(L10n.tr("settings.devices.syncNetwork"), isOn: $store.profile.syncNetwork)
+                if store.profile.syncNetwork {
+                    LabeledContent(L10n.tr("settings.devices.detectedNetwork")) {
+                        Text(store.networkStatusSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
                 Toggle(L10n.tr("settings.devices.syncTimezoneAppearance"), isOn: $store.profile.syncTimezoneAndAppearance)
                 Toggle(L10n.tr("settings.devices.syncLocation"), isOn: $store.profile.syncLocation)
+                LabeledContent(L10n.tr("settings.devices.locationPermission")) {
+                    locationPermissionControl
+                }
             } header: {
                 Text(L10n.tr("settings.devices.section.systemSync"))
             } footer: {
@@ -215,6 +229,26 @@ struct ContainerSettingsView: View {
 
                 Toggle(L10n.tr("settings.devices.microphone"), isOn: $store.profile.enableMicrophone)
                     .disabled(store.runState.isActive)
+                if store.profile.enableMicrophone {
+                    LabeledContent(L10n.tr("settings.devices.microphonePermission")) {
+                        avPermissionControl(
+                            status: store.microphoneAuthStatus,
+                            onRequest: { store.requestMicrophonePermission() },
+                            onOpenSettings: { store.openMicrophonePrivacySettings() }
+                        )
+                    }
+                }
+
+                Toggle(L10n.tr("settings.devices.camera"), isOn: $store.profile.enableCamera)
+                if store.profile.enableCamera {
+                    LabeledContent(L10n.tr("settings.devices.cameraPermission")) {
+                        avPermissionControl(
+                            status: store.cameraAuthStatus,
+                            onRequest: { store.requestCameraPermission() },
+                            onOpenSettings: { store.openCameraPrivacySettings() }
+                        )
+                    }
+                }
 
                 Toggle(L10n.tr("settings.devices.clipboard"), isOn: $store.profile.enableClipboard)
                     .disabled(store.runState.isActive)
@@ -282,6 +316,71 @@ struct ContainerSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            store.refreshSystemPermissions()
+        }
+    }
+
+    @ViewBuilder
+    private var locationPermissionControl: some View {
+        if store.isLocationAuthorized {
+            Label(L10n.tr("settings.devices.permission.authorized"), systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if store.locationAuthStatus == .notDetermined {
+            HStack(spacing: 8) {
+                Label(L10n.tr("settings.devices.permission.needed"), systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button(L10n.tr("settings.devices.permission.authorizeWiFi")) {
+                    store.requestLocationPermission()
+                }
+                Button(L10n.tr("settings.devices.permission.openSettings")) {
+                    store.openLocationPrivacySettings()
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                Label(L10n.tr("settings.devices.permission.denied"), systemImage: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button(L10n.tr("settings.devices.permission.openSettings")) {
+                    store.openLocationPrivacySettings()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func avPermissionControl(
+        status: AVAuthorizationStatus,
+        onRequest: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void
+    ) -> some View {
+        switch status {
+        case .authorized:
+            Label(L10n.tr("settings.devices.permission.authorized"), systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .notDetermined:
+            HStack(spacing: 8) {
+                Label(L10n.tr("settings.devices.permission.needed"), systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button(L10n.tr("settings.devices.permission.request")) {
+                    onRequest()
+                }
+            }
+        default:
+            HStack(spacing: 8) {
+                Label(L10n.tr("settings.devices.permission.denied"), systemImage: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button(L10n.tr("settings.devices.permission.openSettings")) {
+                    onOpenSettings()
+                }
+            }
+        }
     }
 
     // MARK: - 4. Storage Tab
@@ -375,13 +474,6 @@ struct ContainerSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
-
-                pathRow(
-                    title: L10n.tr("settings.storage.savedState"),
-                    path: $store.profile.saveStatePath,
-                    exists: !store.profile.saveStatePath.isEmpty,
-                    isDirectory: false
-                )
             }
 
             Section(L10n.tr("settings.storage.section.sharedDirs")) {

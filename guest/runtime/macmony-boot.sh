@@ -17,6 +17,7 @@ export MACMONY_AUDIO_TRANSPORT="${MACMONY_AUDIO_TRANSPORT:-alsa}"
 export MACMONY_VIDEO_TRANSPORT="${MACMONY_VIDEO_TRANSPORT:-vsock}"
 export MACMONY_VIDEO_VSOCK_PORT="${MACMONY_VIDEO_VSOCK_PORT:-5003}"
 export MACMONY_CLIP_VSOCK_PORT="${MACMONY_CLIP_VSOCK_PORT:-5002}"
+export MACMONY_CAM_VSOCK_PORT="${MACMONY_CAM_VSOCK_PORT:-5006}"
 
 # Allow kernel cmdline overrides without restaging rootfs:
 #   macmony.vk_icd=<path|auto>      select backend Vulkan ICD
@@ -304,7 +305,9 @@ exec 8<>"$ROOT/dev/input/event2" 2>/dev/null || true
 exec 9<>"$ROOT/dev/input/event3" 2>/dev/null || true
 
 # Instant event-driven relay from macmony_sysd (inside msh) to $RUN/{uevent,net}
-# watched by msh -d inotify (uev_tell / net_changed). Zero idle polling CPU.
+# watched by msh -d inotify (uev_tell / net_changed) plus direct graceful shutdown
+# ("s") without injecting ACPI KEY_POWER into HarmonyOS lockscreen/powermgr.
+BOOT_SH_PID=$$
 SYS_SYNC_PID=""
 (
     while IFS= read -r cmd <&3; do
@@ -317,6 +320,11 @@ SYS_SYNC_PID=""
             n*)
                 LAST_MSH_NET=""
                 sync_guest_network
+                ;;
+            s*)
+                echo "MACMONY_SYSD_SHUTDOWN_RECEIVED target_pid=$BOOT_SH_PID"
+                kill -TERM "$BOOT_SH_PID" 2>/dev/null || true
+                break
                 ;;
         esac
     done
@@ -450,7 +458,7 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
                 tee /tmp/hilog.log | \
                 while IFS= read -r line; do
                     case "$line" in
-                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*mshsys*|*mshgnss*|*msh.wifi*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*StorageDaemon*|*StorageManager*|*DiskManager*|*disk_manager*|*storage_daemon*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
+                        *mshvk*|*mshdisp*|*mshbuf*|*mshaudio*|*mshvideo*|*mshclip*|*mshptr*|*mshsys*|*mshgnss*|*mshcam*|*msh.wifi*|*MACMONY_VK_PROFILE*|*MACMONY_DISP_PROFILE*|*DISPLAY_RESIZED*|*vulkan*|*lavapipe*|*llvmpipe*|*render_service*|*RenderService*|*StorageDaemon*|*StorageManager*|*DiskManager*|*disk_manager*|*storage_daemon*|*SIGSEGV*|*Fault*|*C01400*|*01400*)
                             echo "[HILOG] $line"
                             ;;
                     esac
@@ -520,6 +528,10 @@ done
 if [ "$SHUTDOWN_REQ" -eq 1 ]; then
     echo "MACMONY_GRACEFUL_SHUTDOWN_START t=${ELAPSED}s"
     RC=0
+    # Immediately stop display/compositor & UI shell in one pass (~10 ms) so
+    # HarmonyOS never renders a spurious lockscreen animation during VM stop.
+    ui_pids="$(grep -laE 'composer_host|render_service|sceneboard|screenlock_server' /proc/[0-9]*/cmdline 2>/dev/null | sed -n 's|^/proc/\([0-9]*\)/cmdline$|\1|p' || true)"
+    [ -n "$ui_pids" ] && kill -KILL $ui_pids 2>/dev/null || true
     kill -TERM "$INIT_PID" 2>/dev/null || true
 else
     RC=0
@@ -541,30 +553,75 @@ fi
 [ -n "$INPUTD_PID" ] && kill "$INPUTD_PID" 2>/dev/null || true
 kill "$TAIL_RT_PID" "$DAEMON_PID" 2>/dev/null || true
 
-# Terminate every process holding any file/exe/cwd under $ROOTFS so /init can
-# cleanly unmount /mnt/rootfs (no lazy umount -l, zero dirty ext4 journal).
+# List every PID (excluding PID 1, this script, and this helper's own pipeline)
+# holding any reference to $ROOTFS via exe, cwd, root, open fds, memory maps,
+# or cmdline in a single fast pass (~20 ms, zero per-fd forks, immune to
+# rewritten /proc/<pid>/cmdline and ARG_MAX).
+list_rootfs_holders() {
+    {
+        ls -ld /proc/[0-9]*/exe /proc/[0-9]*/cwd /proc/[0-9]*/root 2>/dev/null || true
+        ls -l /proc/[0-9]*/fd 2>/dev/null || true
+        grep -l "$ROOTFS" /proc/[0-9]*/maps 2>/dev/null || true
+        grep -laE 'msh|macmony_|/mnt/rootfs' /proc/[0-9]*/cmdline 2>/dev/null || true
+    } | awk -v r="$ROOTFS" -v me="$$" '
+        BEGIN {
+            if ((getline s < "/proc/self/stat") > 0) {
+                close("/proc/self/stat")
+                sub(/^.*\)[ ]+/, "", s)
+                split(s, a, " ")
+                sub_pid = a[2]
+            }
+        }
+        function is_self_tree(p,    s, a, pp) {
+            if (p == "1" || p == me || p == sub_pid) return 1
+            if ((getline s < ("/proc/" p "/stat")) > 0) {
+                close("/proc/" p "/stat")
+                sub(/^.*\)[ ]+/, "", s)
+                split(s, a, " ")
+                pp = a[2]
+                if (pp == sub_pid) return 1
+                if ((getline s < ("/proc/" pp "/stat")) > 0) {
+                    close("/proc/" pp "/stat")
+                    sub(/^.*\)[ ]+/, "", s)
+                    split(s, a, " ")
+                    if (a[2] == sub_pid) return 1
+                }
+            }
+            return 0
+        }
+        /^\/proc\/[0-9]+\/fd:$/ {
+            cur = $0
+            sub(/^\/proc\//, "", cur)
+            sub(/\/fd:$/, "", cur)
+            next
+        }
+        /^\/proc\/[0-9]+\/(maps|cmdline)$/ {
+            p = $0
+            sub(/^\/proc\//, "", p)
+            sub(/\/.*$/, "", p)
+            if (p ~ /^[0-9]+$/ && !seen[p]++ && !is_self_tree(p)) print p
+            next
+        }
+        / -> / {
+            idx = index($0, " -> ")
+            target = substr($0, idx + 4)
+            if (index(target, r) != 1) next
+            if ($0 ~ /\/proc\/[0-9]+\/(exe|cwd|root) -> /) {
+                p = substr($0, 1, idx - 1)
+                sub(/^.*\/proc\//, "", p)
+                sub(/\/.*$/, "", p)
+            } else {
+                p = cur
+            }
+            if (p ~ /^[0-9]+$/ && !seen[p]++ && !is_self_tree(p)) print p
+        }
+    '
+}
+
 kill_rootfs_holders() {
     sig="$1"
-    for p in /proc/[0-9]*; do
-        pid="${p#/proc/}"
-        [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue
-        [ -d "$p" ] || continue
-        holder=0
-        case "$(readlink "$p/exe" 2>/dev/null || true)" in "$ROOTFS"*) holder=1 ;; esac
-        if [ "$holder" -eq 0 ]; then
-            case "$(readlink "$p/cwd" 2>/dev/null || true)" in "$ROOTFS"*) holder=1 ;; esac
-        fi
-        if [ "$holder" -eq 0 ]; then
-            for fd in "$p"/fd/*; do
-                case "$(readlink "$fd" 2>/dev/null || true)" in
-                    "$ROOTFS"*) holder=1; break ;;
-                esac
-            done
-        fi
-        if [ "$holder" -eq 1 ]; then
-            kill "-$sig" "$pid" 2>/dev/null || true
-        fi
-    done
+    pids="$(list_rootfs_holders || true)"
+    [ -n "$pids" ] && kill "-$sig" $pids 2>/dev/null || true
 }
 
 # Cleanly unmount any mounted external USB/FUSE volumes under $ROOT/mnt/data/
@@ -586,10 +643,16 @@ unmount_external_volumes() {
 unmount_external_volumes
 
 kill_rootfs_holders TERM
-sleep 0.4
+sleep 0.25
 kill_rootfs_holders KILL
-kill -KILL "$INIT_PID" "$DAEMON_PID" 2>/dev/null || true
-sleep 0.2
+kill -KILL "$INIT_PID" "$DAEMON_PID" "${SYS_SYNC_PID:-}" "${HILOG_PID:-}" "${TAIL_RT_PID:-}" "${SLEEP_PID:-}" "${SIDELOADD_PID:-}" "${INPUTD_PID:-}" 2>/dev/null || true
+# Wait briefly for kernel task teardown so /init's umount /mnt/rootfs never races EBUSY.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    rem="$(list_rootfs_holders || true)"
+    [ -z "$rem" ] && break
+    kill -KILL $rem 2>/dev/null || true
+    usleep 50000 2>/dev/null || sleep 0.05
+done
 wait "$INIT_PID" 2>/dev/null || true
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 if [ -n "${SHARED_BIND_DIR:-}" ]; then
