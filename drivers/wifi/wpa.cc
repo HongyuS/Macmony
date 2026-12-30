@@ -74,11 +74,11 @@ static void*follow(void*){
     pthread_mutex_lock(&mu); int w=want; bool sw=want_switch; want=-1; want_switch=false; pthread_mutex_unlock(&mu);
     if(w==-2)lost(3,true);
     else if(w>=0){ if(cur>=0&&cur!=w)lost(3,true); if(cur!=w)join(w,sw); }
-    if(cur>=0&&k%20==0){
+    if(cur>=0&&k%5==0){
       Air a=air();
-      if(!a.on||strcmp(a.ssid,now.ssid))lost(3,false);
+      if(!a.on||strcmp(a.ssid,now.ssid)||a.sec!=now.sec)lost(3,false);
       else { if(memcmp(a.bssid,now.bssid,6)){ struct{ uint8_t b[6]; char why[32]; } e={}; memcpy(e.b,a.bssid,6); strcpy(e.why,"ASSOC_COMPLETE"); WpaEventReport(IF,2,&e); } now=a; }
-    } else if(cur<0&&!left_cur&&k%20==0){
+    } else if(cur<0&&!left_cur&&k%5==0){
       Air a=air();
       if(a.on){
         int match=-1;
@@ -102,7 +102,7 @@ static int other(const char*c,char*o,size_t n){ if(is(c,"STATUS"))return snprint
 static int answer(const char*c,char*o,size_t n){ Air a=now; if(!strncmp(c,"IFNAME=",7)){ if(strncmp(c+7,"wlan0 ",6)){ c=strchr(c,' '); return other(c?c+1:"",o,n); } c+=13; }
   if(is(c,"PING"))return snprintf(o,n,"PONG\n"); if(is(c,"TERMINATE")){ stop=true; wake_follow(); return snprintf(o,n,"OK\n"); }
   if(is(c,"INTERFACE_ADD")){ have=true; return snprintf(o,n,"OK\n"); } if(is(c,"INTERFACE_REMOVE")){ if(!strncmp(c,IF,5)){ ask(-2); have=false; } return snprintf(o,n,"OK\n"); }
-  if(is(c,"STATUS")){ if(cur<0)return snprintf(o,n,"wpa_state=DISCONNECTED\naddress=02:6d:73:68:00:02\n"); return snprintf(o,n,"bssid=%02x:%02x:%02x:%02x:%02x:%02x\nfreq=%d\nssid=%s\nid=%d\nmode=station\npairwise_cipher=CCMP\ngroup_cipher=CCMP\nkey_mgmt=%s\nwpa_state=COMPLETED\naddress=02:6d:73:68:00:02\n",a.bssid[0],a.bssid[1],a.bssid[2],a.bssid[3],a.bssid[4],a.bssid[5],a.freq,a.ssid,cur,lock(a.sec)); }
+  if(is(c,"STATUS")){ if(cur<0)return snprintf(o,n,"wpa_state=DISCONNECTED\naddress=02:6d:73:68:00:02\n"); Air live=air(); if(live.on&&!strcmp(live.ssid,a.ssid))a=live; return snprintf(o,n,"bssid=%02x:%02x:%02x:%02x:%02x:%02x\nfreq=%d\nssid=%s\nid=%d\nmode=station\npairwise_cipher=CCMP\ngroup_cipher=CCMP\nkey_mgmt=%s\nwpa_state=COMPLETED\naddress=02:6d:73:68:00:02\n",a.bssid[0],a.bssid[1],a.bssid[2],a.bssid[3],a.bssid[4],a.bssid[5],a.freq,a.ssid,cur,lock(a.sec)); }
   if(is(c,"SIGNAL_POLL")){ a=air(); return snprintf(o,n,"RSSI=%d\nLINKSPEED=%d\nNOISE=-95\nFREQUENCY=%d\nWIDTH=80 MHz\n",a.rssi,a.speed,a.freq); }
   if(is(c,"ADD_NETWORK")){ pthread_mutex_lock(&mu); for(int i=0;i<64;i++)if(!net[i].used){ net[i]={}; net[i].used=true; pthread_mutex_unlock(&mu); return snprintf(o,n,"%d\n",i); } pthread_mutex_unlock(&mu); return snprintf(o,n,"FAIL\n"); }
   if(is(c,"SET_NETWORK")){ int i=id_of(c); if(i<0)return snprintf(o,n,"FAIL\n"); if((c=strchr(c,' '))){ while(*c==' ')c++; pthread_mutex_lock(&mu);

@@ -741,6 +741,23 @@ static void handle_host_line(struct SysdState* st, const char* line) {
         snprintf(st->last_wifi_blob, sizeof(st->last_wifi_blob), "%s", wifi_blob);
 
         write_text_atomic(MACMONY_SYS_WIFI_PATH, wifi_blob, (size_t)wifi_len);
+        if (kind == 2) {
+            char log_ssid[64] = {0};
+            char log_bssid[32] = {0};
+            int64_t log_rssi = -50, log_freq = 5180, log_speed = 866, log_sec = 2, log_std = 6;
+            (void)json_get_string(line, "ssid", log_ssid, sizeof(log_ssid));
+            (void)json_get_string(line, "bssid", log_bssid, sizeof(log_bssid));
+            (void)json_get_int64(line, "rssi", &log_rssi);
+            (void)json_get_int64(line, "freq", &log_freq);
+            (void)json_get_int64(line, "speed", &log_speed);
+            (void)json_get_int64(line, "security", &log_sec);
+            (void)json_get_int64(line, "standard", &log_std);
+            sys_log("MACMONY_SYSD_WIFI ssid=%s bssid=%s rssi=%lld freq=%lld speed=%lld sec=%lld std=%lld",
+                    log_ssid[0] ? log_ssid : "Mac Wi-Fi",
+                    log_bssid[0] ? log_bssid : "02:6d:73:68:00:aa",
+                    (long long)log_rssi, (long long)log_freq, (long long)log_speed,
+                    (long long)log_sec, (long long)log_std);
+        }
         if (kind_changed) {
             char mode_buf[8];
             int mlen = snprintf(mode_buf, sizeof(mode_buf), "%d\n", kind);
@@ -789,6 +806,12 @@ static void handle_host_line(struct SysdState* st, const char* line) {
                 st->gnss_client_fd = -1;
             }
         }
+        return;
+    }
+
+    if (strcmp(type, "shutdown") == 0) {
+        sys_log("MACMONY_SYSD_SHUTDOWN triggering direct graceful guest shutdown");
+        poke_sync_fifo('s');
         return;
     }
 }

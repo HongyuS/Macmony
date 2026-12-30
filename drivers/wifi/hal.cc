@@ -31,12 +31,12 @@ static size_t beacon(const Air&a,uint8_t*o){ uint8_t*w=o; auto el=[&](uint8_t id
   el(0,(const uint8_t*)a.ssid,strlen(a.ssid)); static const uint8_t r[]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c}; el(1,r,8); if(a.freq<2500){ uint8_t c=(uint8_t)((a.freq-2407)/5); el(3,&c,1); }
   int akm=a.sec==2?2:a.sec==4?8:a.sec==3||a.sec==5||a.sec==9?1:a.sec==6?18:0; // open, WEP, PSK, EAP, SAE, WPA3 enterprise, OWE as Android numbers them
   if(akm){ uint8_t s[]={1,0, 0,0x0f,0xac,4, 1,0, 0,0x0f,0xac,4, 1,0, 0,0x0f,0xac,(uint8_t)akm, (uint8_t)(akm==8||akm==18||a.sec==5?0xc0:0),0}; el(48,s,sizeof s); }
-  if(a.std>=4&&a.freq<5945){ zero(45,26); zero(61,22); } if(a.std>=5&&a.freq>5000&&a.freq<5945){ zero(191,12); zero(192,5); } if(a.std>=6){ zero(255,22,35); zero(255,7,36); } if(a.std>=8){ zero(255,16,108); zero(255,6,106); } return w-o; }
+  if(a.std>=4&&a.freq<5945){ zero(45,26); zero(61,22); } if(a.std>=5&&a.freq>5000&&a.freq<5945){ zero(191,12); zero(192,5); } if(a.std>=6){ zero(255,22,35); zero(255,7,36); } if(a.std>=7){ zero(255,16,108); zero(255,6,106); } return w-o; }
 static int results(void*,Vec<Result>&v){ Air aps[WIFI_MAX_APS]; int count=air_scan(aps,WIFI_MAX_APS); if(count<=0){ if(v.b)v.e=v.b; v.set(0,0); return OK; } Result rs[WIFI_MAX_APS]; timespec t; clock_gettime(CLOCK_BOOTTIME,&t); uint64_t tsf=(uint64_t)t.tv_sec*1000000+t.tv_nsec/1000;
   for(int i=0;i<count;i++){ Result&r=rs[i]; memset((void*)&r,0,sizeof r); uint8_t ie[400]; size_t n=beacon(aps[i],ie); r.bssid.set(aps[i].bssid,6); r.caps=aps[i].sec?0x11:1; r.freq=aps[i].freq; r.interval=100; r.level=aps[i].rssi; r.tsf=tsf; r.ie.set(ie,n); }
   if(v.b){ v.e=v.b; } v.set(rs,(size_t)count); return OK; }
 static int power(const char*,int){ return OK; } static int getpower(const char*,int*m){ *m=0; return OK; }
-static int signal(void*,Signal&s){ Air a=air(); if(!a.on)return -4; s.rssi=s.c0=s.c1=a.rssi; s.freq=a.freq; s.tx=s.rx=a.speed*10; s.noise=-95; s.snr=a.rssi+95; s.load=0;
+static int signal(void*,Signal&s){ Air a=air(); if(!a.on)return -4; s.rssi=s.c0=s.c1=a.rssi; s.freq=a.freq; s.tx=s.rx=a.speed; s.noise=-95; s.snr=a.rssi+95; s.load=0;
   if(FILE*f=fopen("/dev/msh/traffic","re")){ int i; long long rp,rb,tp,tb; while(fscanf(f,"%d %lld %lld %lld %lld",&i,&rp,&rb,&tp,&tb)==5)if(i==3){ s.rxp=(int)(rp&0x7fffffff); s.txp=(int)(tp&0x7fffffff); s.rxb=(uint64_t)rb; s.txb=(uint64_t)tb; } fclose(f); } return OK; } // what came and went makes the small arrows beside the Wi-Fi sign
 static int rule(int,int,int){ return OK; }
 static int hal_listen(const char*,Hear h){ pthread_mutex_lock(&mu); hear=h; pthread_mutex_unlock(&mu); return OK; }
