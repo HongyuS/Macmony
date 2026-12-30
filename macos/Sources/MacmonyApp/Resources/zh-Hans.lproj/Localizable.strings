@@ -12,7 +12,6 @@
 "menu.vm.pause" = "暂停";
 "menu.vm.resume" = "继续";
 "menu.vm.stop" = "停止";
-"menu.vm.saveState" = "保存状态";
 "menu.vm.installApp" = "安装应用…";
 
 /* Run States */
@@ -35,7 +34,6 @@
 "control.action.showDisplay" = "显示窗口";
 "control.action.stop" = "停止";
 "control.action.start" = "启动";
-"control.action.restoreSavedState" = "恢复已保存状态";
 "control.action.chooseDataFolder" = "选择数据目录…";
 "control.toolbar.settings" = "设置";
 "control.toolbar.settings.help" = "打开设置 (⌘,)";
@@ -46,7 +44,6 @@
 "display.toolbar.pause" = "暂停";
 "display.toolbar.resume" = "继续";
 "display.toolbar.stop" = "停止";
-"display.toolbar.saveState" = "保存状态";
 "display.toolbar.installApp" = "安装应用";
 "display.toolbar.installApp.help" = "安装 .hap、.hsp 或 .app 安装包";
 "display.toolbar.status" = "状态";
@@ -74,10 +71,12 @@
 "status.clipboard" = "剪贴板";
 "status.sideload" = "应用安装";
 "status.systemSync" = "系统同步";
+"status.camera" = "摄像头";
 "status.value.disabled" = "已关闭";
 "status.value.connected" = "已连接";
 "status.value.synced" = "已同步";
 "status.value.ready" = "就绪";
+"status.value.capturing" = "采集中";
 "status.value.idle" = "空闲";
 "status.edr.sdr" = "SDR · %@";
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d 尼特 · %@)";
@@ -139,11 +138,22 @@
 "settings.devices.syncNetwork" = "自适应 Wi-Fi 与有线网络状态";
 "settings.devices.syncTimezoneAppearance" = "时区与深色模式";
 "settings.devices.syncLocation" = "定位服务（按需开启）";
+"settings.devices.detectedNetwork" = "当前检测网络";
+"settings.devices.locationPermission" = "定位权限";
+"settings.devices.cameraPermission" = "摄像头权限";
+"settings.devices.microphonePermission" = "麦克风权限";
+"settings.devices.permission.authorized" = "已授权";
+"settings.devices.permission.needed" = "需要授权";
+"settings.devices.permission.denied" = "已拒绝";
+"settings.devices.permission.request" = "申请权限";
+"settings.devices.permission.authorizeWiFi" = "授权获取真实 Wi-Fi 名称…";
+"settings.devices.permission.openSettings" = "打开系统设置";
 "settings.devices.systemSync.footer" = "定位服务仅在鸿蒙应用主动请求定位时启用，同时允许同步您 Mac 当前连接的真实 Wi-Fi 名称。";
 "settings.devices.section.peripherals" = "外设与系统集成";
 "settings.devices.audio" = "CoreAudio 音频输出（virtio-snd）";
 "settings.devices.microphone" = "麦克风输入（virtio-snd）";
-"settings.devices.clipboard" = "双向剪贴板与输入法";
+"settings.devices.camera" = "摄像头直通（按需开启）";
+"settings.devices.clipboard" = "双向富媒体剪贴板与输入法";
 "settings.devices.sideload" = "官方 .hap 应用安装";
 "settings.devices.section.usb" = "USB 直通";
 "settings.devices.usb.autoAttach" = "自动连接分配的 USB 外设";
@@ -159,6 +169,10 @@
 "network.disabled.display" = "已禁用（离线）";
 "network.nat.short" = "NAT";
 "network.disabled.short" = "离线";
+"network.summary.wifi" = "%@ · %d dBm · %@ · %d Mbps";
+"network.summary.wifiNeedLocation" = "%@ · %d dBm · %@ · %d Mbps（需定位权限获取真实名称）";
+"network.summary.ethernet" = "有线网络 · %d Mbps";
+"network.summary.offline" = "离线";
 
 /* Settings — Storage */
 "settings.storage.section.dataFolder" = "数据目录";
@@ -176,7 +190,6 @@
 "settings.storage.unavailable" = "不可用";
 "settings.storage.expandEllipsis" = "扩容…";
 "settings.storage.resetEllipsis" = "重置…";
-"settings.storage.savedState" = "已保存状态";
 "settings.storage.section.sharedDirs" = "共享目录";
 "settings.storage.sideloadFolder" = "应用安装目录";
 "settings.storage.sharedFolder" = "共享文件夹";
@@ -209,15 +222,11 @@
 "store.status.missingKernel" = "内核镜像";
 "store.status.missingRootfs" = "rootfs.ext4";
 "store.status.selectValidPaths" = "请选择有效的内核镜像与 rootfs.ext4 路径。";
-"store.status.restoringState" = "正在恢复已保存状态…";
 "store.status.starting" = "正在启动鸿蒙电脑…";
-"store.status.restoredRunning" = "已恢复并运行";
 "store.status.running" = "运行中";
 "store.status.shuttingDown" = "正在安全关机…";
 "store.status.paused" = "已暂停";
 "store.status.resumed" = "已继续";
-"store.status.savedState" = "已将虚拟机状态保存至 %@";
-"store.status.saveStateFailed" = "保存状态失败：%@";
 "store.status.stoppedCleanly" = "已安全停止";
 "store.status.poweredOffCleanly" = "已正常关机";
 "store.status.rebooting" = "正在重启鸿蒙电脑…";

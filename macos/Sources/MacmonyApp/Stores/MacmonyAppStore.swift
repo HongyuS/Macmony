@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import CoreLocation
 import Foundation
 import MacmonyDisplay
 import MacmonyGPU
@@ -25,9 +27,10 @@ public final class MacmonyAppStore {
             if oldValue.rememberWindowState && !profile.rememberWindowState {
                 DisplayWindowFrameStore.clear()
             }
-            if runState.isActive && oldValue.networkMode != profile.networkMode {
+            if oldValue.networkMode != profile.networkMode {
                 let connected = (profile.networkMode == .nat)
-                if vm?.setNetworkConnected(connected) == true {
+                previewNetworkMonitor.setVMNetworkAllowed(connected)
+                if runState.isActive, vm?.setNetworkConnected(connected) == true {
                     systemMonitorHub?.setVMNetworkAllowed(connected)
                     lastStatusMessage = connected
                         ? L10n.tr("store.status.networkConnected")
@@ -36,6 +39,21 @@ public final class MacmonyAppStore {
             }
             if oldValue.systemSyncPolicy != profile.systemSyncPolicy {
                 systemMonitorHub?.updatePolicy(profile.systemSyncPolicy)
+                locationMonitor.setUserEnabled(profile.syncLocation)
+                if !oldValue.syncLocation && profile.syncLocation {
+                    requestLocationPermission()
+                }
+            }
+            if oldValue.enableCamera != profile.enableCamera {
+                vm?.setCameraEnabled(profile.enableCamera)
+                if profile.enableCamera {
+                    requestCameraPermission()
+                } else {
+                    cameraCapturing = false
+                }
+            }
+            if !oldValue.enableMicrophone && profile.enableMicrophone {
+                requestMicrophonePermission()
             }
             if !runState.isActive {
                 currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
@@ -72,8 +90,14 @@ public final class MacmonyAppStore {
     public var inputConnected: Bool = false
     public var sideloadConnected: Bool = false
     public var systemSyncConnected: Bool = false
-    public var saveRestoreSupported: Bool = false
+    public var cameraCapturing: Bool = false
     public var lastStatusMessage: String = L10n.tr("store.status.ready")
+
+    // Live macOS TCC permission & detected host network state
+    public var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    public var microphoneAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    public var locationAuthStatus: CLAuthorizationStatus = .notDetermined
+    public var currentNetworkSnapshot: NetworkSnapshot = .offline
 
     // macOS 27 Native USB Passthrough state
     public var usbPassthroughEntitled: Bool = false
@@ -92,7 +116,10 @@ public final class MacmonyAppStore {
     private var sideloadCoordinator: SideloadCoordinator?
     private var pasteboardSync: HostPasteboardSynchronizer?
     private var systemMonitorHub: HostSystemMonitorHub?
+    private let locationMonitor = HostLocationMonitor()
+    private let previewNetworkMonitor = HostNetworkMonitor()
     private let usbManager = USBPassthroughManager()
+    @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
     private var telemetryTimer: Timer?
     private weak var attachedMetalView: DisplayMetalView?
     @ObservationIgnored private var bootGeometry: DisplayGeometry?
@@ -131,7 +158,128 @@ public final class MacmonyAppStore {
         if usbManager.isEntitled {
             usbManager.startMonitoring()
         }
+        self.locationAuthStatus = locationMonitor.authorizationStatus
+        self.currentNetworkSnapshot = previewNetworkMonitor.currentSnapshot
+        locationMonitor.onAuthorizationChanged = { [weak self] status in
+            guard let self else { return }
+            self.locationAuthStatus = status
+            self.previewNetworkMonitor.refreshNow(force: true)
+            self.systemMonitorHub?.refreshNetworkNow(force: true)
+        }
+        previewNetworkMonitor.start(vmNetworkAllowed: profile.networkMode == .nat) { [weak self] snap in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.currentNetworkSnapshot != snap {
+                    self.currentNetworkSnapshot = snap
+                }
+            }
+        }
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSystemPermissions()
+            }
+        }
         refreshDiskUsage()
+    }
+
+    // MARK: - macOS Privacy Permissions & Host Network Telemetry
+
+    public var isLocationAuthorized: Bool {
+        HostLocationMonitor.isAuthorizedStatus(locationAuthStatus)
+    }
+
+    public var networkStatusSummary: String {
+        guard profile.networkMode == .nat else {
+            return L10n.tr("network.summary.offline")
+        }
+        let snap = currentNetworkSnapshot
+        guard snap.connected != 0 else {
+            return L10n.tr("network.summary.offline")
+        }
+        switch snap.kind {
+        case .wifi:
+            if snap.hasRealSSID {
+                return L10n.fmt("network.summary.wifi", snap.ssid, snap.rssi, snap.bandLabel, snap.speed)
+            }
+            return L10n.fmt("network.summary.wifiNeedLocation", snap.ssid, snap.rssi, snap.bandLabel, snap.speed)
+        case .ethernet:
+            return L10n.fmt("network.summary.ethernet", max(100, snap.speed))
+        case .offline:
+            return L10n.tr("network.summary.offline")
+        }
+    }
+
+    public func refreshSystemPermissions() {
+        cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        microphoneAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        locationAuthStatus = locationMonitor.refreshAuthorizationStatus()
+        previewNetworkMonitor.setVMNetworkAllowed(profile.networkMode == .nat)
+        previewNetworkMonitor.refreshNow(force: true)
+        systemMonitorHub?.refreshNetworkNow(force: true)
+    }
+
+    public func requestCameraPermission() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        cameraAuthStatus = status
+        guard status == .notDetermined else { return }
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                if self.profile.enableCamera {
+                    self.vm?.setCameraEnabled(true)
+                }
+            }
+        }
+    }
+
+    public func requestMicrophonePermission() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        microphoneAuthStatus = status
+        guard status == .notDetermined else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.microphoneAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            }
+        }
+    }
+
+    public func requestLocationPermission() {
+        locationAuthStatus = locationMonitor.refreshAuthorizationStatus()
+        guard HostLocationMonitor.locationServicesEnabled else {
+            openLocationPrivacySettings()
+            return
+        }
+        if locationAuthStatus == .notDetermined {
+            locationMonitor.requestAuthorizationIfNeeded()
+        } else if isLocationAuthorized {
+            previewNetworkMonitor.refreshNow(force: true)
+            systemMonitorHub?.refreshNetworkNow(force: true)
+        } else {
+            openLocationPrivacySettings()
+        }
+    }
+
+    public func openCameraPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openMicrophonePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openLocationPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - USB Passthrough Controls
@@ -341,6 +489,7 @@ public final class MacmonyAppStore {
         fresh.macAddress = profile.macAddress
         fresh.enableAudio = profile.enableAudio
         fresh.enableMicrophone = profile.enableMicrophone
+        fresh.enableCamera = profile.enableCamera
         fresh.enableClipboard = profile.enableClipboard
         fresh.enableSideload = profile.enableSideload
         fresh.autoAttachUSB = profile.autoAttachUSB
@@ -431,7 +580,7 @@ public final class MacmonyAppStore {
 
     // MARK: - VM Lifecycle
 
-    public func startVM(restoreFromSavedState: Bool = false) {
+    public func startVM() {
         guard !runState.isActive else { return }
         guard profile.isReadyToBoot else {
             let msg = profile.missingPathsSummary ?? L10n.tr("store.status.selectValidPaths")
@@ -450,9 +599,7 @@ public final class MacmonyAppStore {
         runState = .starting
         vmStartTime = Date()
         userRequestedStop = false
-        lastStatusMessage = restoreFromSavedState
-            ? L10n.tr("store.status.restoringState")
-            : L10n.tr("store.status.starting")
+        lastStatusMessage = L10n.tr("store.status.starting")
         displayBridge.resetCounters(width: bootW, height: bootH)
         zeroCopyFrameCount = 0
         vsockCopyFrameCount = 0
@@ -462,20 +609,7 @@ public final class MacmonyAppStore {
         activeDPI = bootDPI
 
         do {
-            var machineIDData: Data? = nil
-            var macAddr = profile.macAddress
-            let saveURL = URL(fileURLWithPath: profile.saveStatePath)
-
-            if restoreFromSavedState {
-                let sidecarURL = VMSavedStateMetadata.sidecarURL(for: saveURL)
-                if let data = try? Data(contentsOf: sidecarURL),
-                   let meta = try? JSONDecoder().decode(VMSavedStateMetadata.self, from: data),
-                   let id = meta.makeMachineIdentifier()
-                {
-                    machineIDData = id.dataRepresentation
-                    macAddr = meta.macAddress
-                }
-            }
+            let macAddr = profile.macAddress
 
             let backend: VirglRendererBackend?
             if profile.enableHardwareGPU {
@@ -529,9 +663,10 @@ public final class MacmonyAppStore {
                 enableNATNetwork: profile.networkMode == .nat,
                 attachDisconnectedNetworkDevice: true,
                 macAddress: macAddr,
-                machineIdentifierData: machineIDData,
+                machineIdentifierData: nil,
                 enableAudio: profile.enableAudio,
                 enableMicrophone: profile.enableMicrophone,
+                enableCamera: profile.enableCamera,
                 enableClipboard: profile.enableClipboard,
                 enableVideoToolbox: profile.enableVideoToolbox,
                 enableSideload: profile.enableSideload,
@@ -566,7 +701,6 @@ public final class MacmonyAppStore {
             )
             self.vm = instance
             self.inputBridge.setVM(instance)
-            self.saveRestoreSupported = instance.saveRestoreSupported
 
             let metalDevice = attachedMetalView?.device ?? defaultMetalDevice
             let dispBridge = displayBridge
@@ -635,12 +769,39 @@ public final class MacmonyAppStore {
                 instance.onHostClipboardRequested = {
                     NSPasteboard.general.string(forType: .string)
                 }
+                instance.onGuestClipboardImage = { [weak self] pngData in
+                    Task { @MainActor [weak self] in
+                        self?.pasteboardSync?.applyGuestImagePNG(pngData)
+                    }
+                }
+                instance.onHostClipboardImageRequested = {
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated {
+                            HostPasteboardSynchronizer.readPasteboardPNG(from: .general)
+                        }
+                    }
+                }
+                instance.onGuestClipboardHTML = { [weak self] htmlPayload in
+                    Task { @MainActor [weak self] in
+                        self?.pasteboardSync?.applyGuestHTML(htmlPayload)
+                    }
+                }
+                instance.onHostClipboardHTMLRequested = {
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated {
+                            HostPasteboardSynchronizer.readPasteboardHTML(from: .general)
+                        }
+                    }
+                }
                 let bridge = inputBridge
-                let sync = HostPasteboardSynchronizer { hostText in
-                    bridge.sendClipboardTextAsync(hostText)
+                let sync = HostPasteboardSynchronizer { content in
+                    bridge.sendClipboardContentAsync(content)
                 }
                 sync.start()
                 self.pasteboardSync = sync
+            }
+            instance.cameraService.onCaptureStateChanged = { [weak self] active in
+                Task { @MainActor [weak self] in self?.cameraCapturing = active }
             }
             if profile.enableSideload {
                 instance.onSideloadClientConnected = { [weak self] _ in
@@ -656,7 +817,19 @@ public final class MacmonyAppStore {
             instance.onSystemSyncClientDisconnected = { [weak self] _ in
                 Task { @MainActor [weak self] in self?.systemSyncConnected = false }
             }
-            let hub = HostSystemMonitorHub(policy: profile.systemSyncPolicy, useCoreLocation: true)
+            let hub = HostSystemMonitorHub(
+                policy: profile.systemSyncPolicy,
+                useCoreLocation: true,
+                sharedLocationMonitor: locationMonitor
+            )
+            hub.onNetworkSnapshotChanged = { [weak self] snap in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.currentNetworkSnapshot != snap {
+                        self.currentNetworkSnapshot = snap
+                    }
+                }
+            }
             hub.attach(to: instance, vmNetworkAllowed: profile.networkMode == .nat)
             self.systemMonitorHub = hub
 
@@ -670,17 +843,10 @@ public final class MacmonyAppStore {
                 }
             }
 
-            if restoreFromSavedState {
-                try instance.restoreMachineState(from: saveURL)
-                try instance.resume()
-            } else {
-                try instance.start()
-            }
+            try instance.start()
 
             runState = .running
-            lastStatusMessage = restoreFromSavedState
-                ? L10n.tr("store.status.restoredRunning")
-                : L10n.tr("store.status.running")
+            lastStatusMessage = L10n.tr("store.status.running")
             startTelemetryTimer()
         } catch {
             cleanupResources()
@@ -730,27 +896,6 @@ public final class MacmonyAppStore {
             }
         } catch {
             lastStatusMessage = error.localizedDescription
-        }
-    }
-
-    public func saveVMState() {
-        guard let instance = vm, runState == .running || runState == .paused else { return }
-        let saveURL = URL(fileURLWithPath: profile.saveStatePath)
-        do {
-            let wasRunning = (runState == .running)
-            if wasRunning {
-                attachedMetalView?.releaseAllPressedKeys()
-                try instance.pause()
-                runState = .paused
-            }
-            try instance.saveMachineState(to: saveURL)
-            lastStatusMessage = L10n.fmt("store.status.savedState", saveURL.lastPathComponent)
-            if wasRunning {
-                try instance.resume()
-                runState = .running
-            }
-        } catch {
-            lastStatusMessage = L10n.fmt("store.status.saveStateFailed", error.localizedDescription)
         }
     }
 
@@ -966,6 +1111,7 @@ public final class MacmonyAppStore {
         clipboardConnected = false
         sideloadConnected = false
         systemSyncConnected = false
+        cameraCapturing = false
         videoFramesDecoded = 0
         liveFPS = 0.0
     }
@@ -1002,12 +1148,16 @@ private final class ActiveVMInputBridge: @unchecked Sendable {
     }
 
     func sendClipboardTextAsync(_ text: String) {
+        sendClipboardContentAsync(.text(text))
+    }
+
+    func sendClipboardContentAsync(_ content: ClipboardContent) {
         lock.lock()
         let active = vm
         lock.unlock()
         guard let active else { return }
         clipboardQueue.async {
-            _ = active.sendClipboardText(text)
+            _ = active.sendClipboardContent(content)
         }
     }
 

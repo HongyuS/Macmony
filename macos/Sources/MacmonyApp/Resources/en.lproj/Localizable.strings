@@ -12,7 +12,6 @@
 "menu.vm.pause" = "Pause";
 "menu.vm.resume" = "Resume";
 "menu.vm.stop" = "Stop";
-"menu.vm.saveState" = "Save State";
 "menu.vm.installApp" = "Install App…";
 
 /* Run States */
@@ -35,7 +34,6 @@
 "control.action.showDisplay" = "Show Display";
 "control.action.stop" = "Stop";
 "control.action.start" = "Start";
-"control.action.restoreSavedState" = "Restore Saved State";
 "control.action.chooseDataFolder" = "Choose Data Folder…";
 "control.toolbar.settings" = "Settings";
 "control.toolbar.settings.help" = "Open Settings (⌘,)";
@@ -46,7 +44,6 @@
 "display.toolbar.pause" = "Pause";
 "display.toolbar.resume" = "Resume";
 "display.toolbar.stop" = "Stop";
-"display.toolbar.saveState" = "Save State";
 "display.toolbar.installApp" = "Install App";
 "display.toolbar.installApp.help" = "Install a .hap, .hsp, or .app package";
 "display.toolbar.status" = "Status";
@@ -74,10 +71,12 @@
 "status.clipboard" = "Clipboard";
 "status.sideload" = "Sideload";
 "status.systemSync" = "System Sync";
+"status.camera" = "Camera";
 "status.value.disabled" = "Disabled";
 "status.value.connected" = "Connected";
 "status.value.synced" = "Synced";
 "status.value.ready" = "Ready";
+"status.value.capturing" = "Active";
 "status.value.idle" = "Idle";
 "status.edr.sdr" = "SDR · %@";
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d nits · %@)";
@@ -139,11 +138,22 @@
 "settings.devices.syncNetwork" = "Adaptive Wi-Fi & Ethernet Status";
 "settings.devices.syncTimezoneAppearance" = "Timezone & Dark Mode";
 "settings.devices.syncLocation" = "Location Services (On-Demand)";
+"settings.devices.detectedNetwork" = "Detected Network";
+"settings.devices.locationPermission" = "Location Permission";
+"settings.devices.cameraPermission" = "Camera Permission";
+"settings.devices.microphonePermission" = "Microphone Permission";
+"settings.devices.permission.authorized" = "Authorized";
+"settings.devices.permission.needed" = "Permission Needed";
+"settings.devices.permission.denied" = "Denied";
+"settings.devices.permission.request" = "Request Permission";
+"settings.devices.permission.authorizeWiFi" = "Authorize Real Wi-Fi Name…";
+"settings.devices.permission.openSettings" = "Open System Settings";
 "settings.devices.systemSync.footer" = "Location Services stays idle until a HarmonyOS app requests location, and also enables reporting your Mac's real Wi-Fi network name.";
 "settings.devices.section.peripherals" = "Peripherals & Integration";
 "settings.devices.audio" = "CoreAudio Output (virtio-snd)";
 "settings.devices.microphone" = "Microphone Input (virtio-snd)";
-"settings.devices.clipboard" = "Bidirectional Clipboard & IME";
+"settings.devices.camera" = "Camera Passthrough (On-Demand)";
+"settings.devices.clipboard" = "Bidirectional Rich Clipboard & IME";
 "settings.devices.sideload" = "Official .hap Sideloading";
 "settings.devices.section.usb" = "USB Passthrough";
 "settings.devices.usb.autoAttach" = "Auto-Attach Assigned USB Accessories";
@@ -159,6 +169,10 @@
 "network.disabled.display" = "Disabled (Offline)";
 "network.nat.short" = "NAT";
 "network.disabled.short" = "Offline";
+"network.summary.wifi" = "%@ · %d dBm · %@ · %d Mbps";
+"network.summary.wifiNeedLocation" = "%@ · %d dBm · %@ · %d Mbps (Location needed for SSID)";
+"network.summary.ethernet" = "Ethernet · %d Mbps";
+"network.summary.offline" = "Offline";
 
 /* Settings — Storage */
 "settings.storage.section.dataFolder" = "Data Folder";
@@ -176,7 +190,6 @@
 "settings.storage.unavailable" = "Unavailable";
 "settings.storage.expandEllipsis" = "Expand…";
 "settings.storage.resetEllipsis" = "Reset…";
-"settings.storage.savedState" = "Saved State";
 "settings.storage.section.sharedDirs" = "Shared Directories";
 "settings.storage.sideloadFolder" = "Sideload Folder";
 "settings.storage.sharedFolder" = "Shared Folder";
@@ -209,15 +222,11 @@
 "store.status.missingKernel" = "Kernel Image";
 "store.status.missingRootfs" = "rootfs.ext4";
 "store.status.selectValidPaths" = "Select valid kernel Image and rootfs.ext4 paths.";
-"store.status.restoringState" = "Restoring saved VM state…";
 "store.status.starting" = "Starting HarmonyOS PC…";
-"store.status.restoredRunning" = "Restored & running";
 "store.status.running" = "Running";
 "store.status.shuttingDown" = "Shutting down cleanly…";
 "store.status.paused" = "Paused";
 "store.status.resumed" = "Resumed";
-"store.status.savedState" = "Saved VM state to %@";
-"store.status.saveStateFailed" = "Save state failed: %@";
 "store.status.stoppedCleanly" = "Stopped cleanly";
 "store.status.poweredOffCleanly" = "Powered off cleanly";
 "store.status.rebooting" = "Rebooting HarmonyOS PC…";

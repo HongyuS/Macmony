@@ -90,7 +90,9 @@ app: sign
 		'  <key>LSMinimumSystemVersion</key><string>27.0</string>' \
 		'  <key>NSHighResolutionCapable</key><true/>' \
 		'  <key>NSLocationUsageDescription</key><string>Macmony uses your Mac'\''s location on demand when HarmonyOS apps request location services or to report your active Wi-Fi network name.</string>' \
+		'  <key>NSLocationWhenInUseUsageDescription</key><string>Macmony uses your Mac'\''s location on demand when HarmonyOS apps request location services or to report your active Wi-Fi network name.</string>' \
 		'  <key>NSMicrophoneUsageDescription</key><string>Macmony forwards audio from your Mac'\''s microphone to HarmonyOS PC when microphone input is enabled in Settings.</string>' \
+		'  <key>NSCameraUsageDescription</key><string>Macmony accesses your Mac'\''s camera only when a HarmonyOS app actively starts camera capture and Camera Passthrough is enabled in Settings.</string>' \
 		'</dict>' \
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist; \
 	APP_ENTITLEMENTS="entitlements.plist"; \

@@ -95,13 +95,6 @@ struct DisplayWindowView: View {
             ToolbarSpacer(.fixed)
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    store.saveVMState()
-                } label: {
-                    Label(L10n.tr("display.toolbar.saveState"), systemImage: "square.and.arrow.down")
-                }
-                .disabled(!(store.runState == .running || store.runState == .paused) || !store.saveRestoreSupported)
-
                 if store.profile.enableSideload {
                     Button {
                         store.chooseHAPPackageToSideload()
@@ -188,7 +181,11 @@ struct DisplayWindowView: View {
                 }
                 GridRow {
                     Text(L10n.tr("status.network")).foregroundStyle(.secondary)
-                    Text(store.profile.networkMode.shortLabel)
+                    Text(
+                        store.profile.networkMode == .nat && store.profile.syncNetwork
+                            ? store.networkStatusSummary
+                            : store.profile.networkMode.shortLabel
+                    )
                 }
                 GridRow {
                     Text(L10n.tr("status.audio")).foregroundStyle(.secondary)
@@ -219,6 +216,12 @@ struct DisplayWindowView: View {
                     Text(!store.profile.hasAnySystemSyncEnabled
                          ? L10n.tr("status.value.disabled")
                          : (store.systemSyncConnected ? L10n.tr("status.value.synced") : L10n.tr("status.value.idle")))
+                }
+                GridRow {
+                    Text(L10n.tr("status.camera")).foregroundStyle(.secondary)
+                    Text(!store.profile.enableCamera
+                         ? L10n.tr("status.value.disabled")
+                         : (store.cameraCapturing ? L10n.tr("status.value.capturing") : L10n.tr("status.value.ready")))
                 }
             }
             .font(.callout)

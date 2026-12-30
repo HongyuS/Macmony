@@ -1,2 +1,4 @@
 "NSLocationUsageDescription" = "Macmony uses your Mac's location on demand when HarmonyOS apps request location services or to report your active Wi-Fi network name.";
+"NSLocationWhenInUseUsageDescription" = "Macmony uses your Mac's location on demand when HarmonyOS apps request location services or to report your active Wi-Fi network name.";
 "NSMicrophoneUsageDescription" = "Macmony forwards audio from your Mac's microphone to HarmonyOS PC when microphone input is enabled in Settings.";
+"NSCameraUsageDescription" = "Macmony accesses your Mac's camera only when a HarmonyOS app actively starts camera capture and Camera Passthrough is enabled in Settings.";

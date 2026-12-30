@@ -172,6 +172,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
     public var macAddress: String
     public var enableAudio: Bool
     public var enableMicrophone: Bool
+    public var enableCamera: Bool
     public var enableClipboard: Bool
     public var enableSideload: Bool
     public var autoAttachUSB: Bool
@@ -211,6 +212,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         macAddress: String = MacmonyVMOptions.defaultMACAddress,
         enableAudio: Bool = true,
         enableMicrophone: Bool = false,
+        enableCamera: Bool = false,
         enableClipboard: Bool = true,
         enableSideload: Bool = true,
         autoAttachUSB: Bool = true,
@@ -247,6 +249,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         self.macAddress = macAddress
         self.enableAudio = enableAudio
         self.enableMicrophone = enableMicrophone
+        self.enableCamera = enableCamera
         self.enableClipboard = enableClipboard
         self.enableSideload = enableSideload
         self.autoAttachUSB = autoAttachUSB
@@ -288,6 +291,7 @@ public struct ContainerProfile: Codable, Equatable, Sendable {
         macAddress = try c.decodeIfPresent(String.self, forKey: .macAddress) ?? d.macAddress
         enableAudio = try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? d.enableAudio
         enableMicrophone = try c.decodeIfPresent(Bool.self, forKey: .enableMicrophone) ?? d.enableMicrophone
+        enableCamera = try c.decodeIfPresent(Bool.self, forKey: .enableCamera) ?? d.enableCamera
         enableClipboard = try c.decodeIfPresent(Bool.self, forKey: .enableClipboard) ?? d.enableClipboard
         enableSideload = try c.decodeIfPresent(Bool.self, forKey: .enableSideload) ?? d.enableSideload
         autoAttachUSB = try c.decodeIfPresent(Bool.self, forKey: .autoAttachUSB) ?? d.autoAttachUSB
