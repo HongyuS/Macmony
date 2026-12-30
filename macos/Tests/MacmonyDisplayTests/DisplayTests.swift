@@ -1516,6 +1516,23 @@ struct DisplayTests {
         view.restoreHostCursor()
         #expect(view.isHostCursorSuppressed == false)
     }
+
+    @Test("VsyncPhaseScheduler computes exact phase-lead delays for 120 Hz and 60 Hz")
+    func vsyncPhaseSchedulerMath() {
+        // 120 Hz (8.333 ms) with 3.0 ms lead -> 5.333 ms delay
+        let d120 = VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: 1.0 / 120.0, phaseLeadMs: 3.0)
+        #expect(abs(d120 - (1.0 / 120.0 - 0.003)) < 1e-6)
+
+        // 60 Hz (16.667 ms) with 3.0 ms lead -> 13.667 ms delay
+        let d60 = VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: 1.0 / 60.0, phaseLeadMs: 3.0)
+        #expect(abs(d60 - (1.0 / 60.0 - 0.003)) < 1e-6)
+
+        // 0 ms lead disables phase shifting (fires immediately)
+        #expect(VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: 1.0 / 120.0, phaseLeadMs: 0.0) == 0.0)
+
+        // Lead covering the full frame period fires immediately instead of negative delay
+        #expect(VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: 1.0 / 120.0, phaseLeadMs: 9.0) == 0.0)
+    }
 }
 
 private final class LockedArrayBox<T: Sendable>: @unchecked Sendable {

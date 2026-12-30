@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -224,6 +226,9 @@ struct BridgeState {
     std::mutex virgl_mutex;
     std::mutex resources_mutex;
     std::mutex blit_mutex;
+    std::mutex inflight_blit_mutex;
+    std::condition_variable inflight_blit_cv;
+    uint32_t inflight_async_blits = 0;
     std::thread warmup_thread;
     bool initialized = false;
     std::atomic<bool> initialized_atomic{false};
@@ -1036,6 +1041,12 @@ void macmony_virgl_destroy(void) {
 
     s.initialized_atomic.store(false, std::memory_order_release);
     join_warmup_thread_locked(s);
+    {
+        std::unique_lock<std::mutex> ilock(s.inflight_blit_mutex);
+        s.inflight_blit_cv.wait_for(ilock, std::chrono::seconds(2), [&s] {
+            return s.inflight_async_blits == 0;
+        });
+    }
     std::vector<uint32_t> mapped_ids;
     {
         std::lock_guard<std::mutex> rlock(s.resources_mutex);
@@ -1084,6 +1095,12 @@ void macmony_virgl_reset(void) {
     std::lock_guard<std::mutex> lock(s.virgl_mutex);
     if (!s.initialized) return;
 
+    {
+        std::unique_lock<std::mutex> ilock(s.inflight_blit_mutex);
+        s.inflight_blit_cv.wait_for(ilock, std::chrono::seconds(2), [&s] {
+            return s.inflight_async_blits == 0;
+        });
+    }
     std::vector<uint32_t> mapped_ids;
     {
         std::lock_guard<std::mutex> rlock(s.resources_mutex);
@@ -1809,6 +1826,7 @@ int macmony_virgl_export_scanout_rgba(uint32_t res_id,
                             [read_buf autorelease];
 #endif
                             bool readback_ok = false;
+                            id<MTLCommandBuffer> committed_cb = nil;
                             {
                                 std::lock_guard<std::mutex> blit_lock(s.blit_mutex);
                                 id<MTLCommandQueue> q = ensure_blit_queue_locked(s, dev);
@@ -1826,9 +1844,19 @@ int macmony_virgl_export_scanout_rgba(uint32_t res_id,
                                  destinationBytesPerImage:tight_bytes];
                                     [blit endEncoding];
                                     [cb commit];
-                                    [cb waitUntilCompleted];
-                                    readback_ok = (cb.status == MTLCommandBufferStatusCompleted);
+#if !__has_feature(objc_arc)
+                                    committed_cb = [cb retain];
+#else
+                                    committed_cb = cb;
+#endif
                                 }
+                            }
+                            if (committed_cb) {
+                                [committed_cb waitUntilCompleted];
+                                readback_ok = (committed_cb.status == MTLCommandBufferStatusCompleted);
+#if !__has_feature(objc_arc)
+                                [committed_cb release];
+#endif
                             }
                             if (!readback_ok) return -EIO;
                             const uint8_t *px = static_cast<const uint8_t *>(read_buf.contents);
@@ -2175,6 +2203,201 @@ void *macmony_virgl_export_scanout_mtl_texture(uint32_t res_id, void *mtl_device
     }
 }
 
+namespace {
+
+int resolve_nv12_dst_planes(BridgeState &s,
+                            uint32_t y_res_id,
+                            uint32_t uv_res_id,
+                            uint32_t width,
+                            uint32_t height,
+                            bool is_10bit,
+                            void **out_dst_y_retained,
+                            void **out_dst_uv_retained) {
+    const uint32_t uv_w = (width + 1u) / 2u;
+    const uint32_t uv_h = (height + 1u) / 2u;
+    const MTLPixelFormat y_fmt = is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    const MTLPixelFormat uv_fmt = is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+
+    void *dst_y_retained = nullptr;
+    void *dst_uv_retained = nullptr;
+
+    auto lookup_cached_plane = [&](uint32_t res_id,
+                                   uint32_t pw,
+                                   uint32_t ph,
+                                   MTLPixelFormat pfmt) -> void * {
+        auto it = s.resources.find(res_id);
+        if (it == s.resources.end() || !it->second.is_blob) return nullptr;
+        const auto &rec = it->second;
+        const uint32_t fmt_key = (uint32_t)pfmt;
+        if (rec.cached_video_plane_texture &&
+            rec.cached_video_w == pw &&
+            rec.cached_video_h == ph &&
+            rec.cached_video_fmt == fmt_key) {
+            return (void *)CFRetain(rec.cached_video_plane_texture);
+        }
+        return nullptr;
+    };
+
+    // Fast path: resolve both cached MTLHeap plane views under leaf resources_mutex
+    // without ever waiting on virgl_mutex (Venus submit_cmd / RPCs).
+    {
+        std::lock_guard<std::mutex> rlock(s.resources_mutex);
+        if (!s.initialized_atomic.load(std::memory_order_acquire)) return -ENOTSUP;
+        dst_y_retained = lookup_cached_plane(y_res_id, width, height, y_fmt);
+        dst_uv_retained = lookup_cached_plane(uv_res_id, uv_w, uv_h, uv_fmt);
+    }
+
+    if (!dst_y_retained || !dst_uv_retained) {
+        std::lock_guard<std::mutex> vlock(s.virgl_mutex);
+        if (!s.initialized || !s.syms.resource_export_metal_heap) {
+            if (dst_y_retained) CFRelease(dst_y_retained);
+            if (dst_uv_retained) CFRelease(dst_uv_retained);
+            return -ENOTSUP;
+        }
+
+        auto resolve_plane_under_vlock = [&](uint32_t res_id,
+                                             uint32_t pw,
+                                             uint32_t ph,
+                                             MTLPixelFormat pfmt) -> void * {
+            uint64_t expected_gen = 0;
+            {
+                std::lock_guard<std::mutex> rlock(s.resources_mutex);
+                auto it = s.resources.find(res_id);
+                if (it == s.resources.end() || !it->second.is_blob) return nullptr;
+                const auto &rec = it->second;
+                const uint32_t fmt_key = (uint32_t)pfmt;
+                if (rec.cached_video_plane_texture &&
+                    rec.cached_video_w == pw &&
+                    rec.cached_video_h == ph &&
+                    rec.cached_video_fmt == fmt_key) {
+                    return (void *)CFRetain(rec.cached_video_plane_texture);
+                }
+                expected_gen = rec.generation;
+            }
+
+            void *raw_heap = nullptr;
+            uint64_t heap_size = 0;
+            if (s.syms.resource_export_metal_heap(res_id, &raw_heap, &heap_size) != 0 || !raw_heap) {
+                return nullptr;
+            }
+#if __has_feature(objc_arc)
+            id<MTLHeap> mtl_heap = (__bridge_transfer id<MTLHeap>)raw_heap;
+#else
+            id<MTLHeap> mtl_heap = [(id<MTLHeap>)raw_heap autorelease];
+#endif
+            id<MTLTexture> plane_tex = create_heap_aliased_texture(
+                mtl_heap, pfmt, pw, ph, 0u, MTLTextureUsageShaderRead, false);
+            if (!plane_tex) return nullptr;
+
+            std::lock_guard<std::mutex> rlock(s.resources_mutex);
+            auto it = s.resources.find(res_id);
+            if (it != s.resources.end() && it->second.generation == expected_gen) {
+                auto &rec = it->second;
+                if (rec.cached_video_plane_texture) {
+                    CFRelease(rec.cached_video_plane_texture);
+                    rec.cached_video_plane_texture = nullptr;
+                }
+#if __has_feature(objc_arc)
+                rec.cached_video_plane_texture = (void *)CFBridgingRetain(plane_tex);
+#else
+                rec.cached_video_plane_texture = (void *)CFRetain((CFTypeRef)plane_tex);
+#endif
+                rec.cached_video_w = pw;
+                rec.cached_video_h = ph;
+                rec.cached_video_fmt = (uint32_t)pfmt;
+                return (void *)CFRetain(rec.cached_video_plane_texture);
+            }
+#if __has_feature(objc_arc)
+            return (void *)CFBridgingRetain(plane_tex);
+#else
+            return (void *)CFRetain((CFTypeRef)plane_tex);
+#endif
+        };
+
+        if (!dst_y_retained) {
+            dst_y_retained = resolve_plane_under_vlock(y_res_id, width, height, y_fmt);
+        }
+        if (!dst_y_retained) {
+            if (dst_uv_retained) CFRelease(dst_uv_retained);
+            return -ENOENT;
+        }
+        if (!dst_uv_retained) {
+            dst_uv_retained = resolve_plane_under_vlock(uv_res_id, uv_w, uv_h, uv_fmt);
+        }
+        if (!dst_uv_retained) {
+            CFRelease(dst_y_retained);
+            return -ENOENT;
+        }
+    }
+
+    *out_dst_y_retained = dst_y_retained;
+    *out_dst_uv_retained = dst_uv_retained;
+    return 0;
+}
+
+int encode_nv12_blit_locked(BridgeState &s,
+                            id<MTLTexture> src_y,
+                            id<MTLTexture> src_uv,
+                            id<MTLTexture> dst_y,
+                            id<MTLTexture> dst_uv,
+                            uint32_t width,
+                            uint32_t height,
+                            bool is_10bit,
+                            bool swap_uv,
+                            id<MTLCommandBuffer> *out_cb) {
+    const uint32_t uv_w = (width + 1u) / 2u;
+    const uint32_t uv_h = (height + 1u) / 2u;
+    const MTLPixelFormat uv_fmt = is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+
+    id<MTLCommandQueue> q = ensure_blit_queue_locked(s, dst_y.device);
+    if (!q) return -ENOMEM;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    if (!cb) return -EIO;
+
+    id<MTLTexture> uv_copy_src = src_uv;
+    if (swap_uv) {
+        id<MTLComputePipelineState> pso = ensure_uv_swap_pipeline_locked(s, dst_uv.device);
+        id<MTLTexture> scratch = pso ? ensure_uv_swap_scratch_locked(s, dst_uv.device, uv_w, uv_h, uv_fmt) : nil;
+        if (!pso || !scratch) return -EIO;
+        id<MTLComputeCommandEncoder> comp = [cb computeCommandEncoder];
+        if (!comp) return -EIO;
+        [comp setComputePipelineState:pso];
+        [comp setTexture:src_uv atIndex:0];
+        [comp setTexture:scratch atIndex:1];
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake(uv_w, uv_h, 1);
+        [comp dispatchThreads:grid threadsPerThreadgroup:tg];
+        [comp endEncoding];
+        uv_copy_src = scratch;
+    }
+
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return -EIO;
+    [blit copyFromTexture:src_y
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1)
+                toTexture:dst_y
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:uv_copy_src
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(uv_w, uv_h, 1)
+                toTexture:dst_uv
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    *out_cb = cb;
+    return 0;
+}
+
+} // namespace
+
 int macmony_virgl_blit_mtl_textures_to_nv12_resources(uint32_t y_res_id,
                                                       uint32_t uv_res_id,
                                                       void *src_y_mtl_texture,
@@ -2203,123 +2426,11 @@ int macmony_virgl_blit_mtl_textures_to_nv12_resources_ex(uint32_t y_res_id,
         auto &s = state();
         if (!s.initialized_atomic.load(std::memory_order_acquire)) return -ENOTSUP;
 
-        const uint32_t uv_w = (width + 1u) / 2u;
-        const uint32_t uv_h = (height + 1u) / 2u;
-        const MTLPixelFormat y_fmt = is_10bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
-        const MTLPixelFormat uv_fmt = is_10bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
-        const bool profile = s.profiling_enabled.load(std::memory_order_relaxed);
-
         void *dst_y_retained = nullptr;
         void *dst_uv_retained = nullptr;
-
-        auto lookup_cached_plane = [&](uint32_t res_id,
-                                       uint32_t pw,
-                                       uint32_t ph,
-                                       MTLPixelFormat pfmt) -> void * {
-            auto it = s.resources.find(res_id);
-            if (it == s.resources.end() || !it->second.is_blob) return nullptr;
-            const auto &rec = it->second;
-            const uint32_t fmt_key = (uint32_t)pfmt;
-            if (rec.cached_video_plane_texture &&
-                rec.cached_video_w == pw &&
-                rec.cached_video_h == ph &&
-                rec.cached_video_fmt == fmt_key) {
-                return (void *)CFRetain(rec.cached_video_plane_texture);
-            }
-            return nullptr;
-        };
-
-        // Fast path: resolve both cached MTLHeap plane views under leaf resources_mutex
-        // without ever waiting on virgl_mutex (Venus submit_cmd / RPCs).
-        {
-            std::lock_guard<std::mutex> rlock(s.resources_mutex);
-            if (!s.initialized_atomic.load(std::memory_order_acquire)) return -ENOTSUP;
-            dst_y_retained = lookup_cached_plane(y_res_id, width, height, y_fmt);
-            dst_uv_retained = lookup_cached_plane(uv_res_id, uv_w, uv_h, uv_fmt);
-        }
-
-        if (!dst_y_retained || !dst_uv_retained) {
-            std::lock_guard<std::mutex> vlock(s.virgl_mutex);
-            if (!s.initialized || !s.syms.resource_export_metal_heap) {
-                if (dst_y_retained) CFRelease(dst_y_retained);
-                if (dst_uv_retained) CFRelease(dst_uv_retained);
-                return -ENOTSUP;
-            }
-
-            auto resolve_plane_under_vlock = [&](uint32_t res_id,
-                                                 uint32_t pw,
-                                                 uint32_t ph,
-                                                 MTLPixelFormat pfmt) -> void * {
-                uint64_t expected_gen = 0;
-                {
-                    std::lock_guard<std::mutex> rlock(s.resources_mutex);
-                    auto it = s.resources.find(res_id);
-                    if (it == s.resources.end() || !it->second.is_blob) return nullptr;
-                    const auto &rec = it->second;
-                    const uint32_t fmt_key = (uint32_t)pfmt;
-                    if (rec.cached_video_plane_texture &&
-                        rec.cached_video_w == pw &&
-                        rec.cached_video_h == ph &&
-                        rec.cached_video_fmt == fmt_key) {
-                        return (void *)CFRetain(rec.cached_video_plane_texture);
-                    }
-                    expected_gen = rec.generation;
-                }
-
-                void *raw_heap = nullptr;
-                uint64_t heap_size = 0;
-                if (s.syms.resource_export_metal_heap(res_id, &raw_heap, &heap_size) != 0 || !raw_heap) {
-                    return nullptr;
-                }
-#if __has_feature(objc_arc)
-                id<MTLHeap> mtl_heap = (__bridge_transfer id<MTLHeap>)raw_heap;
-#else
-                id<MTLHeap> mtl_heap = [(id<MTLHeap>)raw_heap autorelease];
-#endif
-                id<MTLTexture> plane_tex = create_heap_aliased_texture(
-                    mtl_heap, pfmt, pw, ph, 0u, MTLTextureUsageShaderRead, false);
-                if (!plane_tex) return nullptr;
-
-                std::lock_guard<std::mutex> rlock(s.resources_mutex);
-                auto it = s.resources.find(res_id);
-                if (it != s.resources.end() && it->second.generation == expected_gen) {
-                    auto &rec = it->second;
-                    if (rec.cached_video_plane_texture) {
-                        CFRelease(rec.cached_video_plane_texture);
-                        rec.cached_video_plane_texture = nullptr;
-                    }
-#if __has_feature(objc_arc)
-                    rec.cached_video_plane_texture = (void *)CFBridgingRetain(plane_tex);
-#else
-                    rec.cached_video_plane_texture = (void *)CFRetain((CFTypeRef)plane_tex);
-#endif
-                    rec.cached_video_w = pw;
-                    rec.cached_video_h = ph;
-                    rec.cached_video_fmt = (uint32_t)pfmt;
-                    return (void *)CFRetain(rec.cached_video_plane_texture);
-                }
-#if __has_feature(objc_arc)
-                return (void *)CFBridgingRetain(plane_tex);
-#else
-                return (void *)CFRetain((CFTypeRef)plane_tex);
-#endif
-            };
-
-            if (!dst_y_retained) {
-                dst_y_retained = resolve_plane_under_vlock(y_res_id, width, height, y_fmt);
-            }
-            if (!dst_y_retained) {
-                if (dst_uv_retained) CFRelease(dst_uv_retained);
-                return -ENOENT;
-            }
-            if (!dst_uv_retained) {
-                dst_uv_retained = resolve_plane_under_vlock(uv_res_id, uv_w, uv_h, uv_fmt);
-            }
-            if (!dst_uv_retained) {
-                CFRelease(dst_y_retained);
-                return -ENOENT;
-            }
-        }
+        int rc = resolve_nv12_dst_planes(s, y_res_id, uv_res_id, width, height, is_10bit,
+                                         &dst_y_retained, &dst_uv_retained);
+        if (rc != 0) return rc;
 
 #if __has_feature(objc_arc)
         id<MTLTexture> dst_y = (__bridge_transfer id<MTLTexture>)dst_y_retained;
@@ -2333,6 +2444,8 @@ int macmony_virgl_blit_mtl_textures_to_nv12_resources_ex(uint32_t y_res_id,
         id<MTLTexture> src_uv = (id<MTLTexture>)src_uv_mtl_texture;
 #endif
 
+        const uint32_t uv_w = (width + 1u) / 2u;
+        const uint32_t uv_h = (height + 1u) / 2u;
         if (src_y.width < width || src_y.height < height ||
             src_uv.width < uv_w || src_uv.height < uv_h ||
             src_y.pixelFormat != dst_y.pixelFormat ||
@@ -2340,63 +2453,146 @@ int macmony_virgl_blit_mtl_textures_to_nv12_resources_ex(uint32_t y_res_id,
             return -EINVAL;
         }
 
+        const bool profile = s.profiling_enabled.load(std::memory_order_relaxed);
         const uint64_t t0 = profile ? monotonic_uptime_ns() : 0u;
+        id<MTLCommandBuffer> committed_cb = nil;
         {
             std::lock_guard<std::mutex> blit_lock(s.blit_mutex);
-            id<MTLCommandQueue> q = ensure_blit_queue_locked(s, dst_y.device);
-            if (!q) return -ENOMEM;
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            if (!cb) return -EIO;
-
-            id<MTLTexture> uv_copy_src = src_uv;
-            if (swap_uv) {
-                id<MTLComputePipelineState> pso = ensure_uv_swap_pipeline_locked(s, dst_uv.device);
-                id<MTLTexture> scratch = pso ? ensure_uv_swap_scratch_locked(s, dst_uv.device, uv_w, uv_h, uv_fmt) : nil;
-                if (!pso || !scratch) return -EIO;
-                id<MTLComputeCommandEncoder> comp = [cb computeCommandEncoder];
-                if (!comp) return -EIO;
-                [comp setComputePipelineState:pso];
-                [comp setTexture:src_uv atIndex:0];
-                [comp setTexture:scratch atIndex:1];
-                MTLSize tg = MTLSizeMake(16, 16, 1);
-                MTLSize grid = MTLSizeMake(uv_w, uv_h, 1);
-                [comp dispatchThreads:grid threadsPerThreadgroup:tg];
-                [comp endEncoding];
-                uv_copy_src = scratch;
-            }
-
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            if (!blit) return -EIO;
-            [blit copyFromTexture:src_y
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(width, height, 1)
-                        toTexture:dst_y
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit copyFromTexture:uv_copy_src
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(uv_w, uv_h, 1)
-                        toTexture:dst_uv
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit endEncoding];
+            id<MTLCommandBuffer> cb = nil;
+            int enc_rc = encode_nv12_blit_locked(
+                s, src_y, src_uv, dst_y, dst_uv, width, height, is_10bit, swap_uv, &cb);
+            if (enc_rc != 0) return enc_rc;
             [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                return -EIO;
-            }
+#if !__has_feature(objc_arc)
+            committed_cb = [cb retain];
+#else
+            committed_cb = cb;
+#endif
         }
+        // Wait outside blit_mutex so concurrent encoders never stall behind GPU completion.
+        [committed_cb waitUntilCompleted];
+        const bool ok = (committed_cb.status == MTLCommandBufferStatusCompleted);
+#if !__has_feature(objc_arc)
+        [committed_cb release];
+#endif
+        if (!ok) return -EIO;
+
         if (profile) {
             const uint64_t dt = monotonic_uptime_ns() - t0;
             s.profile.nv12_gpu_blit_count.fetch_add(1u, std::memory_order_relaxed);
             s.profile.nv12_gpu_blit_total_ns.fetch_add(dt, std::memory_order_relaxed);
             atomic_update_max(s.profile.nv12_gpu_blit_max_ns, dt);
+        }
+        return 0;
+    }
+}
+
+int macmony_virgl_blit_mtl_textures_to_nv12_resources_async(
+    uint32_t y_res_id,
+    uint32_t uv_res_id,
+    void *src_y_mtl_texture,
+    void *src_uv_mtl_texture,
+    uint32_t width,
+    uint32_t height,
+    bool is_10bit,
+    bool swap_uv,
+    macmony_virgl_blit_completion_fn completion,
+    void *user_data) {
+    if (y_res_id == 0 || uv_res_id == 0 || !src_y_mtl_texture || !src_uv_mtl_texture ||
+        !completion || width == 0 || height == 0 || width > 16384u || height > 16384u) {
+        return -EINVAL;
+    }
+
+    @autoreleasepool {
+        auto &s = state();
+        if (!s.initialized_atomic.load(std::memory_order_acquire)) return -ENOTSUP;
+
+        void *dst_y_retained = nullptr;
+        void *dst_uv_retained = nullptr;
+        int rc = resolve_nv12_dst_planes(s, y_res_id, uv_res_id, width, height, is_10bit,
+                                         &dst_y_retained, &dst_uv_retained);
+        if (rc != 0) return rc;
+
+#if __has_feature(objc_arc)
+        id<MTLTexture> dst_y = (__bridge id<MTLTexture>)dst_y_retained;
+        id<MTLTexture> dst_uv = (__bridge id<MTLTexture>)dst_uv_retained;
+        id<MTLTexture> src_y = (__bridge id<MTLTexture>)src_y_mtl_texture;
+        id<MTLTexture> src_uv = (__bridge id<MTLTexture>)src_uv_mtl_texture;
+#else
+        id<MTLTexture> dst_y = (id<MTLTexture>)dst_y_retained;
+        id<MTLTexture> dst_uv = (id<MTLTexture>)dst_uv_retained;
+        id<MTLTexture> src_y = (id<MTLTexture>)src_y_mtl_texture;
+        id<MTLTexture> src_uv = (id<MTLTexture>)src_uv_mtl_texture;
+#endif
+
+        const uint32_t uv_w = (width + 1u) / 2u;
+        const uint32_t uv_h = (height + 1u) / 2u;
+        if (src_y.width < width || src_y.height < height ||
+            src_uv.width < uv_w || src_uv.height < uv_h ||
+            src_y.pixelFormat != dst_y.pixelFormat ||
+            src_uv.pixelFormat != dst_uv.pixelFormat) {
+            CFRelease(dst_y_retained);
+            CFRelease(dst_uv_retained);
+            return -EINVAL;
+        }
+
+        // Explicitly retain source textures across asynchronous GPU completion so
+        // lifetime is identical under both MRC (-fno-objc-arc) and ARC.
+        void *src_y_retained = (void *)CFRetain(src_y_mtl_texture);
+        void *src_uv_retained = (void *)CFRetain(src_uv_mtl_texture);
+
+        const bool profile = s.profiling_enabled.load(std::memory_order_relaxed);
+        const uint64_t t0 = profile ? monotonic_uptime_ns() : 0u;
+
+        {
+            std::lock_guard<std::mutex> blit_lock(s.blit_mutex);
+            if (!s.initialized_atomic.load(std::memory_order_acquire)) {
+                CFRelease(src_y_retained);
+                CFRelease(src_uv_retained);
+                CFRelease(dst_y_retained);
+                CFRelease(dst_uv_retained);
+                return -ENOTSUP;
+            }
+
+            id<MTLCommandBuffer> cb = nil;
+            int enc_rc = encode_nv12_blit_locked(
+                s, src_y, src_uv, dst_y, dst_uv, width, height, is_10bit, swap_uv, &cb);
+            if (enc_rc != 0) {
+                CFRelease(src_y_retained);
+                CFRelease(src_uv_retained);
+                CFRelease(dst_y_retained);
+                CFRelease(dst_uv_retained);
+                return enc_rc;
+            }
+
+            {
+                std::lock_guard<std::mutex> ilock(s.inflight_blit_mutex);
+                s.inflight_async_blits++;
+            }
+
+            BridgeState *state_ptr = &s;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                const bool ok = (completed.status == MTLCommandBufferStatusCompleted);
+                if (profile) {
+                    const uint64_t dt = monotonic_uptime_ns() - t0;
+                    state_ptr->profile.nv12_gpu_blit_count.fetch_add(1u, std::memory_order_relaxed);
+                    state_ptr->profile.nv12_gpu_blit_total_ns.fetch_add(dt, std::memory_order_relaxed);
+                    atomic_update_max(state_ptr->profile.nv12_gpu_blit_max_ns, dt);
+                }
+                CFRelease(src_y_retained);
+                CFRelease(src_uv_retained);
+                CFRelease(dst_y_retained);
+                CFRelease(dst_uv_retained);
+                completion(user_data, ok ? 0 : -EIO);
+                {
+                    std::lock_guard<std::mutex> ilock(state_ptr->inflight_blit_mutex);
+                    if (state_ptr->inflight_async_blits > 0) {
+                        state_ptr->inflight_async_blits--;
+                    }
+                }
+                state_ptr->inflight_blit_cv.notify_all();
+            }];
+            [cb commit];
         }
         return 0;
     }

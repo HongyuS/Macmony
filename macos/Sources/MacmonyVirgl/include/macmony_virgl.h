@@ -273,6 +273,29 @@ int macmony_virgl_blit_mtl_textures_to_nv12_resources_ex(uint32_t y_res_id,
                                                          bool is_10bit,
                                                          bool swap_uv);
 
+// Completion callback for asynchronous GPU-to-GPU NV12/P010 blit.
+// Invoked on Metal's completion queue once the GPU finishes writing both Y and UV
+// planes into the destination MTLHeap resources (status == 0 on success, <0 on error).
+typedef void (*macmony_virgl_blit_completion_fn)(void *user_data, int status);
+
+// Asynchronous variant of macmony_virgl_blit_mtl_textures_to_nv12_resources_ex.
+// Encodes and commits the Metal blit (and optional NV21 UV-swap compute pass)
+// without blocking on [MTLCommandBuffer waitUntilCompleted]. Retains source and
+// destination Metal textures until GPU completion, then invokes completion(user_data, status).
+// Returns 0 if committed (completion WILL be invoked exactly once), or negative errno
+// if submission failed synchronously (completion will NOT be invoked).
+int macmony_virgl_blit_mtl_textures_to_nv12_resources_async(
+    uint32_t y_res_id,
+    uint32_t uv_res_id,
+    void *src_y_mtl_texture,
+    void *src_uv_mtl_texture,
+    uint32_t width,
+    uint32_t height,
+    bool is_10bit,
+    bool swap_uv,
+    macmony_virgl_blit_completion_fn completion,
+    void *user_data);
+
 #ifdef __cplusplus
 }
 #endif

@@ -189,15 +189,31 @@ fi
 
 # Rootfs / full guest boot mode.
 # Ensure device nodes are accessible to unprivileged guest services.
-for node in /dev/null /dev/zero /dev/urandom /dev/random /dev/ptmx /dev/vsock /dev/udmabuf /dev/dma_heap/system /dev/dri/* /dev/snd/*; do
+for node in /dev/null /dev/zero /dev/urandom /dev/random /dev/ptmx /dev/vsock /dev/udmabuf /dev/dma_heap/system /dev/dri/* /dev/snd/* /dev/bus/usb/*/*; do
     if [ -e "$node" ]; then
         chmod 0666 "$node" 2>/dev/null || true
     fi
 done
 
+# Prepare a low-weight cgroup v2 slice for background indexers/daemons so
+# interactive compositor and input threads stay responsive under load.
+NCPUS="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+    echo "+cpu +io" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+    mkdir -p /sys/fs/cgroup/bg-throttle 2>/dev/null || true
+    if [ -d /sys/fs/cgroup/bg-throttle ]; then
+        echo 10 > /sys/fs/cgroup/bg-throttle/cpu.weight 2>/dev/null || true
+        bg_quota=100000
+        if [ "$NCPUS" -ge 4 ]; then
+            bg_quota=200000
+        fi
+        echo "${bg_quota} 100000" > /sys/fs/cgroup/bg-throttle/cpu.max 2>/dev/null || true
+        echo "MACMONY_CGROUP_BG_READY weight=10 max=${bg_quota}/100000"
+    fi
+fi
+
 # Spread virtio and USB GICv3 IRQs round-robin across online vCPUs so GPU,
 # vsock, block, audio, and network interrupts do not contend on CPU 0.
-NCPUS="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
 if [ "$NCPUS" -gt 1 ] && [ -r /proc/interrupts ]; then
     cpu_idx=0
     for irq in $(awk '/virtio|xhci/ { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
@@ -291,7 +307,8 @@ if [ -n "$ROOT_DEV" ]; then
         exec /bin/poweroff -f
     fi
 
-    if mount -t ext4 -o rw,noatime,user_xattr "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
+    if mount -t ext4 -o rw,noatime,commit=60,user_xattr "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
+       mount -t ext4 -o rw,noatime,commit=60 "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
        mount -t ext4 -o rw,noatime "$ROOT_DEV" /mnt/rootfs 2>/dev/null || \
        mount -o rw "$ROOT_DEV" /mnt/rootfs; then
         ROOT_MOUNTED=1

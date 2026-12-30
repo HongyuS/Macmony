@@ -256,6 +256,36 @@ public struct TrackpadScrollFilter: Sendable {
     private var lastPreciseScrollNs: UInt64 = 0
 }
 
+/// Computes the host-to-guest VSync phase-lead schedule delay so the guest compositor wakes up
+/// `phaseLeadMs` before the next `CAMetalDisplayLink` frame rather than immediately after a
+/// missed deadline, reducing `presentDelayMs` while keeping steady-state cadence locked to host ProMotion.
+public enum VsyncPhaseScheduler {
+    public static let defaultPhaseLeadMs: Double = 5.0
+
+    public static func resolvedPhaseLeadMs(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Double {
+        if let raw = environment["MACMONY_VSYNC_LEAD_MS"], let parsed = Double(raw), parsed.isFinite {
+            return max(0.0, parsed)
+        }
+        return defaultPhaseLeadMs
+    }
+
+    /// Returns the delay in seconds after a `CAMetalDisplayLink` callback at which the guest
+    /// VSYNC pulse should fire so it arrives `phaseLeadMs` ahead of the next display-link wakeup.
+    /// Returns `0.0` (fire immediately) when `phaseLeadMs <= 0` or `phaseLeadMs` covers the full period.
+    public static func computeScheduleDelaySeconds(periodSeconds: Double, phaseLeadMs: Double) -> Double {
+        guard periodSeconds.isFinite, periodSeconds > 0.001,
+              phaseLeadMs.isFinite, phaseLeadMs > 0.0
+        else {
+            return 0.0
+        }
+        let leadSec = phaseLeadMs / 1000.0
+        let delay = periodSeconds - leadSec
+        return delay > 0.0005 ? delay : 0.0
+    }
+}
+
 /// Dedicated off-main-thread `CAMetalDisplayLink` renderer presenting zero-copy `MTLTexture`s
 /// (via a host-private 6-slot GPU snapshot ring with `MTLEvent` GPU-timeline sync that decouples
 /// presentation from KosmicKrisp's untracked `MTLHeap` swapchain without CPU stalls) or CPU
@@ -332,6 +362,24 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
     private var renderThread: Thread?
     private var renderRunLoop: CFRunLoop?
     private var displayLink: CAMetalDisplayLink?
+    private let vsyncLeadQueue = DispatchQueue(label: "org.macmony.display.vsync-lead", qos: .userInteractive)
+    private var vsyncLeadTimer: DispatchSourceTimer?
+    private var lastDisplayLinkCallbackSec: CFTimeInterval = 0
+    private var estimatedDisplayPeriodSec: Double = 1.0 / 120.0
+    private var _vsyncPhaseLeadMs: Double = VsyncPhaseScheduler.resolvedPhaseLeadMs()
+
+    var vsyncPhaseLeadMs: Double {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return _vsyncPhaseLeadMs
+        }
+        set {
+            let clamped = newValue.isFinite ? max(0.0, newValue) : 0.0
+            lock.lock()
+            _vsyncPhaseLeadMs = clamped
+            lock.unlock()
+        }
+    }
 
     var onVsyncTick: (@Sendable (UInt64) -> Void)?
     var onFrameSizeChanged: (@Sendable (Int, Int) -> Void)?
@@ -651,6 +699,7 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
         self.samplerState = sampler
         self.metalLayer = metalLayer
         self.targetRefreshHz = max(60, initialRefreshHz)
+        self.estimatedDisplayPeriodSec = 1.0 / Double(max(60, initialRefreshHz))
 
         super.init()
 
@@ -752,8 +801,11 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
         }
         isStopped = true
         let rl = renderRunLoop
+        let pendingTimer = vsyncLeadTimer
+        vsyncLeadTimer = nil
         lock.unlock()
 
+        pendingTimer?.cancel()
         if let rl {
             CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
                 CFRunLoopStop(rl)
@@ -766,7 +818,13 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
         lock.lock()
         let link = displayLink
         let rl = renderRunLoop
+        let pendingTimer = paused ? vsyncLeadTimer : nil
+        if paused {
+            vsyncLeadTimer = nil
+            lastDisplayLinkCallbackSec = 0
+        }
         lock.unlock()
+        pendingTimer?.cancel()
         guard let link, let rl else { return }
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
             link.isPaused = paused
@@ -1058,8 +1116,9 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
     // MARK: - CAMetalDisplayLinkDelegate (Runs on Dedicated Render Thread)
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        let nowSec = CACurrentMediaTime()
         let vsyncNs = UInt64(max(0.0, update.targetPresentationTimestamp) * 1_000_000_000.0)
-        onVsyncTick?(vsyncNs)
+        dispatchGuestVsyncWithPhaseLead(nowSec: nowSec, currentPresentationNs: vsyncNs)
 
         lock.lock()
         let shouldDraw = hasNewContent
@@ -1382,6 +1441,65 @@ private final class MetalDisplayRenderer: NSObject, CAMetalDisplayLinkDelegate, 
             }
         }
     }
+
+    private func dispatchGuestVsyncWithPhaseLead(nowSec: CFTimeInterval, currentPresentationNs: UInt64) {
+        lock.lock()
+        if lastDisplayLinkCallbackSec > 0 {
+            let dt = nowSec - lastDisplayLinkCallbackSec
+            if dt >= 0.004 && dt <= 0.025 {
+                let blended = estimatedDisplayPeriodSec * 0.8 + dt * 0.2
+                estimatedDisplayPeriodSec = min(max(blended, 1.0 / 125.0), 1.0 / 55.0)
+            }
+        }
+        lastDisplayLinkCallbackSec = nowSec
+        let periodSec = estimatedDisplayPeriodSec
+        let leadMs = _vsyncPhaseLeadMs
+        let cb = onVsyncTick
+        let stopped = isStopped
+        let prevTimer = vsyncLeadTimer
+        vsyncLeadTimer = nil
+        lock.unlock()
+
+        prevTimer?.cancel()
+        guard !stopped, let cb else { return }
+
+        let delaySec = VsyncPhaseScheduler.computeScheduleDelaySeconds(periodSeconds: periodSec, phaseLeadMs: leadMs)
+        if delaySec <= 0.0 {
+            cb(currentPresentationNs)
+            return
+        }
+
+        let nextVsyncNs = currentPresentationNs &+ UInt64((periodSec * 1_000_000_000.0).rounded())
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: vsyncLeadQueue)
+        timer.schedule(
+            deadline: .now() + .nanoseconds(Int((delaySec * 1_000_000_000.0).rounded())),
+            repeating: .never,
+            leeway: .microseconds(200)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillActive = !self.isStopped
+            if self.vsyncLeadTimer === timer {
+                self.vsyncLeadTimer = nil
+            }
+            self.lock.unlock()
+            timer.cancel()
+            if stillActive {
+                cb(nextVsyncNs)
+            }
+        }
+
+        lock.lock()
+        if !isStopped {
+            vsyncLeadTimer = timer
+            lock.unlock()
+            timer.resume()
+        } else {
+            lock.unlock()
+            timer.cancel()
+        }
+    }
 }
 
 /// Persists and clamps the Display window's outer macOS `NSWindow.frame` when the user enables
@@ -1525,6 +1643,12 @@ public final class DisplayMetalView: NSView {
     public var onDisplayLinkVsync: (@Sendable (UInt64) -> Void)? {
         get { renderer.onVsyncTick }
         set { renderer.onVsyncTick = newValue }
+    }
+
+    /// Guest VSync phase lead in milliseconds before the next `CAMetalDisplayLink` frame (default `5.0 ms`; `0` disables phase lead).
+    public var vsyncPhaseLeadMs: Double {
+        get { renderer.vsyncPhaseLeadMs }
+        set { renderer.vsyncPhaseLeadMs = newValue }
     }
 
     /// Called when the hosting `NSWindow` is about to close (e.g. user clicked the red close button).

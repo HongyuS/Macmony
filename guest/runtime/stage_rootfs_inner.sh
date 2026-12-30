@@ -59,6 +59,8 @@ backup_orig "chip_prod/etc/init/CameraDaemon.cfg"
 backup_orig "vendor/etc/audio/audio_policy_config.xml"
 backup_orig "system/etc/init/resource_schedule_service.cfg"
 backup_orig "sys_prod/etc/graphic/hgm_policy_config.xml"
+backup_orig "system/etc/storage_daemon/disk_config"
+backup_orig "system/etc/disk_manager/disk_config"
 
 # 2. Move hardware vendor/etc/init aside (Firmware.kt::adjust for kind=pc)
 if [ -d "$ROOT/vendor/etc/init" ] && [ ! -e "$ROOT/vendor/etc/init.hw" ]; then
@@ -79,7 +81,7 @@ ensure_link init system/bin/init
 ensure_link chipset vendor
 
 for d in data dev log mnt mnt/sandbox mnt/data storage config tmp updater eng_system eng_chipset module_update \
-         dev/msh dev/msh_shaders dev/unix/socket dev/memcg dev/cpuset dev/cpuctl dev/__parameters__ data/log; do
+         dev/block dev/msh dev/msh_shaders dev/unix/socket dev/memcg dev/cpuset dev/cpuctl dev/__parameters__ data/log; do
     mkdir -p "$ROOT/$d"
 done
 chmod 1777 "$ROOT/tmp" "$ROOT/dev/msh_shaders"
@@ -281,9 +283,9 @@ ln -sfn "../../$G1" "$ROOT/sys/class/gadget_usb/gadget0"
 G2="devices/virtual/dual_role_pd/port0"
 mkdir -p "$ROOT/dev/bus/usb/001" "$ROOT/sys/class/dual_role_pd" "$ROOT/sys/$G2"
 printf "ufp dfp" > "$ROOT/sys/$G2/supported_modes"
-printf "ufp" > "$ROOT/sys/$G2/mode"
-printf "device" > "$ROOT/sys/$G2/data_role"
-printf "sink" > "$ROOT/sys/$G2/power_role"
+printf "dfp" > "$ROOT/sys/$G2/mode"
+printf "host" > "$ROOT/sys/$G2/data_role"
+printf "source" > "$ROOT/sys/$G2/power_role"
 ln -sfn "../../$G2" "$ROOT/sys/class/dual_role_pd/port0"
 
 cp -f /repo/overlay/multimodalinput/*.json "$ROOT/system/etc/multimodalinput/"
@@ -304,6 +306,18 @@ if [ -f "$ORIG/sys_prod/etc/graphic/hgm_policy_config.xml" ]; then
         --input "$ORIG/sys_prod/etc/graphic/hgm_policy_config.xml" \
         --output "$ROOT/sys_prod/etc/graphic/hgm_policy_config.xml"
 fi
+
+# 5b. Register PCIe XHCI USB mass-storage sysPaths in storage_daemon & disk_manager
+#     (narrowed to */usb* so Virtio-BLK /dev/vda rootfs is never matched as removable storage).
+for dc in system/etc/storage_daemon/disk_config system/etc/disk_manager/disk_config; do
+    if [ -f "$ORIG/$dc" ]; then
+        cp -f "$ORIG/$dc" "$ROOT/$dc"
+        cat >> "$ROOT/$dc" <<'DISKCFG'
+sysPattern /devices/platform/40000000.pci/pci0000:00/*/usb* label disk flag 0
+sysPattern /devices/pci0000:00/*/usb* label disk flag 0
+DISKCFG
+    fi
+done
 
 # 6. Patch ld-musl-aarch64.so.1 -> patched binary + companion .stubs
 python3 /repo/guest/runtime/patch_musl.py patch-musl \
@@ -329,7 +343,7 @@ if [ -f /stage/drivers/bin/zink_egl_smoke ]; then
     cp -f /stage/drivers/bin/zink_egl_smoke "$ROOT/vendor/bin/zink_egl_smoke"
     chmod 0755 "$ROOT/vendor/bin/zink_egl_smoke"
 fi
-for bin in macmony_clipd macmony_pointerd audio_alsa_smoke net_smoke; do
+for bin in macmony_clipd macmony_pointerd macmony_sysd audio_alsa_smoke net_smoke; do
     if [ -f "/stage/drivers/bin/$bin" ]; then
         cp -f "/stage/drivers/bin/$bin" "$ROOT/vendor/bin/$bin"
         chmod 0755 "$ROOT/vendor/bin/$bin"
@@ -403,8 +417,10 @@ ls -lh "$MNT/msh" "$MNT/macmony-boot.sh" \
     "$ROOT/vendor/lib64/libaudio_primary_impl.z.so" \
     "$ROOT/vendor/lib64/passthrough/indirect/libOMX_Core.z.so" \
     "$ROOT/vendor/lib64/passthrough/libgralloc_priv.z.so" \
+    "$ROOT/vendor/lib64/vendorGnssAdapter.so" \
     "$ROOT/vendor/bin/macmony_clipd" \
     "$ROOT/vendor/bin/macmony_pointerd" \
+    "$ROOT/vendor/bin/macmony_sysd" \
     "$ROOT/vendor/bin/audio_alsa_smoke" \
     "$ROOT/vendor/bin/net_smoke"
 ls -lh "$ROOT/vendor/lib64/passthrough/libvulkan_lvp.so" \

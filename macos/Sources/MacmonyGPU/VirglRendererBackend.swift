@@ -477,6 +477,42 @@ public final class VirglRendererBackend: VirtioGPURendererBackend, @unchecked Se
         ) == 0
     }
 
+    public func blitNV12MetalTexturesAsync(
+        yResourceID: UInt32,
+        uvResourceID: UInt32,
+        srcYTexture: UnsafeMutableRawPointer,
+        srcUVTexture: UnsafeMutableRawPointer,
+        width: UInt32,
+        height: UInt32,
+        is10Bit: Bool,
+        swapUV: Bool = false,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) -> Bool {
+        let box = VirglBlitCompletionBox(completion)
+        let unmanaged = Unmanaged.passRetained(box)
+        let rc = macmony_virgl_blit_mtl_textures_to_nv12_resources_async(
+            yResourceID,
+            uvResourceID,
+            srcYTexture,
+            srcUVTexture,
+            width,
+            height,
+            is10Bit,
+            swapUV,
+            { userData, status in
+                guard let userData else { return }
+                let b = Unmanaged<VirglBlitCompletionBox>.fromOpaque(userData).takeRetainedValue()
+                b.fn(status == 0)
+            },
+            unmanaged.toOpaque()
+        )
+        if rc != 0 {
+            unmanaged.release()
+            return false
+        }
+        return true
+    }
+
     private static func discoverBundledVirglLibrary() -> String? {
         if let envPath = ProcessInfo.processInfo.environment["MACMONY_VIRGL_LIB"],
            !envPath.isEmpty,
@@ -523,4 +559,11 @@ public final class VirglRendererBackend: VirtioGPURendererBackend, @unchecked Se
 private final class VirglCallbackBox: @unchecked Sendable {
     var onFence: (@Sendable (UInt64) -> Void)?
     var onContextFence: (@Sendable (UInt32, UInt8, UInt64) -> Void)?
+}
+
+private final class VirglBlitCompletionBox: @unchecked Sendable {
+    let fn: @Sendable (Bool) -> Void
+    init(_ fn: @escaping @Sendable (Bool) -> Void) {
+        self.fn = fn
+    }
 }

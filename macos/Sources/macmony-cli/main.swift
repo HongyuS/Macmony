@@ -16,6 +16,8 @@ enum HeadlessInputAction: Sendable {
     case scroll(dx: Int32, dy: Int32, delaySec: Double)
     case text(utf8: String, delaySec: Double)
     case netToggle(connected: Bool, delaySec: Double)
+    case attachUSBDisk(path: String, readOnly: Bool, delaySec: Double)
+    case detachUSBDisk(delaySec: Double)
     case wait(seconds: Double)
     case capture(path: String, delaySec: Double)
 
@@ -30,6 +32,8 @@ enum HeadlessInputAction: Sendable {
         case .scroll(let dx, let dy, let d): return "scroll:\(dx),\(dy)@\(d)"
         case .text(let s, let d): return "text:\(s.count)chars@\(d)"
         case .netToggle(let on, let d): return "net:\(on ? "on" : "off")@\(d)"
+        case .attachUSBDisk(let p, let ro, let d): return "attach_usb:\(p)\(ro ? ":ro" : "")@\(d)"
+        case .detachUSBDisk(let d): return "detach_usb@\(d)"
         case .wait(let s): return "wait:\(s)"
         case .capture(let p, let d): return "capture:\(p)@\(d)"
         }
@@ -58,6 +62,7 @@ struct CLIConfig {
     var clipboardPort: UInt32 = ClipboardWireProtocol.resolvedVsockPort()
     var videoPort: UInt32 = 5003
     var sideloadPort: UInt32 = SideloadWire.defaultPort
+    var sysdPort: UInt32 = SystemSyncWireProtocol.resolvedVsockPort()
     var width: UInt32 = 1280
     var height: UInt32 = 800
     var refreshHz: UInt32 = 60
@@ -89,9 +94,12 @@ struct CLIConfig {
     var attachDisconnectedNetworkDevice: Bool = false
     var macAddress: String = MacmonyVMOptions.defaultMACAddress
     var enableAudio: Bool = true
+    var enableMicrophone: Bool = false
     var enableClipboard: Bool = true
     var enableVideoToolbox: Bool = true
     var enableSideload: Bool = true
+    var enableSystemSync: Bool = true
+    var vsyncLeadMs: Double = VsyncPhaseScheduler.resolvedPhaseLeadMs()
     var enableEDR: Bool = true
     var edrHeadroomOverride: Float? = nil
     var profileFrames: Bool = ProcessInfo.processInfo.environment["MACMONY_FRAME_PROFILE"] == "1"
@@ -119,6 +127,7 @@ func printUsage() {
       --clipboard-port <port>       AF_VSOCK clipboard port (default: $MACMONY_CLIP_VSOCK_PORT or 5002)
       --video-port <port>           AF_VSOCK video decode port (default: 5003)
       --sideload-port <port>        AF_VSOCK sideload RPC port (default: 5004)
+      --sysd-port <port>            AF_VSOCK system sync port (default: $MACMONY_SYS_VSOCK_PORT or 5005)
       --width <px>                  Virtual display width (default: 1280)
       --height <px>                 Virtual display height (default: 800)
       --hz <rate>                   Virtual display refresh rate, e.g. 60 or 120 (default: 60)
@@ -149,11 +158,16 @@ func printUsage() {
       --virtio-gpu-scanout          Present/capture Virtio-GPU KMS scanout frames instead of AF_VSOCK frames
       --network <nat|unplugged|none> Guest networking mode: nat (default), unplugged (NIC without link), or none (omit NIC)
       --network-toggle <on|off>[@s] Hot-plug or unplug NAT link live after settle (repeatable)
+      --attach-usb-disk <img[:ro]>[@s] Hot-plug a raw disk image as a USB Mass Storage device after settle (repeatable)
+      --detach-usb-disk[@s]         Hot-unplug the most recently attached USB Mass Storage device (repeatable)
       --mac-address <addr>          Virtio-NET MAC address (default: 52:54:00:4d:43:01)
       --no-audio                    Disable Virtio-SND CoreAudio device
+      --enable-mic                  Enable Virtio-SND CoreAudio microphone input stream
       --no-clipboard                Disable AF_VSOCK clipboard/IME service (port 5002)
       --no-video                    Disable AF_VSOCK VideoToolbox hardware decode service (port 5003)
       --no-sideload                 Disable VirtioFS sideload share and AF_VSOCK sideload service (port 5004)
+      --no-system-sync              Disable AF_VSOCK host system sync service (port 5005)
+      --vsync-lead-ms <ms>          Guest VSync phase lead before CAMetalDisplayLink in ms (default: 5.0; 0 disables)
       --profile-frames              Record P50/P95/P99 frame-interval & drop metrics in JSON (or $MACMONY_FRAME_PROFILE=1)
       --quiet-serial                Do not echo guest serial output to stdout
       -h, --help                    Show this help
@@ -191,6 +205,22 @@ func parseResizeSpec(_ spec: String) -> ResizeSpec {
     }
     let delay = atParts.count == 2 ? (Double(atParts[1]) ?? 0.0) : 0.0
     return ResizeSpec(width: w, height: h, delaySec: max(0.0, delay))
+}
+
+func parseAttachUSBDiskSpec(_ spec: String) -> HeadlessInputAction {
+    let atParts = spec.split(separator: "@", maxSplits: 1).map(String.init)
+    var pathPart = atParts[0]
+    var readOnly = false
+    if pathPart.hasSuffix(":ro") {
+        readOnly = true
+        pathPart = String(pathPart.dropLast(3))
+    }
+    guard !pathPart.isEmpty else {
+        fputs("Invalid --attach-usb-disk '\(spec)': expected <path[:ro]>[@<delay_s>]\n", stderr)
+        exit(2)
+    }
+    let delay = atParts.count == 2 ? max(0.0, Double(atParts[1]) ?? 0.0) : 0.0
+    return .attachUSBDisk(path: pathPart, readOnly: readOnly, delaySec: delay)
 }
 
 func parseInputAction(_ spec: String) -> HeadlessInputAction {
@@ -279,6 +309,14 @@ func parseInputAction(_ spec: String) -> HeadlessInputAction {
         let delay = atParts.count == 2 ? (Double(atParts[1]) ?? 0.0) : 0.0
         return .capture(path: atParts[0], delaySec: max(0.0, delay))
     }
+    if spec.hasPrefix("attach_usb:") {
+        return parseAttachUSBDiskSpec(String(spec.dropFirst("attach_usb:".count)))
+    }
+    if spec == "detach_usb" || spec.hasPrefix("detach_usb@") {
+        let atParts = spec.split(separator: "@", maxSplits: 1).map(String.init)
+        let delay = atParts.count == 2 ? max(0.0, Double(atParts[1]) ?? 0.0) : 0.0
+        return .detachUSBDisk(delaySec: delay)
+    }
     fputs("Unknown --input-action '\(spec)'\n", stderr)
     exit(2)
 }
@@ -358,6 +396,15 @@ func loadInputScript(_ path: String) -> [HeadlessInputAction] {
             case "wait", "sleep":
                 let sec = (obj["seconds"] as? NSNumber)?.doubleValue ?? delay
                 actions.append(.wait(seconds: max(0.0, sec)))
+            case "attach_usb", "attach_usb_disk":
+                guard let imgPath = obj["path"] as? String, !imgPath.isEmpty else {
+                    fputs("Invalid attach_usb entry in --input-script \(path)\n", stderr)
+                    exit(2)
+                }
+                let ro = (obj["readOnly"] as? Bool) ?? (obj["read_only"] as? Bool) ?? false
+                actions.append(.attachUSBDisk(path: imgPath, readOnly: ro, delaySec: max(0.0, delay)))
+            case "detach_usb", "detach_usb_disk":
+                actions.append(.detachUSBDisk(delaySec: max(0.0, delay)))
             default:
                 fputs("Unknown action type '\(kind)' in --input-script \(path)\n", stderr)
                 exit(2)
@@ -414,6 +461,9 @@ func parseArgs() -> CLIConfig {
         case "--sideload-port":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --sideload-port\n", stderr); exit(2) }
             cfg.sideloadPort = v
+        case "--sysd-port":
+            guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --sysd-port\n", stderr); exit(2) }
+            cfg.sysdPort = v
         case "--width":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --width\n", stderr); exit(2) }
             cfg.width = v
@@ -493,16 +543,41 @@ func parseArgs() -> CLIConfig {
                 fputs("Invalid --network-toggle '\(raw)': expected on|off[@delay_s]\n", stderr)
                 exit(2)
             }
+        case "--attach-usb-disk":
+            cfg.inputActions.append(parseAttachUSBDiskSpec(nextValue(arg)))
+        case "--detach-usb-disk":
+            var delay: Double = 0.0
+            if i + 1 < args.count, !args[i + 1].hasPrefix("-") {
+                let candidate = args[i + 1].hasPrefix("@") ? String(args[i + 1].dropFirst()) : args[i + 1]
+                if let parsed = Double(candidate), parsed >= 0.0 {
+                    delay = parsed
+                    i += 1
+                }
+            }
+            cfg.inputActions.append(.detachUSBDisk(delaySec: delay))
+        case let s where s.hasPrefix("--detach-usb-disk@"):
+            let delay = max(0.0, Double(s.dropFirst("--detach-usb-disk@".count)) ?? 0.0)
+            cfg.inputActions.append(.detachUSBDisk(delaySec: delay))
         case "--mac-address":
             cfg.macAddress = nextValue(arg)
         case "--no-audio":
             cfg.enableAudio = false
+        case "--enable-mic":
+            cfg.enableMicrophone = true
         case "--no-clipboard":
             cfg.enableClipboard = false
         case "--no-video":
             cfg.enableVideoToolbox = false
         case "--no-sideload":
             cfg.enableSideload = false
+        case "--no-system-sync":
+            cfg.enableSystemSync = false
+        case "--vsync-lead-ms":
+            guard let v = Double(nextValue(arg)), v.isFinite, v >= 0.0, v <= 20.0 else {
+                fputs("Invalid --vsync-lead-ms (expected 0.0..20.0)\n", stderr)
+                exit(2)
+            }
+            cfg.vsyncLeadMs = v
         case "--no-edr":
             cfg.enableEDR = false
         case "--edr-headroom":
@@ -573,6 +648,9 @@ final class HeadlessCaptureState: @unchecked Sendable {
     private(set) var afterInputFrameStats: DisplayFrameStats?
     private(set) var afterInputFrameSeq: UInt64 = 0
     private(set) var inputActionsExecuted: Int = 0
+    private(set) var usbDiskAttachCount: Int = 0
+    private(set) var usbDiskDetachCount: Int = 0
+    private var attachedUSBMassStorageDevices: [VZUSBMassStorageDevice] = []
     private(set) var resizeObservedDims: (UInt32, UInt32)?
     private(set) var clipboardH2GOk: Bool = false
     private(set) var clipboardG2HOk: Bool = false
@@ -1043,6 +1121,48 @@ final class HeadlessCaptureState: @unchecked Sendable {
                     let cy = curSnap.state?.y ?? -1
                     print("INLINE_FRAME_CAPTURED path=\(outPath) cursor=(\(cx),\(cy)) ok=\(ok ? "true" : "false")")
                     fflush(stdout)
+
+                case .attachUSBDisk(let imgPath, let readOnly, let delay):
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    if let vm = self.vm {
+                        do {
+                            let dev = try vm.attachUSBMassStorage(
+                                imageURL: URL(fileURLWithPath: imgPath),
+                                readOnly: readOnly
+                            )
+                            self.lock.lock()
+                            self.attachedUSBMassStorageDevices.append(dev)
+                            self.usbDiskAttachCount += 1
+                            self.inputActionsExecuted += 1
+                            self.lock.unlock()
+                            print("USB_DISK_ATTACHED path=\(imgPath) read_only=\(readOnly ? "true" : "false")")
+                        } catch {
+                            print("USB_DISK_ATTACH_FAILED path=\(imgPath) error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    }
+
+                case .detachUSBDisk(let delay):
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    self.lock.lock()
+                    let dev = self.attachedUSBMassStorageDevices.popLast()
+                    self.lock.unlock()
+                    if let vm = self.vm, let dev {
+                        do {
+                            try vm.detachUSBMassStorage(dev)
+                            self.lock.lock()
+                            self.usbDiskDetachCount += 1
+                            self.inputActionsExecuted += 1
+                            self.lock.unlock()
+                            print("USB_DISK_DETACHED")
+                        } catch {
+                            print("USB_DISK_DETACH_FAILED error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    } else {
+                        print("USB_DISK_DETACH_FAILED error=no_attached_usb_disk")
+                        fflush(stdout)
+                    }
                 }
             }
 
@@ -1675,6 +1795,20 @@ func runHeadless(
             print("SIDELOAD_READY version=\(info.protocolVersion) trust_applied=\(info.trustApplied ? "true" : "false")")
             fflush(stdout)
         }
+        let sysMonitorHub: HostSystemMonitorHub? = {
+            guard cfg.enableSystemSync else { return nil }
+            let hub = HostSystemMonitorHub(
+                policy: HostSystemSyncPolicy(syncBattery: true, syncNetwork: true, syncTimezoneAndAppearance: true, syncLocation: false),
+                useCoreLocation: false
+            )
+            vm.onSystemSyncClientConnected = { port in
+                print("SYSD_CONNECTED port=\(port)")
+                fflush(stdout)
+            }
+            hub.attach(to: vm, vmNetworkAllowed: vmOptions.enableNATNetwork)
+            return hub
+        }()
+        defer { sysMonitorHub?.stop() }
         let frameDumper: FrameSequenceDumper? = try cfg.dumpFramesDir.map {
             try FrameSequenceDumper(directoryPath: $0, startSec: cfg.dumpFramesStartSec, maxFrames: cfg.dumpFramesMax)
         }
@@ -1822,9 +1956,13 @@ func runHeadless(
             "vmError": vmError,
             "networkEnabled": vmOptions.enableNATNetwork,
             "audioEnabled": vmOptions.enableAudio,
+            "microphoneEnabled": vmOptions.enableMicrophone,
             "clipboardEnabled": vmOptions.enableClipboard,
             "videoToolboxEnabled": vmOptions.enableVideoToolbox,
             "sideloadEnabled": vmOptions.enableSideload,
+            "systemSyncEnabled": vmOptions.enableSystemSync,
+            "sysdConnectCount": stats.sysdConnectCount,
+            "sysdMessagesSent": stats.sysdMessagesSent,
             "displayDPI": geometry.dpi,
             "framesReceived": state.framesReceived,
             "zeroCopyFramesReceived": state.zeroCopyFramesReceived,
@@ -1849,6 +1987,8 @@ func runHeadless(
             "afterInputFrameUniqueColors": afterStats?.uniqueColors ?? 0,
             "afterInputFrameSeq": state.afterInputFrameSeq,
             "inputActionsExecuted": state.inputActionsExecuted,
+            "usbDiskAttachCount": state.usbDiskAttachCount,
+            "usbDiskDetachCount": state.usbDiskDetachCount,
             "inputConnectCount": stats.inputConnectCount,
             "inputPacketsSent": stats.inputPacketsSent,
             "clipboardConnectCount": stats.clipboardConnectCount,
@@ -2073,6 +2213,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             virglBackend?.setProfilingEnabled(true)
         }
         windowController.metalView.enableEDR = cfg.enableEDR
+        windowController.metalView.vsyncPhaseLeadMs = cfg.vsyncLeadMs
         let initialCaps = DisplayCapabilities.capture(
             from: windowController.window?.screen ?? NSScreen.main,
             enableEDR: cfg.enableEDR,
@@ -2236,6 +2377,15 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             vm?.sendClipboardText(text)
         }
         pasteboardSync.start()
+        let sysMonitorHub: HostSystemMonitorHub? = {
+            guard cfg.enableSystemSync else { return nil }
+            let hub = HostSystemMonitorHub(
+                policy: HostSystemSyncPolicy(syncBattery: true, syncNetwork: true, syncTimezoneAndAppearance: true, syncLocation: false),
+                useCoreLocation: false
+            )
+            hub.attach(to: vm, vmNetworkAllowed: vmOptions.enableNATNetwork)
+            return hub
+        }()
         vm.onGuestClipboardText = { text in
             Task { @MainActor in
                 pasteboardSync.applyGuestText(text)
@@ -2252,6 +2402,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     pasteboardSync.stop()
+                    sysMonitorHub?.stop()
                     NSApplication.shared.terminate(nil)
                 }
             }
@@ -2259,6 +2410,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
 
         windowController.onWindowWillClose = {
             pasteboardSync.stop()
+            sysMonitorHub?.stop()
             DispatchQueue.global(qos: .userInitiated).async {
                 vm.stopGracefully(graceSeconds: 3.0)
                 DispatchQueue.main.async {
@@ -2271,6 +2423,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             let actions = cfg.inputActions
             let settleDelay = max(14.0, cfg.settleSeconds)
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + settleDelay) { [weak vm] in
+                var attachedUSBDisks: [VZUSBMassStorageDevice] = []
                 for action in actions {
                     guard let vm else { break }
                     switch action {
@@ -2301,12 +2454,39 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
                     case .netToggle(let connected, let delay):
                         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                         _ = vm.setNetworkConnected(connected)
+                        sysMonitorHub?.setVMNetworkAllowed(connected)
                     case .wait(let sec):
                         if sec > 0 { Thread.sleep(forTimeInterval: sec) }
                     case .capture(let outPath, let delay):
                         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                         let res = counters.captureComposited(vm: vm, to: outPath)
                         print("INLINE_FRAME_CAPTURED path=\(outPath) cursor=(\(res.cx),\(res.cy)) ok=\(res.ok ? "true" : "false")")
+                        fflush(stdout)
+                    case .attachUSBDisk(let imgPath, let readOnly, let delay):
+                        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                        do {
+                            let dev = try vm.attachUSBMassStorage(
+                                imageURL: URL(fileURLWithPath: imgPath),
+                                readOnly: readOnly
+                            )
+                            attachedUSBDisks.append(dev)
+                            print("USB_DISK_ATTACHED path=\(imgPath) read_only=\(readOnly ? "true" : "false")")
+                        } catch {
+                            print("USB_DISK_ATTACH_FAILED path=\(imgPath) error=\(error.localizedDescription)")
+                        }
+                        fflush(stdout)
+                    case .detachUSBDisk(let delay):
+                        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                        if let dev = attachedUSBDisks.popLast() {
+                            do {
+                                try vm.detachUSBMassStorage(dev)
+                                print("USB_DISK_DETACHED")
+                            } catch {
+                                print("USB_DISK_DETACH_FAILED error=\(error.localizedDescription)")
+                            }
+                        } else {
+                            print("USB_DISK_DETACH_FAILED error=no_attached_usb_disk")
+                        }
                         fflush(stdout)
                     }
                 }
@@ -2325,6 +2505,9 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
                     let fp = windowedProfiler.snapshot()
                     var profDict = fp.toDictionary()
                     profDict["windowedDisplayLink"] = true
+                    profDict["vsyncLeadMs"] = cfg.vsyncLeadMs
+                    profDict["sysdConnectCount"] = tStats.sysdConnectCount
+                    profDict["sysdMessagesSent"] = tStats.sysdMessagesSent
                     profDict["displayLinkVsyncTicks"] = vsyncs
                     profDict["zeroCopySubmits"] = zc
                     profDict["cpuSubmits"] = cpu
@@ -2470,16 +2653,19 @@ let vmOptions = MacmonyVMOptions(
     macAddress: effectiveMAC,
     machineIdentifierData: restoredMachineID,
     enableAudio: cfg.enableAudio,
+    enableMicrophone: cfg.enableMicrophone,
     enableClipboard: cfg.enableClipboard,
     enableVideoToolbox: cfg.enableVideoToolbox,
     enableSideload: cfg.enableSideload,
+    enableSystemSync: cfg.enableSystemSync,
     enableCustomVirtioGPU: cfg.enableCustomVirtioGPU,
     customVirtioGPUSharedMemoryBytes: cfg.shmSizeMB * 1024 * 1024,
     displayVsockPort: cfg.displayPort,
     inputVsockPort: cfg.inputPort,
     clipboardVsockPort: cfg.clipboardPort,
     videoVsockPort: cfg.videoPort,
-    sideloadVsockPort: cfg.sideloadPort
+    sideloadVsockPort: cfg.sideloadPort,
+    systemSyncVsockPort: cfg.sysdPort
 )
 
 let geometry = DisplayGeometry(

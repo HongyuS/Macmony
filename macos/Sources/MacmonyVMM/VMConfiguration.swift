@@ -72,9 +72,12 @@ public struct MacmonyVMOptions: Sendable, Equatable {
     public var macAddress: String
     public var machineIdentifierData: Data?
     public var enableAudio: Bool
+    public var enableMicrophone: Bool
     public var enableClipboard: Bool
     public var enableVideoToolbox: Bool
     public var enableSideload: Bool
+    public var enableSystemSync: Bool
+    public var enableUSBController: Bool
     public var enableInputDevices: Bool
     public var enableCustomVirtioGPU: Bool
     public var customVirtioGPUSharedMemoryBytes: UInt64
@@ -83,6 +86,7 @@ public struct MacmonyVMOptions: Sendable, Equatable {
     public var clipboardVsockPort: UInt32
     public var videoVsockPort: UInt32
     public var sideloadVsockPort: UInt32
+    public var systemSyncVsockPort: UInt32
 
     public init(
         kernelURL: URL,
@@ -98,9 +102,12 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         macAddress: String = MacmonyVMOptions.defaultMACAddress,
         machineIdentifierData: Data? = nil,
         enableAudio: Bool = true,
+        enableMicrophone: Bool = false,
         enableClipboard: Bool = true,
         enableVideoToolbox: Bool = true,
         enableSideload: Bool = true,
+        enableSystemSync: Bool = true,
+        enableUSBController: Bool = true,
         enableInputDevices: Bool = true,
         enableCustomVirtioGPU: Bool = false,
         customVirtioGPUSharedMemoryBytes: UInt64 = VirtioGPUWire.defaultSharedMemoryBytes,
@@ -108,7 +115,8 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         inputVsockPort: UInt32 = InputWireProtocol.defaultVsockPort,
         clipboardVsockPort: UInt32 = ClipboardWireProtocol.defaultVsockPort,
         videoVsockPort: UInt32 = 5003,
-        sideloadVsockPort: UInt32 = 5004
+        sideloadVsockPort: UInt32 = 5004,
+        systemSyncVsockPort: UInt32 = SystemSyncWireProtocol.defaultVsockPort
     ) {
         self.kernelURL = kernelURL
         self.initrdURL = initrdURL
@@ -123,9 +131,12 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         self.macAddress = macAddress
         self.machineIdentifierData = machineIdentifierData
         self.enableAudio = enableAudio
+        self.enableMicrophone = enableMicrophone
         self.enableClipboard = enableClipboard
         self.enableVideoToolbox = enableVideoToolbox
         self.enableSideload = enableSideload
+        self.enableSystemSync = enableSystemSync
+        self.enableUSBController = enableUSBController
         self.enableInputDevices = enableInputDevices
         self.enableCustomVirtioGPU = enableCustomVirtioGPU
         self.customVirtioGPUSharedMemoryBytes = customVirtioGPUSharedMemoryBytes
@@ -134,6 +145,7 @@ public struct MacmonyVMOptions: Sendable, Equatable {
         self.clipboardVsockPort = clipboardVsockPort
         self.videoVsockPort = videoVsockPort
         self.sideloadVsockPort = sideloadVsockPort
+        self.systemSyncVsockPort = systemSyncVsockPort
     }
 }
 
@@ -287,14 +299,20 @@ public enum MacmonyVMConfigurationBuilder {
             config.directorySharingDevices = fsDevices
         }
 
-        // Virtio-BLK storage devices
+        // Virtio-BLK storage devices (.cached + .fsync eliminates F_FULLFSYNC NVMe flush stalls
+        // while preserving POSIX fsync() and guest ext4 journal barrier=1 durability).
         if !options.blockDevices.isEmpty {
             var storageDevices: [VZStorageDeviceConfiguration] = []
             for disk in options.blockDevices {
                 guard FileManager.default.fileExists(atPath: disk.imageURL.path) else {
                     throw MacmonyVMMError.missingFile(kind: "Disk image", path: disk.imageURL.path)
                 }
-                let attachment = try VZDiskImageStorageDeviceAttachment(url: disk.imageURL, readOnly: disk.readOnly)
+                let attachment = try VZDiskImageStorageDeviceAttachment(
+                    url: disk.imageURL,
+                    readOnly: disk.readOnly,
+                    cachingMode: .cached,
+                    synchronizationMode: .fsync
+                )
                 storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: attachment))
             }
             config.storageDevices = storageDevices
@@ -317,13 +335,27 @@ public enum MacmonyVMConfigurationBuilder {
             config.networkDevices = [net]
         }
 
-        // Virtio-snd (CoreAudio output)
-        if options.enableAudio {
+        // Virtio-snd (CoreAudio output + optional opt-in microphone input)
+        if options.enableAudio || options.enableMicrophone {
             let snd = VZVirtioSoundDeviceConfiguration()
-            let outputStream = VZVirtioSoundDeviceOutputStreamConfiguration()
-            outputStream.sink = VZHostAudioOutputStreamSink()
-            snd.streams = [outputStream]
+            var streams: [VZVirtioSoundDeviceStreamConfiguration] = []
+            if options.enableAudio {
+                let outputStream = VZVirtioSoundDeviceOutputStreamConfiguration()
+                outputStream.sink = VZHostAudioOutputStreamSink()
+                streams.append(outputStream)
+            }
+            if options.enableMicrophone {
+                let inputStream = VZVirtioSoundDeviceInputStreamConfiguration()
+                inputStream.source = VZHostAudioInputStreamSource()
+                streams.append(inputStream)
+            }
+            snd.streams = streams
             config.audioDevices = [snd]
+        }
+
+        // XHCI USB controller for macOS 27 native USB passthrough
+        if options.enableUSBController {
+            config.usbControllers = [VZXHCIControllerConfiguration()]
         }
 
         // USB keyboard + absolute screen-coordinate pointer

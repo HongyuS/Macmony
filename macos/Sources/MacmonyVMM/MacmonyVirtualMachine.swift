@@ -31,13 +31,15 @@ public struct DisplayTransportStats: Sendable, Equatable {
     public var clipboardHostToGuestCount: Int = 0
     public var clipboardGuestToHostCount: Int = 0
     public var sideloadConnectCount: Int = 0
+    public var sysdConnectCount: Int = 0
+    public var sysdMessagesSent: Int = 0
 
     public init() {}
 }
 
-/// Manages a macOS 27 `VZVirtualMachine` instance, serial console capture, AF_VSOCK display/input/clipboard
-/// listeners, pause/resume/save/restore lifecycle, and optional `VirtioGPUDeviceHost` hardware acceleration.
-public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+/// Manages a macOS 27 `VZVirtualMachine` instance, serial console capture, AF_VSOCK display/input/clipboard/sysd
+/// listeners, pause/resume/save/restore lifecycle, USB passthrough, and optional `VirtioGPUDeviceHost`.
+public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate, VZUSBController.Delegate, @unchecked Sendable {
     public let options: MacmonyVMOptions
     public private(set) var displayGeometry: DisplayGeometry
     public let customVirtioGPUBridge: CustomVirtioGPUHostBridge?
@@ -57,6 +59,8 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     private let clipboardSocketListener = VZVirtioSocketListener()
     private let videoSocketListener = VZVirtioSocketListener()
     private let sideloadSocketListener = VZVirtioSocketListener()
+    private let sysdSocketListener = VZVirtioSocketListener()
+    private let sysdTxQueue = DispatchQueue(label: "org.macmony.vmm.sysd.tx", qos: .utility)
     private var customSocketListeners: [UInt32: VZVirtioSocketListener] = [:]
 
     private let lock = NSLock()
@@ -65,6 +69,7 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     private var activeInputSessions: [ObjectIdentifier: InputSession] = [:]
     private var activeClipboardSessions: [ObjectIdentifier: ClipboardSession] = [:]
     private var activeSideloadSessions: [ObjectIdentifier: SideloadSession] = [:]
+    private var activeSystemSyncSessions: [ObjectIdentifier: SystemSyncSession] = [:]
     private var latestSideloadSession: SideloadSession?
     private var transportStats = DisplayTransportStats()
     private var stopReason: VMStopReason?
@@ -86,6 +91,11 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     public var onSideloadClientConnected: (@Sendable (UInt32) -> Void)?
     public var onSideloadClientReady: (@Sendable (SideloadDaemonInfo) -> Void)?
     public var onSideloadClientDisconnected: (@Sendable (Error?) -> Void)?
+    public var onSystemSyncClientConnected: (@Sendable (UInt32) -> Void)?
+    public var onSystemSyncHello: (@Sendable (Int) -> Void)?
+    public var onSystemSyncLocationRequest: (@Sendable (Bool) -> Void)?
+    public var onSystemSyncClientDisconnected: (@Sendable (Error?) -> Void)?
+    public var onUSBPassthroughDeviceDisconnected: (@Sendable (VZUSBPassthroughDevice) -> Void)?
     public var onFrame: (@Sendable (DisplayFrame) -> Void)?
     public var onResourceFrame: (@Sendable (UInt64, DisplayResourceFrameHeader) -> Void)?
     /// Optional async zero-copy resource frame handler allowing non-blocking GPU snapshot blits
@@ -240,15 +250,33 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                     swapUV: swapUV
                 )
             }
+            self.videoService.directYUVBlitAsyncHandler = { [weak backend] yResID, uvResID, srcY, srcUV, width, height, is10Bit, swapUV, completion in
+                guard let backend else { return false }
+                return backend.blitNV12MetalTexturesAsync(
+                    yResourceID: yResID,
+                    uvResourceID: uvResID,
+                    srcYTexture: srcY,
+                    srcUVTexture: srcUV,
+                    width: width,
+                    height: height,
+                    is10Bit: is10Bit,
+                    swapUV: swapUV,
+                    completion: completion
+                )
+            }
         }
 
         vmQueue.sync {
             self.vm.delegate = self
+            for usbController in self.vm.usbControllers {
+                usbController.delegate = self
+            }
             self.displaySocketListener.delegate = self
             self.inputSocketListener.delegate = self
             self.clipboardSocketListener.delegate = self
             self.videoSocketListener.delegate = self.videoService
             self.sideloadSocketListener.delegate = self
+            self.sysdSocketListener.delegate = self
             if let socketDevice = self.vm.socketDevices.first as? VZVirtioSocketDevice {
                 socketDevice.setSocketListener(self.displaySocketListener, forPort: options.displayVsockPort)
                 if options.inputVsockPort != options.displayVsockPort {
@@ -274,6 +302,15 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
                     && options.sideloadVsockPort != options.videoVsockPort
                 {
                     socketDevice.setSocketListener(self.sideloadSocketListener, forPort: options.sideloadVsockPort)
+                }
+                if options.enableSystemSync
+                    && options.systemSyncVsockPort != options.displayVsockPort
+                    && options.systemSyncVsockPort != options.inputVsockPort
+                    && options.systemSyncVsockPort != options.clipboardVsockPort
+                    && options.systemSyncVsockPort != options.videoVsockPort
+                    && options.systemSyncVsockPort != options.sideloadVsockPort
+                {
+                    socketDevice.setSocketListener(self.sysdSocketListener, forPort: options.systemSyncVsockPort)
                 }
             }
         }
@@ -331,6 +368,163 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
     public var hasConnectedClipboardClient: Bool {
         lock.lock(); defer { lock.unlock() }
         return !activeClipboardSessions.isEmpty
+    }
+
+    /// Returns `true` when at least one guest `macmony_sysd` daemon is connected on port 5005.
+    public var hasConnectedSystemSyncClient: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !activeSystemSyncSessions.isEmpty
+    }
+
+    /// Sends a `SystemSyncMessage` synchronously to all connected guest `macmony_sysd` sessions.
+    @discardableResult
+    public func sendSystemSyncMessage(_ message: SystemSyncMessage) -> Bool {
+        lock.lock()
+        let sessions = Array(activeSystemSyncSessions.values)
+        lock.unlock()
+        guard !sessions.isEmpty else { return false }
+
+        var delivered = false
+        for session in sessions {
+            do {
+                try session.send(message)
+                delivered = true
+            } catch {
+                session.stop()
+            }
+        }
+        if delivered {
+            lock.lock()
+            transportStats.sysdMessagesSent += 1
+            lock.unlock()
+        }
+        return delivered
+    }
+
+    /// Asynchronously dispatches a `SystemSyncMessage` on the dedicated `sysdTxQueue` so callers
+    /// on `@MainActor` or monitor callbacks never block on socket writes.
+    public func sendSystemSyncMessageAsync(_ message: SystemSyncMessage) {
+        sysdTxQueue.async { [weak self] in
+            _ = self?.sendSystemSyncMessage(message)
+        }
+    }
+
+    /// Attaches any macOS 27 `VZUSBDevice` (`VZUSBPassthroughDevice` or `VZUSBMassStorageDevice`)
+    /// to the VM's XHCI controller on `vmQueue`.
+    public func attachUSBDevice(
+        _ device: any VZUSBDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        let box = AnyUSBDeviceBox(device)
+        vmQueue.async {
+            guard let controller = self.vm.usbControllers.first else {
+                completion(.failure(MacmonyVMMError.vmStateOperationFailed(
+                    operation: "usb-attach",
+                    detail: "No XHCI USB controller configured on VM"
+                )))
+                return
+            }
+            controller.attach(device: box.device) { error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    completion(.success(()))
+                }
+            }
+        }
+    }
+
+    /// Detaches any macOS 27 `VZUSBDevice` from the VM's XHCI controller on `vmQueue`.
+    public func detachUSBDevice(
+        _ device: any VZUSBDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        let box = AnyUSBDeviceBox(device)
+        vmQueue.async {
+            guard let controller = self.vm.usbControllers.first else {
+                completion(.success(()))
+                return
+            }
+            controller.detach(device: box.device) { error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    completion(.success(()))
+                }
+            }
+        }
+    }
+
+    /// Attaches a macOS 27 `VZUSBPassthroughDevice` to the VM's XHCI controller on `vmQueue`.
+    public func attachUSBPassthroughDevice(
+        _ device: VZUSBPassthroughDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        attachUSBDevice(device, completion: completion)
+    }
+
+    /// Detaches a macOS 27 `VZUSBPassthroughDevice` from the VM's XHCI controller on `vmQueue`.
+    public func detachUSBPassthroughDevice(
+        _ device: VZUSBPassthroughDevice,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        detachUSBDevice(device, completion: completion)
+    }
+
+    /// Synchronously hot-attaches a raw disk image as a `VZUSBMassStorageDevice` onto the live VM's
+    /// XHCI controller, exercising the identical guest `xhci_hcd -> usb-storage -> /dev/sdX` path.
+    public func attachUSBMassStorage(
+        imageURL: URL,
+        readOnly: Bool = false,
+        timeoutSeconds: Double = 10.0
+    ) throws -> VZUSBMassStorageDevice {
+        guard FileManager.default.fileExists(atPath: imageURL.path) else {
+            throw MacmonyVMMError.missingFile(kind: "USB disk image", path: imageURL.path)
+        }
+        let attachment = try VZDiskImageStorageDeviceAttachment(
+            url: imageURL,
+            readOnly: readOnly,
+            cachingMode: .cached,
+            synchronizationMode: .fsync
+        )
+        let cfg = VZUSBMassStorageDeviceConfiguration(attachment: attachment)
+        let device = VZUSBMassStorageDevice(configuration: cfg)
+        let sem = DispatchSemaphore(value: 0)
+        let errBox = ErrorBox()
+        attachUSBDevice(device) { result in
+            if case .failure(let err) = result {
+                errBox.set(err)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + timeoutSeconds) == .success else {
+            throw MacmonyVMMError.vmStateOperationFailed(operation: "usb-attach", detail: "timed out")
+        }
+        if let err = errBox.get() {
+            throw err
+        }
+        return device
+    }
+
+    /// Synchronously hot-detaches a previously attached `VZUSBMassStorageDevice` from the live VM.
+    public func detachUSBMassStorage(
+        _ device: VZUSBMassStorageDevice,
+        timeoutSeconds: Double = 10.0
+    ) throws {
+        let sem = DispatchSemaphore(value: 0)
+        let errBox = ErrorBox()
+        detachUSBDevice(device) { result in
+            if case .failure(let err) = result {
+                errBox.set(err)
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + timeoutSeconds) == .success else {
+            throw MacmonyVMMError.vmStateOperationFailed(operation: "usb-detach", detail: "timed out")
+        }
+        if let err = errBox.get() {
+            throw err
+        }
     }
 
     /// Enables or disables external `CAMetalDisplayLink`-driven vsync pacing for all display sessions.
@@ -691,6 +885,8 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         activeClipboardSessions.removeAll()
         let sideloadSessions = Array(activeSideloadSessions.values)
         activeSideloadSessions.removeAll()
+        let sysdSessions = Array(activeSystemSyncSessions.values)
+        activeSystemSyncSessions.removeAll()
         latestSideloadSession = nil
         lock.unlock()
 
@@ -698,6 +894,8 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         for session in inputSessions { session.stop() }
         for session in clipboardSessions { session.stop() }
         for session in sideloadSessions { session.stop() }
+        for session in sysdSessions { session.stop() }
+        videoService.directYUVBlitAsyncHandler = nil
         videoService.directYUVBlitHandler = nil
         videoService.directNV12BlitHandler = nil
         videoService.stopAll()
@@ -748,6 +946,15 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         signalStopped(.stoppedWithError("\(nsErr.domain) (\(nsErr.code)): \(nsErr.localizedDescription)"))
     }
 
+    // MARK: - VZUSBController.Delegate
+
+    public func usbController(
+        _ usbController: VZUSBController,
+        usbPassthroughDeviceDidDisconnect device: VZUSBPassthroughDevice
+    ) {
+        onUSBPassthroughDeviceDisconnected?(device)
+    }
+
     // MARK: - VZVirtioSocketListenerDelegate
 
     public func listener(
@@ -763,6 +970,9 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         }
         if listener === sideloadSocketListener {
             return acceptSideloadConnection(connection)
+        }
+        if listener === sysdSocketListener {
+            return acceptSystemSyncConnection(connection)
         }
         return acceptDisplayConnection(connection)
     }
@@ -1010,6 +1220,53 @@ public final class MacmonyVirtualMachine: NSObject, VZVirtualMachineDelegate, VZ
         cb?(destPort)
         session.start()
         return true
+    }
+
+    private func acceptSystemSyncConnection(_ connection: VZVirtioSocketConnection) -> Bool {
+        let destPort = connection.destinationPort
+        let connBox = SocketConnectionBox(connection)
+        let session = SystemSyncSession(
+            fileDescriptor: connection.fileDescriptor,
+            ownerRetention: connBox,
+            closeFileDescriptorOnStop: false
+        )
+        let sessionID = ObjectIdentifier(session)
+
+        session.onHello = { [weak self] version in
+            self?.onSystemSyncHello?(version)
+        }
+        session.onLocationRequest = { [weak self] enable in
+            self?.onSystemSyncLocationRequest?(enable)
+        }
+        session.onDisconnect = { [weak self] err in
+            guard let self else {
+                connBox.closeOnQueue(DispatchQueue.global(qos: .utility))
+                return
+            }
+            connBox.closeOnQueue(self.vmQueue)
+            self.lock.lock()
+            self.activeSystemSyncSessions.removeValue(forKey: sessionID)
+            let cb = self.onSystemSyncClientDisconnected
+            self.lock.unlock()
+            cb?(err)
+        }
+
+        lock.lock()
+        activeSystemSyncSessions[sessionID] = session
+        transportStats.sysdConnectCount += 1
+        let cb = onSystemSyncClientConnected
+        lock.unlock()
+
+        cb?(destPort)
+        session.start()
+        return true
+    }
+}
+
+private final class AnyUSBDeviceBox: @unchecked Sendable {
+    let device: any VZUSBDevice
+    init(_ device: any VZUSBDevice) {
+        self.device = device
     }
 }
 

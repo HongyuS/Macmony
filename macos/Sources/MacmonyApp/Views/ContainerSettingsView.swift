@@ -196,8 +196,24 @@ struct ContainerSettingsView: View {
                 }
             }
 
+            Section {
+                Toggle(L10n.tr("settings.devices.syncBattery"), isOn: $store.profile.syncBattery)
+                Toggle(L10n.tr("settings.devices.syncNetwork"), isOn: $store.profile.syncNetwork)
+                Toggle(L10n.tr("settings.devices.syncTimezoneAppearance"), isOn: $store.profile.syncTimezoneAndAppearance)
+                Toggle(L10n.tr("settings.devices.syncLocation"), isOn: $store.profile.syncLocation)
+            } header: {
+                Text(L10n.tr("settings.devices.section.systemSync"))
+            } footer: {
+                Text(L10n.tr("settings.devices.systemSync.footer"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section(L10n.tr("settings.devices.section.peripherals")) {
                 Toggle(L10n.tr("settings.devices.audio"), isOn: $store.profile.enableAudio)
+                    .disabled(store.runState.isActive)
+
+                Toggle(L10n.tr("settings.devices.microphone"), isOn: $store.profile.enableMicrophone)
                     .disabled(store.runState.isActive)
 
                 Toggle(L10n.tr("settings.devices.clipboard"), isOn: $store.profile.enableClipboard)
@@ -205,6 +221,64 @@ struct ContainerSettingsView: View {
 
                 Toggle(L10n.tr("settings.devices.sideload"), isOn: $store.profile.enableSideload)
                     .disabled(store.runState.isActive)
+            }
+
+            Section {
+                if store.usbPassthroughEntitled {
+                    Toggle(L10n.tr("settings.devices.usb.autoAttach"), isOn: $store.profile.autoAttachUSB)
+
+                    if store.usbAccessories.isEmpty {
+                        Text(L10n.tr("settings.devices.usb.noDevices"))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.usbAccessories) { item in
+                            LabeledContent {
+                                HStack(spacing: 8) {
+                                    if item.isAttached {
+                                        Label(L10n.tr("settings.devices.usb.connectedBadge"), systemImage: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
+                                    Button(
+                                        item.isAttached
+                                            ? L10n.tr("settings.devices.usb.detach")
+                                            : L10n.tr("settings.devices.usb.attach")
+                                    ) {
+                                        store.toggleUSBAccessoryAttachment(item)
+                                    }
+                                    .disabled(store.runState != .running || store.usbBusyAccessoryIDs.contains(item.id))
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.displayTitle)
+                                    Text(item.vendorName.isEmpty ? item.formattedID : "\(item.vendorName) · \(item.formattedID)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    if let usbErr = store.usbPassthroughError {
+                        Label(usbErr, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } else {
+                    LabeledContent(L10n.tr("settings.devices.usb.status")) {
+                        Text(L10n.tr("settings.devices.usb.profileRequired"))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text(L10n.tr("settings.devices.section.usb"))
+            } footer: {
+                Text(
+                    store.usbPassthroughEntitled
+                        ? L10n.tr("settings.devices.usb.readyFooter")
+                        : L10n.fmt("settings.devices.usb.profileFooter", store.usbPassthroughBundleID)
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

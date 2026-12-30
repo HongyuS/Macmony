@@ -1,5 +1,6 @@
 // Devices HarmonyOS expects and Android does not have (or does not let an app use).
 #include "arena.h"
+#include "usb_util.h"
 static i64 text(const char*s,int n){ i64 f=sc(N_memfd,(u64)"msh",1); if(f<0)return f; sc(N_write,f,(u64)s,n); sc(N_lseek,f,0,0); return f; }
 // ---- SELinux ---- "on, and nothing is refused": HarmonyOS asks it for names and for permission. The names are kept, every question is answered yes.
 static int cfd[2]={-1,-1}; static u32 cpid;    // files given out for attr/exec [0] and attr/current [1]; read when it matters
@@ -19,7 +20,33 @@ static bool is_qos(const char*g){ int n=strlen(g); return n>22&&eq(g+n-15,"/sche
 static bool qos_ioctl(u32 cmd,u64 arg,i64&r){ if(((cmd>>8)&255)!=0xcc||!arena_have())return false; r=0; if((cmd&255)==2)return true; if((cmd&255)!=1||((cmd>>16)&0x3fff)<16){ r=-EINVAL; return true; } i32*d=(i32*)arg; u32 tid=d[0]>0?(u32)d[0]:(u32)sc(N_gettid); u8&q=A->qos[tid&65535]; i8&w=A->was[tid&65535];
   if(d[1]==3){ if(!q)r=-3; else d[3]=q-1; return true; } int to; if(d[1]==1){ static const i8 nice[7]={10,5,0,-3,-6,-8,0}; if((u32)d[2]>6){ r=-EINVAL; return true; } if(q==d[2]+1)return true; if(!q){ i64 k=sc(141,0,tid); if(k<0){ r=-3; return true; } w=(i8)(20-k); } q=(u8)(d[2]+1); to=nice[d[2]]; } else if(d[1]==2){ if(!q)return true; q=0; to=w; } else { r=-EINVAL; return true; }
   sc(140,0,tid,(u64)(i64)to); return true; }
-i64 dev_open(const char*g,int fl){ if(pre(g,"/proc/")&&is_qos(g))return arena_have()?sc(N_openat,-100,(u64)"/dev/null",02|(fl&02000000)):-ENOENT; if(pre(g,"/proc/")){ i64 r=cmdline(g); if(r!=-ENOENT)return r; } int ce=(fl&02000000)?1:0; if(pre(g,"/proc/")){ i64 r=attr(g,fl); return r; } if(pre(g,"/sys/fs/selinux/"))return arena_have()?selinux(g+16):-ENOENT; if(eq(g,"/dev/ashmem"))return sc(N_memfd,(u64)"ashmem",ce|2); if(eq(g,"/dev/binder"))return binder_open(0,fl); if(eq(g,"/dev/hwbinder"))return binder_open(1,fl); if(eq(g,"/dev/vndbinder"))return binder_open(2,fl);
+// Virtualize /proc/mounts and /proc/self/mounts so mount points under $ROOT (e.g. $ROOT/mnt/data/external/...)
+// appear at their HarmonyOS guest paths (/mnt/data/external/...) for disk_manager::IsPathMounted and File Manager.
+static i64 proc_mounts(const char*g){
+  if(!eq(g,"/proc/mounts")&&!eq(g,"/proc/self/mounts"))return -ENOENT;
+  i64 in=sc(N_openat,-100,(u64)g,02000000); if(in<0)return -ENOENT;
+  i64 out=sc(N_memfd,(u64)"mounts",1); if(out<0){ sc(N_close,in); return out; }
+  char buf[1024],line[1024]; int ln=0;
+  auto flush_line=[&](){
+    char dst[1024];
+    int w=msh_usb::strip_proc_mounts_line(line,ln,root,rootlen,dst,(int)sizeof dst);
+    if(w>0)sc(N_write,out,(u64)dst,w);
+    ln=0;
+  };
+  for(;;){
+    i64 n=sc(N_read,in,(u64)buf,sizeof buf);
+    if(n<=0)break;
+    for(i64 i=0;i<n;i++){
+      if(ln<(int)sizeof line)line[ln++]=buf[i];
+      if(buf[i]=='\n')flush_line();
+    }
+  }
+  if(ln>0)flush_line();
+  sc(N_close,in);
+  sc(N_lseek,out,0,0);
+  return out;
+}
+i64 dev_open(const char*g,int fl){ if(pre(g,"/proc/")&&is_qos(g))return arena_have()?sc(N_openat,-100,(u64)"/dev/null",02|(fl&02000000)):-ENOENT; if(pre(g,"/proc/")){ i64 r=proc_mounts(g); if(r!=-ENOENT)return r; r=cmdline(g); if(r!=-ENOENT)return r; } int ce=(fl&02000000)?1:0; if(pre(g,"/proc/")){ i64 r=attr(g,fl); return r; } if(pre(g,"/sys/fs/selinux/"))return arena_have()?selinux(g+16):-ENOENT; if(eq(g,"/dev/ashmem"))return sc(N_memfd,(u64)"ashmem",ce|2); if(eq(g,"/dev/binder"))return binder_open(0,fl); if(eq(g,"/dev/hwbinder"))return binder_open(1,fl); if(eq(g,"/dev/vndbinder"))return binder_open(2,fl);
   if(eq(g,"/dev/access_token_id"))return sc(N_memfd,(u64)"access_token",ce);
   if(eq(g,"/dev/code_sign"))return sc(N_memfd,(u64)"code_sign",ce);
   if(eq(g,"/dev/kmsg")){ char b[300]; memcpy(b,root,rootlen); memcpy(b+rootlen,"/../run/kmsg",13); return sc(N_openat,-100,(u64)b,02000000|((fl&3)==0?0:02101),0600); } return -ENOENT; }

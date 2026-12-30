@@ -1,0 +1,69 @@
+diff --git a/server/render_context.c b/server/render_context.c
+index 9c1b6a5..e0f8c1d 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -9,6 +9,7 @@
+ 
+ #ifdef __APPLE__
+ #include <CoreFoundation/CoreFoundation.h>
++#include <pthread/qos.h>
+ #endif
+ 
+ #include "util/u_thread.h"
+@@ -323,6 +324,9 @@ render_context_dispatch(struct render_context *ctx)
+ static bool
+ render_context_run(struct render_context *ctx)
+ {
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+    while (true) {
+       if (!render_context_dispatch(ctx))
+          return false;
+diff --git a/server/render_server.c b/server/render_server.c
+index 08510cf..9a6be2e 100644
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -10,6 +10,10 @@
+ #include <poll.h>
+ #include <unistd.h>
+ 
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++
+ #include "render_client.h"
+ #include "render_context.h"
+ #include "render_worker.h"
+@@ -268,6 +272,9 @@ render_server_init(struct render_server *srv,
+ bool
+ render_server_main(int argc, char **argv, struct render_context_args *ctx_args)
+ {
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+    struct render_server srv;
+    if (!render_server_init(&srv, argc, argv, ctx_args))
+       return false;
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 63c3e32..80a1804 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -13,6 +13,7 @@
+ 
+ #ifdef __APPLE__
+ #include <CoreFoundation/CoreFoundation.h>
++#include <pthread/qos.h>
+ #endif
+ 
+ #include "server/render_protocol.h"
+@@ -170,6 +171,9 @@ static int
+ proxy_context_sync_thread(void *arg)
+ {
+    struct proxy_context *ctx = arg;
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+    struct pollfd poll_fds[2] = {
+       [0] = {
+          .fd = ctx->sync_thread.fence_eventfd.read_fd,
