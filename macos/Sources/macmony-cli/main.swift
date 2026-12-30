@@ -58,6 +58,7 @@ struct CLIConfig {
     var clipboardPort: UInt32 = ClipboardWireProtocol.resolvedVsockPort()
     var videoPort: UInt32 = 5003
     var sideloadPort: UInt32 = SideloadWire.defaultPort
+    var sysdPort: UInt32 = SystemSyncWireProtocol.resolvedVsockPort()
     var width: UInt32 = 1280
     var height: UInt32 = 800
     var refreshHz: UInt32 = 60
@@ -89,9 +90,12 @@ struct CLIConfig {
     var attachDisconnectedNetworkDevice: Bool = false
     var macAddress: String = MacmonyVMOptions.defaultMACAddress
     var enableAudio: Bool = true
+    var enableMicrophone: Bool = false
     var enableClipboard: Bool = true
     var enableVideoToolbox: Bool = true
     var enableSideload: Bool = true
+    var enableSystemSync: Bool = true
+    var vsyncLeadMs: Double = VsyncPhaseScheduler.resolvedPhaseLeadMs()
     var enableEDR: Bool = true
     var edrHeadroomOverride: Float? = nil
     var profileFrames: Bool = ProcessInfo.processInfo.environment["MACMONY_FRAME_PROFILE"] == "1"
@@ -119,6 +123,7 @@ func printUsage() {
       --clipboard-port <port>       AF_VSOCK clipboard port (default: $MACMONY_CLIP_VSOCK_PORT or 5002)
       --video-port <port>           AF_VSOCK video decode port (default: 5003)
       --sideload-port <port>        AF_VSOCK sideload RPC port (default: 5004)
+      --sysd-port <port>            AF_VSOCK system sync port (default: $MACMONY_SYS_VSOCK_PORT or 5005)
       --width <px>                  Virtual display width (default: 1280)
       --height <px>                 Virtual display height (default: 800)
       --hz <rate>                   Virtual display refresh rate, e.g. 60 or 120 (default: 60)
@@ -151,9 +156,12 @@ func printUsage() {
       --network-toggle <on|off>[@s] Hot-plug or unplug NAT link live after settle (repeatable)
       --mac-address <addr>          Virtio-NET MAC address (default: 52:54:00:4d:43:01)
       --no-audio                    Disable Virtio-SND CoreAudio device
+      --enable-mic                  Enable Virtio-SND CoreAudio microphone input stream
       --no-clipboard                Disable AF_VSOCK clipboard/IME service (port 5002)
       --no-video                    Disable AF_VSOCK VideoToolbox hardware decode service (port 5003)
       --no-sideload                 Disable VirtioFS sideload share and AF_VSOCK sideload service (port 5004)
+      --no-system-sync              Disable AF_VSOCK host system sync service (port 5005)
+      --vsync-lead-ms <ms>          Guest VSync phase lead before CAMetalDisplayLink in ms (default: 5.0; 0 disables)
       --profile-frames              Record P50/P95/P99 frame-interval & drop metrics in JSON (or $MACMONY_FRAME_PROFILE=1)
       --quiet-serial                Do not echo guest serial output to stdout
       -h, --help                    Show this help
@@ -414,6 +422,9 @@ func parseArgs() -> CLIConfig {
         case "--sideload-port":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --sideload-port\n", stderr); exit(2) }
             cfg.sideloadPort = v
+        case "--sysd-port":
+            guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --sysd-port\n", stderr); exit(2) }
+            cfg.sysdPort = v
         case "--width":
             guard let v = UInt32(nextValue(arg)), v > 0 else { fputs("Invalid --width\n", stderr); exit(2) }
             cfg.width = v
@@ -497,12 +508,22 @@ func parseArgs() -> CLIConfig {
             cfg.macAddress = nextValue(arg)
         case "--no-audio":
             cfg.enableAudio = false
+        case "--enable-mic":
+            cfg.enableMicrophone = true
         case "--no-clipboard":
             cfg.enableClipboard = false
         case "--no-video":
             cfg.enableVideoToolbox = false
         case "--no-sideload":
             cfg.enableSideload = false
+        case "--no-system-sync":
+            cfg.enableSystemSync = false
+        case "--vsync-lead-ms":
+            guard let v = Double(nextValue(arg)), v.isFinite, v >= 0.0, v <= 20.0 else {
+                fputs("Invalid --vsync-lead-ms (expected 0.0..20.0)\n", stderr)
+                exit(2)
+            }
+            cfg.vsyncLeadMs = v
         case "--no-edr":
             cfg.enableEDR = false
         case "--edr-headroom":
@@ -1675,6 +1696,20 @@ func runHeadless(
             print("SIDELOAD_READY version=\(info.protocolVersion) trust_applied=\(info.trustApplied ? "true" : "false")")
             fflush(stdout)
         }
+        let sysMonitorHub: HostSystemMonitorHub? = {
+            guard cfg.enableSystemSync else { return nil }
+            let hub = HostSystemMonitorHub(
+                policy: HostSystemSyncPolicy(syncBattery: true, syncNetwork: true, syncTimezoneAndAppearance: true, syncLocation: false),
+                useCoreLocation: false
+            )
+            vm.onSystemSyncClientConnected = { port in
+                print("SYSD_CONNECTED port=\(port)")
+                fflush(stdout)
+            }
+            hub.attach(to: vm, vmNetworkAllowed: vmOptions.enableNATNetwork)
+            return hub
+        }()
+        defer { sysMonitorHub?.stop() }
         let frameDumper: FrameSequenceDumper? = try cfg.dumpFramesDir.map {
             try FrameSequenceDumper(directoryPath: $0, startSec: cfg.dumpFramesStartSec, maxFrames: cfg.dumpFramesMax)
         }
@@ -1822,9 +1857,13 @@ func runHeadless(
             "vmError": vmError,
             "networkEnabled": vmOptions.enableNATNetwork,
             "audioEnabled": vmOptions.enableAudio,
+            "microphoneEnabled": vmOptions.enableMicrophone,
             "clipboardEnabled": vmOptions.enableClipboard,
             "videoToolboxEnabled": vmOptions.enableVideoToolbox,
             "sideloadEnabled": vmOptions.enableSideload,
+            "systemSyncEnabled": vmOptions.enableSystemSync,
+            "sysdConnectCount": stats.sysdConnectCount,
+            "sysdMessagesSent": stats.sysdMessagesSent,
             "displayDPI": geometry.dpi,
             "framesReceived": state.framesReceived,
             "zeroCopyFramesReceived": state.zeroCopyFramesReceived,
@@ -2073,6 +2112,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             virglBackend?.setProfilingEnabled(true)
         }
         windowController.metalView.enableEDR = cfg.enableEDR
+        windowController.metalView.vsyncPhaseLeadMs = cfg.vsyncLeadMs
         let initialCaps = DisplayCapabilities.capture(
             from: windowController.window?.screen ?? NSScreen.main,
             enableEDR: cfg.enableEDR,
@@ -2236,6 +2276,15 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             vm?.sendClipboardText(text)
         }
         pasteboardSync.start()
+        let sysMonitorHub: HostSystemMonitorHub? = {
+            guard cfg.enableSystemSync else { return nil }
+            let hub = HostSystemMonitorHub(
+                policy: HostSystemSyncPolicy(syncBattery: true, syncNetwork: true, syncTimezoneAndAppearance: true, syncLocation: false),
+                useCoreLocation: false
+            )
+            hub.attach(to: vm, vmNetworkAllowed: vmOptions.enableNATNetwork)
+            return hub
+        }()
         vm.onGuestClipboardText = { text in
             Task { @MainActor in
                 pasteboardSync.applyGuestText(text)
@@ -2252,6 +2301,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     pasteboardSync.stop()
+                    sysMonitorHub?.stop()
                     NSApplication.shared.terminate(nil)
                 }
             }
@@ -2259,6 +2309,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
 
         windowController.onWindowWillClose = {
             pasteboardSync.stop()
+            sysMonitorHub?.stop()
             DispatchQueue.global(qos: .userInitiated).async {
                 vm.stopGracefully(graceSeconds: 3.0)
                 DispatchQueue.main.async {
@@ -2301,6 +2352,7 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
                     case .netToggle(let connected, let delay):
                         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                         _ = vm.setNetworkConnected(connected)
+                        sysMonitorHub?.setVMNetworkAllowed(connected)
                     case .wait(let sec):
                         if sec > 0 { Thread.sleep(forTimeInterval: sec) }
                     case .capture(let outPath, let delay):
@@ -2325,6 +2377,9 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
                     let fp = windowedProfiler.snapshot()
                     var profDict = fp.toDictionary()
                     profDict["windowedDisplayLink"] = true
+                    profDict["vsyncLeadMs"] = cfg.vsyncLeadMs
+                    profDict["sysdConnectCount"] = tStats.sysdConnectCount
+                    profDict["sysdMessagesSent"] = tStats.sysdMessagesSent
                     profDict["displayLinkVsyncTicks"] = vsyncs
                     profDict["zeroCopySubmits"] = zc
                     profDict["cpuSubmits"] = cpu
@@ -2470,16 +2525,19 @@ let vmOptions = MacmonyVMOptions(
     macAddress: effectiveMAC,
     machineIdentifierData: restoredMachineID,
     enableAudio: cfg.enableAudio,
+    enableMicrophone: cfg.enableMicrophone,
     enableClipboard: cfg.enableClipboard,
     enableVideoToolbox: cfg.enableVideoToolbox,
     enableSideload: cfg.enableSideload,
+    enableSystemSync: cfg.enableSystemSync,
     enableCustomVirtioGPU: cfg.enableCustomVirtioGPU,
     customVirtioGPUSharedMemoryBytes: cfg.shmSizeMB * 1024 * 1024,
     displayVsockPort: cfg.displayPort,
     inputVsockPort: cfg.inputPort,
     clipboardVsockPort: cfg.clipboardPort,
     videoVsockPort: cfg.videoPort,
-    sideloadVsockPort: cfg.sideloadPort
+    sideloadVsockPort: cfg.sideloadPort,
+    systemSyncVsockPort: cfg.sysdPort
 )
 
 let geometry = DisplayGeometry(

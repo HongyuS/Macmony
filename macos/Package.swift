@@ -70,6 +70,13 @@ let package = Package(
             name: "MacmonyVMM",
             dependencies: ["MacmonyDisplay", "MacmonyGPU", "MacmonyVideo", "MacmonySideload"],
             linkerSettings: [
+                .linkedFramework("AccessoryAccess"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreLocation"),
+                .linkedFramework("CoreWLAN"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("Network"),
+                .linkedFramework("Security"),
                 .linkedFramework("Virtualization"),
             ]
         ),
