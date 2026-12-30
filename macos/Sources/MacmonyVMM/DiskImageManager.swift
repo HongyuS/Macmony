@@ -50,6 +50,7 @@ public enum DiskProgressStage: Equatable, Sendable {
     case resizing
     case verifying
     case repairing
+    case trimming
     case cloningFactory
 }
 
@@ -292,6 +293,37 @@ public enum DiskImageManager {
                 }
             }
         }
+    }
+
+    /// Reclaims unused ext4 blocks on an offline disk image via the headless Maintenance MicroVM
+    /// (`macmony.maint=trim`), punching APFS sparse holes and verifying filesystem integrity.
+    @discardableResult
+    public static func reclaimUnusedSpace(
+        at diskURL: URL,
+        runtimeBundle: GuestRuntimeBundle,
+        onProgressStage: (@Sendable (DiskProgressStage) -> Void)? = nil
+    ) async throws -> DiskTrimResult {
+        guard runtimeBundle.maintenanceInitramfsURL != nil else {
+            throw MaintenanceError.runtimeMissingProvisioningSupport
+        }
+        guard FileManager.default.fileExists(atPath: diskURL.path) else {
+            throw DiskImageError.fileNotFound(diskURL.path)
+        }
+        onProgressStage?(.trimming)
+        return try await MaintenanceVMRunner.trimDisk(
+            diskURL: diskURL,
+            runtimeBundle: runtimeBundle,
+            onProgress: { progress in
+                switch progress.phase {
+                case "mount", "trim":
+                    onProgressStage?(.trimming)
+                case "verify_fsck":
+                    onProgressStage?(.verifying)
+                default:
+                    break
+                }
+            }
+        )
     }
 
     private static func expandExt4DiskHostFallback(

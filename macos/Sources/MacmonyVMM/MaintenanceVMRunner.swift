@@ -21,12 +21,52 @@ public struct MaintenanceResult: Equatable, Sendable {
     public let op: String
     public let runtimeVersion: String?
     public let error: String
+    public let trimmedBytes: UInt64?
+    public let firmwareVersion: String?
+    public let firmwareVersionCode: String?
+    public let model: String?
 
-    public init(ok: Bool, op: String, runtimeVersion: String?, error: String) {
+    public init(
+        ok: Bool,
+        op: String,
+        runtimeVersion: String?,
+        error: String,
+        trimmedBytes: UInt64? = nil,
+        firmwareVersion: String? = nil,
+        firmwareVersionCode: String? = nil,
+        model: String? = nil
+    ) {
         self.ok = ok
         self.op = op
         self.runtimeVersion = runtimeVersion
         self.error = error
+        self.trimmedBytes = trimmedBytes
+        self.firmwareVersion = firmwareVersion
+        self.firmwareVersionCode = firmwareVersionCode
+        self.model = model
+    }
+}
+
+/// Host-side and guest-side reclamation telemetry returned by `MaintenanceVMRunner.trimDisk`.
+public struct DiskTrimResult: Equatable, Sendable {
+    public let beforeAllocatedBytes: UInt64
+    public let afterAllocatedBytes: UInt64
+    public let reclaimedBytes: UInt64
+    public let guestTrimmedBytes: UInt64
+    public let updatedUsage: DiskUsageInfo
+
+    public init(
+        beforeAllocatedBytes: UInt64,
+        afterAllocatedBytes: UInt64,
+        reclaimedBytes: UInt64,
+        guestTrimmedBytes: UInt64,
+        updatedUsage: DiskUsageInfo
+    ) {
+        self.beforeAllocatedBytes = beforeAllocatedBytes
+        self.afterAllocatedBytes = afterAllocatedBytes
+        self.reclaimedBytes = reclaimedBytes
+        self.guestTrimmedBytes = guestTrimmedBytes
+        self.updatedUsage = updatedUsage
     }
 }
 
@@ -69,8 +109,10 @@ public enum MaintenanceVMRunner {
     internal enum Operation: String, Sendable {
         case provision = "provision"
         case upgradeRuntime = "upgrade-runtime"
+        case upgradeFirmware = "upgrade-firmware"
         case expand = "expand"
         case fsck = "fsck"
+        case trim = "trim"
     }
 
     internal struct MaintConfig: Codable, Equatable, Sendable {
@@ -92,6 +134,10 @@ public enum MaintenanceVMRunner {
         let op: String
         let runtime_version: String?
         let error: String?
+        let trimmed_bytes: UInt64?
+        let firmware_version: String?
+        let firmware_version_code: String?
+        let model: String?
     }
 
     private static let progressPrefix = "MACMONY_MAINT_PROGRESS"
@@ -123,14 +169,21 @@ public enum MaintenanceVMRunner {
         else {
             return nil
         }
-        let trimmedVersion = raw.runtime_version?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let version = (trimmedVersion?.isEmpty == false) ? trimmedVersion : nil
         return MaintenanceResult(
             ok: raw.ok,
             op: raw.op,
-            runtimeVersion: version,
-            error: raw.error ?? ""
+            runtimeVersion: nonEmptyTrimmed(raw.runtime_version),
+            error: raw.error ?? "",
+            trimmedBytes: raw.trimmed_bytes,
+            firmwareVersion: nonEmptyTrimmed(raw.firmware_version),
+            firmwareVersionCode: nonEmptyTrimmed(raw.firmware_version_code),
+            model: nonEmptyTrimmed(raw.model)
         )
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     // MARK: - High-Level Operations
@@ -161,6 +214,7 @@ public enum MaintenanceVMRunner {
         guard fm.fileExists(atPath: resolvedZipURL.path) else {
             throw MaintenanceError.missingFile(zipURL.path)
         }
+        let inspectedZip = try? FirmwareDownloader.inspectLocalZip(at: resolvedZipURL)
 
         try fm.createDirectory(at: containerDir, withIntermediateDirectories: true)
         let rootfsURL = containerDir.appendingPathComponent("rootfs.ext4")
@@ -214,6 +268,10 @@ public enum MaintenanceVMRunner {
             // Create an APFS CoW factory base snapshot (`rootfs.base.ext4`) so factory reset works out-of-the-box.
             createFactoryBaseSnapshotIfPossible(from: rootfsURL)
 
+            if let firmwareInfo = InstalledFirmwareInfo.from(inspected: inspectedZip, result: result) {
+                try FirmwareCatalog.saveInstalledFirmware(firmwareInfo, for: containerDir)
+            }
+
             if let version = result.runtimeVersion ?? runtimeBundle.manifest?.runtimeVersion,
                !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
@@ -225,6 +283,172 @@ public enum MaintenanceVMRunner {
             }
 
             return result
+        }
+    }
+
+    /// Transactionally upgrades HarmonyOS firmware inside an existing container using a zero-extra-cost
+    /// APFS CoW staging clone (`rootfs.upgrade-staging.ext4`). The original `rootfs.ext4` is never
+    /// modified while upgrading and is atomically replaced via `rename(2)` ONLY after the maintenance
+    /// microVM succeeds (`result.ok == true`), preserving user data and guaranteeing zero-loss rollback.
+    public static func upgradeFirmware(
+        zipURL: URL,
+        rootfsURL: URL,
+        containerDir: URL,
+        runtimeBundle: GuestRuntimeBundle,
+        includeLLM: Bool = false,
+        deleteZipAfter: Bool = false,
+        onProgress: @escaping @Sendable (MaintenanceProgress) -> Void
+    ) async throws -> MaintenanceResult {
+        guard runtimeBundle.supportsProvisioning,
+              let payloadURL = runtimeBundle.payloadURL
+        else {
+            throw MaintenanceError.runtimeMissingProvisioningSupport
+        }
+
+        let fm = FileManager.default
+        let resolvedZipURL = zipURL.standardizedFileURL.resolvingSymlinksInPath()
+        let inspected = try FirmwareDownloader.inspectLocalZip(at: resolvedZipURL)
+        try FirmwareCatalog.validateCompatibleModel(inspected.model)
+
+        guard fm.fileExists(atPath: rootfsURL.path) else {
+            throw DiskImageError.fileNotFound(rootfsURL.path)
+        }
+        try fm.createDirectory(at: containerDir, withIntermediateDirectories: true)
+
+        let serialLogURL = containerDir.appendingPathComponent("last-maint-serial.log")
+        let resolvedZone = TimeZone.current.identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "UTC"
+            : TimeZone.current.identifier
+        let maintConfig = MaintConfig(
+            zip_filename: resolvedZipURL.lastPathComponent,
+            serial: "",
+            zone: resolvedZone,
+            include_llm: includeLLM,
+            label: "macmony-rootfs"
+        )
+
+        return try await DiskImageManager.withExclusiveDiskLock(for: rootfsURL) {
+            guard fm.fileExists(atPath: rootfsURL.path) else {
+                throw DiskImageError.fileNotFound(rootfsURL.path)
+            }
+
+            let stagingURL = upgradeStagingURL(for: rootfsURL)
+            var promoted = false
+            defer {
+                if !promoted {
+                    try? fm.removeItem(at: stagingURL)
+                }
+            }
+
+            try createUpgradeStagingClone(from: rootfsURL, to: stagingURL)
+
+            let result = try await runMaintenanceVM(
+                operation: .upgradeFirmware,
+                diskURL: stagingURL,
+                runtimeBundle: runtimeBundle,
+                firmwareDirectoryURL: resolvedZipURL.deletingLastPathComponent(),
+                payloadDirectoryURL: payloadURL.deletingLastPathComponent(),
+                maintConfig: maintConfig,
+                serialLogURL: serialLogURL,
+                onProgress: onProgress
+            )
+
+            guard result.ok else {
+                throw MaintenanceError.operationFailed(
+                    op: Operation.upgradeFirmware.rawValue,
+                    detail: result.error.isEmpty ? "Firmware upgrade failed" : result.error
+                )
+            }
+
+            if Darwin.rename(stagingURL.path, rootfsURL.path) != 0 {
+                let err = errno
+                throw DiskImageError.operationFailed(
+                    "Atomic rename of upgraded rootfs failed: \(String(cString: strerror(err)))"
+                )
+            }
+            promoted = true
+
+            if let firmwareInfo = InstalledFirmwareInfo.from(inspected: inspected, result: result) {
+                try FirmwareCatalog.saveInstalledFirmware(firmwareInfo, for: containerDir)
+            }
+
+            if let version = result.runtimeVersion ?? runtimeBundle.manifest?.runtimeVersion,
+               !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                try GuestRuntimeLocator.saveInstalledRuntimeVersion(version, for: containerDir)
+            }
+
+            if deleteZipAfter {
+                try? fm.removeItem(at: zipURL)
+            }
+
+            return result
+        }
+    }
+
+    internal static func upgradeStagingURL(for rootfsURL: URL) -> URL {
+        rootfsURL.deletingLastPathComponent().appendingPathComponent("rootfs.upgrade-staging.ext4")
+    }
+
+    internal static func createUpgradeStagingClone(from rootfsURL: URL, to stagingURL: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: stagingURL.path) {
+            try fm.removeItem(at: stagingURL)
+        }
+        let cloneRC = rootfsURL.path.withCString { src in
+            stagingURL.path.withCString { dst in
+                Darwin.clonefile(src, dst, 0)
+            }
+        }
+        if cloneRC != 0 {
+            try? fm.removeItem(at: stagingURL)
+            try fm.copyItem(at: rootfsURL, to: stagingURL)
+        }
+    }
+
+    /// Reclaims unused ext4 blocks via `fstrim` inside the headless Maintenance MicroVM and
+    /// measures the exact APFS on-disk space reclaimed before and after trimming.
+    public static func trimDisk(
+        diskURL: URL,
+        runtimeBundle: GuestRuntimeBundle,
+        onProgress: @escaping @Sendable (MaintenanceProgress) -> Void
+    ) async throws -> DiskTrimResult {
+        guard runtimeBundle.maintenanceInitramfsURL != nil else {
+            throw MaintenanceError.runtimeMissingProvisioningSupport
+        }
+        let serialLogURL = diskURL.deletingLastPathComponent().appendingPathComponent("last-maint-serial.log")
+
+        return try await DiskImageManager.withExclusiveDiskLock(for: diskURL) {
+            let beforeUsage = try DiskImageManager.inspect(at: diskURL)
+            let result = try await runMaintenanceVM(
+                operation: .trim,
+                diskURL: diskURL,
+                runtimeBundle: runtimeBundle,
+                firmwareDirectoryURL: nil,
+                payloadDirectoryURL: nil,
+                maintConfig: nil,
+                serialLogURL: serialLogURL,
+                onProgress: onProgress
+            )
+
+            guard result.ok else {
+                throw MaintenanceError.operationFailed(
+                    op: Operation.trim.rawValue,
+                    detail: result.error.isEmpty ? "Disk trim failed" : result.error
+                )
+            }
+
+            let afterUsage = try DiskImageManager.inspect(at: diskURL)
+            let reclaimed = beforeUsage.allocatedBytes > afterUsage.allocatedBytes
+                ? (beforeUsage.allocatedBytes - afterUsage.allocatedBytes)
+                : 0
+            return DiskTrimResult(
+                beforeAllocatedBytes: beforeUsage.allocatedBytes,
+                afterAllocatedBytes: afterUsage.allocatedBytes,
+                reclaimedBytes: reclaimed,
+                guestTrimmedBytes: result.trimmedBytes ?? 0,
+                updatedUsage: afterUsage
+            )
         }
     }
 
