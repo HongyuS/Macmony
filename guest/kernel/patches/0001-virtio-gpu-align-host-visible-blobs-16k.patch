@@ -1,0 +1,84 @@
+From: Macmony Contributors
+Subject: [PATCH] drm/virtio: align host-visible VRAM blob slots to 16 KiB
+
+When running a 4 KiB-page ARM64 Linux guest on a 16 KiB-page host hypervisor,
+host-visible virtio-gpu shared memory regions require 16 KiB alignment for both
+offset and mapping length. Align host-visible drm_mm allocations and slot sizes
+to at least 16 KiB so small guest blobs never share a host page or pass
+non-16 KiB-aligned offsets in VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, while preserving
+exact GEM object sizes for userspace mmap and dma-buf export.
+---
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -2,7 +2,10 @@
+ #include "virtgpu_drv.h"
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/sizes.h>
+ 
++#define VIRTGPU_HOST_VISIBLE_ALIGN max_t(u64, PAGE_SIZE, SZ_16K)
++
+ static void virtio_gpu_vram_free(struct drm_gem_object *obj)
+ {
+ 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+@@ -57,7 +60,8 @@
+ 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+ 
+ 	/* Partial mappings of GEM buffers don't happen much in practice. */
+-	if (vm_size != vram->vram_node.size)
++	if (vma->vm_pgoff || vm_size == 0 ||
++	    vm_size > obj->size || vm_size > vram->vram_node.size)
+ 		return -EINVAL;
+ 
+ 	ret = io_remap_pfn_range(vma, vma->vm_start,
+@@ -74,6 +78,7 @@
+ 	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+ 	struct sg_table *sgt;
+ 	dma_addr_t addr;
++	size_t size = bo->base.base.size;
+ 	int ret;
+ 
+ 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+@@ -95,15 +100,15 @@
+ 		goto out;
+ 
+ 	addr = dma_map_resource(dev, vram->vram_node.start,
+-				vram->vram_node.size, dir,
++				size, dir,
+ 				DMA_ATTR_SKIP_CPU_SYNC);
+ 	ret = dma_mapping_error(dev, addr);
+ 	if (ret)
+ 		goto out;
+ 
+-	sg_set_page(sgt->sgl, NULL, vram->vram_node.size, 0);
++	sg_set_page(sgt->sgl, NULL, size, 0);
+ 	sg_dma_address(sgt->sgl) = addr;
+-	sg_dma_len(sgt->sgl) = vram->vram_node.size;
++	sg_dma_len(sgt->sgl) = size;
+ 
+ 	return sgt;
+ out:
+@@ -142,6 +147,7 @@
+ {
+ 	int ret;
+ 	uint64_t offset;
++	uint64_t vram_size;
+ 	struct virtio_gpu_object_array *objs;
+ 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+ 	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+@@ -149,9 +155,13 @@
+ 	if (!vgdev->has_host_visible)
+ 		return -EINVAL;
+ 
++	vram_size = ALIGN(bo->base.base.size, VIRTGPU_HOST_VISIBLE_ALIGN);
++
+ 	spin_lock(&vgdev->host_visible_lock);
+-	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
+-				 bo->base.base.size);
++	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm,
++					 &vram->vram_node, vram_size,
++					 VIRTGPU_HOST_VISIBLE_ALIGN, 0,
++					 DRM_MM_INSERT_BEST);
+ 	spin_unlock(&vgdev->host_visible_lock);
+ 
+ 	if (ret)

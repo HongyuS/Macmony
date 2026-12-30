@@ -1,0 +1,19 @@
+From: Macmony Contributors
+Subject: [PATCH] ALSA: virtio: raise default pcm_buffer_ms headroom to 320 ms
+
+The upstream virtio-snd default of 160 ms caps ALSA playback ring buffers and
+can cause underruns under heavy graphical and video decode workloads. Raise
+the default pcm_buffer_ms to 320 ms while preserving the virtio_snd.pcm_buffer_ms
+module parameter for runtime overrides.
+---
+--- a/sound/virtio/virtio_pcm.c
++++ b/sound/virtio/virtio_pcm.c
+@@ -8,7 +8,7 @@
+ 
+ #include "virtio_card.h"
+ 
+-static u32 pcm_buffer_ms = 160;
++static u32 pcm_buffer_ms = 320;
+ module_param(pcm_buffer_ms, uint, 0644);
+ MODULE_PARM_DESC(pcm_buffer_ms, "PCM substream buffer time in milliseconds");
+ 

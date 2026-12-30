@@ -1,0 +1,41 @@
+From: Macmony Contributors
+Subject: [PATCH] virtio: run virtio-gpu and virtio-vsock completion workqueues at high priority
+
+In a desktop guest running elevated-priority compositor and audio threads,
+normal-priority (nice 0) completion kworkers for virtio-gpu fence signaling
+and virtio-vsock RX/TX delivery can be starved for multiple milliseconds under
+CPU saturation. Queue virtio-gpu ctrlq/cursorq dequeue work on
+system_highpri_wq and allocate virtio_vsock_workqueue with WQ_HIGHPRI so GPU
+fences and host-guest IPC are processed without scheduler starvation.
+---
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -58,7 +58,7 @@
+ 	struct drm_device *dev = vq->vdev->priv;
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 
+-	schedule_work(&vgdev->ctrlq.dequeue_work);
++	queue_work(system_highpri_wq, &vgdev->ctrlq.dequeue_work);
+ }
+ 
+ void virtio_gpu_cursor_ack(struct virtqueue *vq)
+@@ -66,7 +66,7 @@
+ 	struct drm_device *dev = vq->vdev->priv;
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 
+-	schedule_work(&vgdev->cursorq.dequeue_work);
++	queue_work(system_highpri_wq, &vgdev->cursorq.dequeue_work);
+ }
+ 
+ int virtio_gpu_alloc_vbufs(struct virtio_gpu_device *vgdev)
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -938,7 +938,7 @@
+ {
+ 	int ret;
+ 
+-	virtio_vsock_workqueue = alloc_workqueue("virtio_vsock", 0, 0);
++	virtio_vsock_workqueue = alloc_workqueue("virtio_vsock", WQ_HIGHPRI, 0);
+ 	if (!virtio_vsock_workqueue)
+ 		return -ENOMEM;
+ 

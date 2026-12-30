@@ -1,0 +1,105 @@
+#!/bin/sh
+# Busybox udhcpc hook to configure guest IPv4, default route, DNS, and
+# propagate network configuration to /etc/resolv.conf and mounted rootfs.
+[ -z "${1:-}" ] && exit 1
+
+ipv4_to_le_u32() {
+    old_ifs="$IFS"
+    IFS='.'
+    set -- $1
+    IFS="$old_ifs"
+    if [ $# -ne 4 ]; then
+        echo 0
+        return
+    fi
+    echo $(( $1 + ($2 << 8) + ($3 << 16) + ($4 << 24) ))
+}
+
+subnet_to_prefix() {
+    if [ -n "${mask:-}" ]; then
+        echo "$mask"
+        return
+    fi
+    old_ifs="$IFS"
+    IFS='.'
+    set -- $1
+    IFS="$old_ifs"
+    if [ $# -ne 4 ]; then
+        echo 24
+        return
+    fi
+    bits=0
+    for oct in "$1" "$2" "$3" "$4"; do
+        b=128
+        while [ "$b" -gt 0 ]; do
+            if [ $((oct & b)) -ne 0 ]; then
+                bits=$((bits + 1))
+            fi
+            b=$((b >> 1))
+        done
+    done
+    echo "$bits"
+}
+
+case "$1" in
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null || ifconfig "$interface" 0.0.0.0 2>/dev/null || true
+        ;;
+    renew|bound)
+        prefix="$(subnet_to_prefix "${subnet:-255.255.255.0}")"
+        ip addr flush dev "$interface" 2>/dev/null || true
+        ip addr add "${ip}/${prefix}" dev "$interface" 2>/dev/null || \
+            ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up 2>/dev/null || true
+        ip link set "$interface" up 2>/dev/null || true
+
+        gw=""
+        if [ -n "${router:-}" ]; then
+            for r in $router; do
+                gw="$r"
+                ip route replace default via "$r" dev "$interface" 2>/dev/null || \
+                    route add default gw "$r" dev "$interface" 2>/dev/null || true
+                break
+            done
+        fi
+
+        primary_dns=""
+        : > /etc/resolv.conf
+        if [ -n "${dns:-}" ]; then
+            for d in $dns; do
+                [ -z "$primary_dns" ] && primary_dns="$d"
+                echo "nameserver $d" >> /etc/resolv.conf
+            done
+        elif [ -n "$gw" ]; then
+            primary_dns="$gw"
+            echo "nameserver $gw" >> /etc/resolv.conf
+        fi
+
+        ip_le="$(ipv4_to_le_u32 "$ip")"
+        gw_le="$(ipv4_to_le_u32 "${gw:-0.0.0.0}")"
+        dns_le="$(ipv4_to_le_u32 "${primary_dns:-0.0.0.0}")"
+        msh_net="${ip_le} ${prefix} ${gw_le} ${dns_le} 1"
+
+        mkdir -p /run
+        cat > /run/macmony-net.conf <<EOF
+INTERFACE=${interface}
+IP=${ip}
+PREFIX=${prefix}
+GW=${gw}
+DNS=${primary_dns}
+MSH_NET="${msh_net}"
+EOF
+
+        # Propagate DNS and msh network state if rootfs is already mounted.
+        if [ -d /mnt/rootfs/etc ]; then
+            cp -f /etc/resolv.conf /mnt/rootfs/etc/resolv.conf 2>/dev/null || true
+        fi
+        if [ -d /mnt/rootfs/root/etc ] && [ ! -L /mnt/rootfs/root/etc/resolv.conf ]; then
+            cp -f /etc/resolv.conf /mnt/rootfs/root/etc/resolv.conf 2>/dev/null || true
+        fi
+        if [ -d /mnt/rootfs/run ]; then
+            printf '%s\n' "$msh_net" > /mnt/rootfs/run/.net.tmp 2>/dev/null && \
+                mv -f /mnt/rootfs/run/.net.tmp /mnt/rootfs/run/net 2>/dev/null || true
+        fi
+        ;;
+esac
+exit 0
