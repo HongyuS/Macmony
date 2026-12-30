@@ -22,6 +22,22 @@ struct ContainerSettingsView: View {
         var id: String { rawValue }
     }
 
+    private var maxConfigurableMemoryMB: Int {
+        let halfHostMB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024)) / 2
+        let roundedGiB = max(16, min(32, (halfHostMB / 1024))) * 1024
+        return max(16384, roundedGiB)
+    }
+
+    private var formattedDiskCapacity: String {
+        if store.diskOperationInProgress {
+            return store.diskOperationStatus
+        }
+        guard let usage = store.diskUsage else {
+            return L10n.tr("settings.storage.unavailable")
+        }
+        return L10n.fmt("settings.storage.diskCapacity.summary", usage.formattedLogical, usage.formattedAllocated)
+    }
+
     var body: some View {
         TabView(selection: $selectedTab) {
             displayTab
@@ -51,10 +67,28 @@ struct ContainerSettingsView: View {
         .padding(.top, 4)
     }
 
+    @ViewBuilder
+    private var activeVMRestartBanner: some View {
+        if store.runState.isActive {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(L10n.tr("settings.banner.restartRequired"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
     // MARK: - 1. Display Tab
 
     private var displayTab: some View {
         Form {
+            activeVMRestartBanner
+
             Section {
                 Picker(L10n.tr("settings.display.resolution"), selection: $store.profile.resolutionPresetID) {
                     ForEach(DisplayResolutionPreset.allPresets) { preset in
@@ -121,6 +155,8 @@ struct ContainerSettingsView: View {
 
     private var hardwareTab: some View {
         Form {
+            activeVMRestartBanner
+
             Section(L10n.tr("settings.hardware.section.compute")) {
                 Stepper(
                     L10n.fmt("settings.hardware.vcpus", store.profile.cpuCount),
@@ -132,7 +168,7 @@ struct ContainerSettingsView: View {
                 Stepper(
                     L10n.fmt("settings.hardware.memory", store.profile.memoryMB / 1024),
                     value: $store.profile.memoryMB,
-                    in: 2048...16384,
+                    in: 2048...maxConfigurableMemoryMB,
                     step: 1024
                 )
                 .disabled(store.runState.isActive)
@@ -299,7 +335,7 @@ struct ContainerSettingsView: View {
                     }
                 } else {
                     LabeledContent(L10n.tr("settings.devices.usb.status")) {
-                        Text(L10n.tr("settings.devices.usb.profileRequired"))
+                        Text(L10n.tr("settings.devices.usb.notAvailable"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -309,7 +345,7 @@ struct ContainerSettingsView: View {
                 Text(
                     store.usbPassthroughEntitled
                         ? L10n.tr("settings.devices.usb.readyFooter")
-                        : L10n.fmt("settings.devices.usb.profileFooter", store.usbPassthroughBundleID)
+                        : L10n.tr("settings.devices.usb.unavailableFooter")
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -387,6 +423,8 @@ struct ContainerSettingsView: View {
 
     private var storageTab: some View {
         Form {
+            activeVMRestartBanner
+
             Section(L10n.tr("settings.storage.section.dataFolder")) {
                 LabeledContent(L10n.tr("settings.storage.location")) {
                     Text(store.profile.dataDirectoryPath.isEmpty
@@ -418,26 +456,27 @@ struct ContainerSettingsView: View {
                     title: L10n.tr("settings.storage.kernelImage"),
                     path: $store.profile.kernelPath,
                     exists: store.profile.kernelExists,
+                    usingBundled: store.profile.usingBundledKernel,
                     isDirectory: false
                 )
                 pathRow(
                     title: L10n.tr("settings.storage.initramfs"),
                     path: $store.profile.initrdPath,
                     exists: store.profile.initrdExists,
+                    usingBundled: store.profile.usingBundledInitrd,
                     isDirectory: false
                 )
                 pathRow(
                     title: L10n.tr("settings.storage.rootfsDisk"),
                     path: $store.profile.rootfsDiskPath,
                     exists: store.profile.rootfsExists,
+                    usingBundled: false,
                     isDirectory: false
                 )
 
                 LabeledContent(L10n.tr("settings.storage.diskCapacity")) {
                     HStack(spacing: 8) {
-                        Text(store.diskOperationInProgress
-                             ? store.diskOperationStatus
-                             : (store.diskUsage?.summaryText ?? L10n.tr("settings.storage.unavailable")))
+                        Text(formattedDiskCapacity)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -460,6 +499,15 @@ struct ContainerSettingsView: View {
                             expandDiskPopover
                         }
 
+                        Button(L10n.tr("settings.storage.repairDisk")) {
+                            store.repairRootfsDisk()
+                        }
+                        .disabled(
+                            store.runState.isActive
+                                || store.diskOperationInProgress
+                                || !store.profile.rootfsExists
+                        )
+
                         if store.hasFactoryBaseImage {
                             Button(L10n.tr("settings.storage.resetEllipsis"), role: .destructive) {
                                 showingResetConfirmation = true
@@ -481,6 +529,7 @@ struct ContainerSettingsView: View {
                     title: L10n.tr("settings.storage.sideloadFolder"),
                     path: $store.profile.sideloadDirPath,
                     exists: !store.profile.sideloadDirPath.isEmpty,
+                    usingBundled: false,
                     isDirectory: true
                 )
 
@@ -579,17 +628,23 @@ struct ContainerSettingsView: View {
         return path
     }
 
-    private func pathRow(title: String, path: Binding<String>, exists: Bool, isDirectory: Bool) -> some View {
+    private func pathRow(
+        title: String,
+        path: Binding<String>,
+        exists: Bool,
+        usingBundled: Bool,
+        isDirectory: Bool
+    ) -> some View {
         LabeledContent(title) {
             HStack(spacing: 8) {
                 Image(systemName: exists ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                     .foregroundStyle(exists ? .green : .orange)
-                Text(abbreviatePath(path.wrappedValue))
+                Text(usingBundled ? L10n.tr("settings.storage.bundledRuntime") : abbreviatePath(path.wrappedValue))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 280, alignment: .trailing)
-                    .help(path.wrappedValue)
+                    .frame(maxWidth: 260, alignment: .trailing)
+                    .help(usingBundled ? L10n.tr("settings.storage.bundledRuntime.help") : path.wrappedValue)
                 Button(L10n.tr("settings.storage.browseEllipsis")) {
                     let chooseTitle = L10n.fmt("settings.storage.chooseItem", title)
                     if isDirectory {

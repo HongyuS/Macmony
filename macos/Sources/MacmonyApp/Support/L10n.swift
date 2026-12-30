@@ -47,6 +47,9 @@ enum L10n {
 
     static func fmt(_ key: String, _ args: CVarArg...) -> String {
         let format = tr(key)
-        return String(format: format, locale: Locale.current, arguments: args)
+        // Use nil (POSIX) locale so integer specifiers such as resolutions (1440×900),
+        // luminance (1600 nits), link speed (2401 Mbps), and HTTP/exit codes never
+        // gain locale thousands separators (e.g. "1,440×900").
+        return String(format: format, locale: nil, arguments: args)
     }
 }

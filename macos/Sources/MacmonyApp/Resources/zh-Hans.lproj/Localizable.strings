@@ -5,7 +5,14 @@
 "window.control.title" = "Macmony";
 "window.display.title" = "鸿蒙电脑";
 
+/* Common Actions */
+"common.cancel" = "取消";
+"common.close" = "关闭";
+"common.dismiss" = "忽略";
+"common.retry" = "重试";
+
 /* Menu Bar */
+"menu.app.licenses" = "开源许可协议…";
 "menu.vm.title" = "虚拟机";
 "menu.vm.start" = "启动";
 "menu.vm.showDisplay" = "显示窗口";
@@ -13,6 +20,7 @@
 "menu.vm.resume" = "继续";
 "menu.vm.stop" = "停止";
 "menu.vm.installApp" = "安装应用…";
+"menu.vm.setupAssistant" = "设置助理…";
 
 /* Run States */
 "state.stopped" = "已停止";
@@ -22,6 +30,29 @@
 "state.stopping" = "正在停止";
 "state.error" = "错误";
 
+/* Boot Phases & Display Overlays */
+"boot.phase.startingVM" = "正在初始化虚拟机…";
+"boot.phase.bootingKernel" = "正在引导 ARM64 Linux 内核…";
+"boot.phase.mountingRootfs" = "正在挂载鸿蒙系统卷…";
+"boot.phase.startingRuntime" = "正在启动 Macmony 兼容运行时…";
+"boot.phase.startingHarmonyOS" = "正在启动鸿蒙系统服务…";
+"boot.phase.startingDisplay" = "正在初始化图形合成服务…";
+"boot.phase.waitingFirstFrame" = "正在等待鸿蒙桌面就绪…";
+"boot.phase.ready" = "鸿蒙电脑已就绪";
+"overlay.boot.title" = "正在启动鸿蒙电脑";
+"overlay.stopping.title" = "正在安全关闭鸿蒙电脑…";
+"overlay.stopping.subtitle" = "正在同步磁盘缓存并安全结束系统服务。";
+"overlay.upgrading.shortTitle" = "正在更新驱动";
+"overlay.upgrading.title" = "正在更新鸿蒙图形与系统驱动…（您的应用与数据将被完整保留）";
+"overlay.upgrading.subtitle" = "启动前正在自动更新内置运行时组件。";
+"overlay.upgrading.failed" = "更新内置鸿蒙系统驱动失败。";
+
+/* Error Recovery Actions */
+"recovery.showBootLog" = "在访达中显示启动日志";
+"recovery.retryMoltenVK" = "使用 MoltenVK 重试";
+"recovery.repairDisk" = "修复系统磁盘";
+"recovery.settings" = "设置";
+
 /* Control Window */
 "control.summary.vcpus" = "%d 核 vCPU";
 "control.summary.memory" = "%d GiB 内存";
@@ -30,17 +61,25 @@
 "control.summary.standard" = "%d×%d";
 "control.summary.refreshHz" = "%d Hz";
 "control.summary.noAudio" = "静音";
-"control.chooseDataHint" = "请选择 Macmony 数据目录以开始使用。";
+"control.chooseDataHint" = "请运行设置助理或选择已有的 Macmony 数据目录以开始使用。";
 "control.action.showDisplay" = "显示窗口";
 "control.action.stop" = "停止";
 "control.action.start" = "启动";
+"control.action.openSharedFolder" = "打开共享文件夹";
+"control.action.setupAssistant" = "设置鸿蒙电脑…";
 "control.action.chooseDataFolder" = "选择数据目录…";
+"control.toolbar.sharedFolder" = "共享文件夹";
+"control.toolbar.sharedFolder.help" = "在访达中打开共享文件夹";
+"control.toolbar.setupAssistant" = "设置助理";
+"control.toolbar.setupAssistant.help" = "打开鸿蒙电脑设置助理";
 "control.toolbar.settings" = "设置";
 "control.toolbar.settings.help" = "打开设置 (⌘,)";
 
 /* Display Window & Toolbar */
 "display.subtitle.running" = "%@ · %.0f fps";
 "display.stopped.title" = "鸿蒙电脑已停止";
+"display.metalError.title" = "Metal 显示渲染初始化失败";
+"display.vmError.title" = "鸿蒙电脑启动失败";
 "display.toolbar.pause" = "暂停";
 "display.toolbar.resume" = "继续";
 "display.toolbar.stop" = "停止";
@@ -82,7 +121,105 @@
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d 尼特 · %@)";
 "status.edr.ready" = "EDR 就绪 %.1f× (%d 尼特 · %@)";
 
-/* Settings Tabs */
+/* Onboarding Setup Wizard */
+"onboarding.window.title" = "Macmony 设置助理";
+"onboarding.step.welcome" = "欢迎";
+"onboarding.step.firmware" = "系统固件";
+"onboarding.step.install" = "安装部署";
+"onboarding.step.preferences" = "准备就绪";
+"onboarding.welcome.title" = "欢迎使用 Macmony";
+"onboarding.welcome.subtitle" = "通过轻量级 macOS 27 ARM64 Linux 微虚拟机与 Metal 加速的 Vulkan 图形栈，在 Apple 芯片 Mac 上原生流畅运行鸿蒙电脑。";
+"onboarding.welcome.checksTitle" = "系统兼容性检查";
+"onboarding.welcome.recommendedProfile" = "已为这台 Mac 智能推荐配置：%d 核 vCPU · %d GiB 内存 · %d×%d · %d Hz";
+"onboarding.check.architecture" = "处理器架构";
+"onboarding.check.appleSiliconValue" = "Apple 芯片 · %d 核 · %d GiB 内存";
+"onboarding.check.unsupportedArch" = "需要 Apple 芯片（ARM64）";
+"onboarding.check.macos" = "操作系统";
+"onboarding.check.metal" = "Metal 图形处理器";
+"onboarding.check.metalUnavailable" = "未检测到 Metal GPU";
+"onboarding.check.runtime" = "内置运行环境";
+"onboarding.check.runtimeReady" = "已内置并就绪";
+"onboarding.check.runtimeReadyVersion" = "已内置 (v%@)";
+"onboarding.check.runtimeKernelOnly" = "已找到启动内核，但缺少安装维护镜像";
+"onboarding.check.runtimeMissing" = "未内置（可选择已有数据目录）";
+"onboarding.check.diskSpace" = "可用磁盘空间";
+"onboarding.check.diskSpaceValue" = "剩余 %@";
+"onboarding.check.diskSpaceNote" = "安装过程峰值约需 25 GiB 可用空间，清理固件安装包后实际约占 13 GiB。";
+"onboarding.firmware.notice" = "Macmony 是开源软件，不包含任何华为固件文件。您可以直接从华为官方服务器下载 MateBook Pro 固件包，或导入本地已有的 update_full_base.zip 固件包。";
+"onboarding.firmware.modeLabel" = "固件来源";
+"onboarding.firmware.modeDownload" = "下载官方固件";
+"onboarding.firmware.modeImport" = "导入本地固件包";
+"onboarding.firmware.officialTitle" = "华为 MateBook Pro 鸿蒙 7 电脑官方固件";
+"onboarding.firmware.officialSubtitle" = "%@（%@）· HarmonyOS %@ · %@";
+"onboarding.firmware.deleteAfterSetup" = "安装完成后自动删除固件压缩包（可节省约 11.1 GiB）";
+"onboarding.firmware.customURL.title" = "自定义华为官方 HOTA 下载链接（可选）";
+"onboarding.firmware.customURL.placeholder" = "华为官方 HTTPS 固件链接";
+"onboarding.firmware.customURL.hint" = "留空则使用已验证的 MateBook Pro 7.0.0.105 SP10 官方固件，仅允许华为官方 HTTPS 域名。";
+"onboarding.firmware.customURL.valid" = "有效的华为官方 HTTPS 链接";
+"onboarding.firmware.dropHint" = "将 update_full_base.zip 拖放到此处，或点击下方按钮选择本地鸿蒙电脑固件包。";
+"onboarding.firmware.chooseArchive" = "选择固件包…";
+"onboarding.firmware.chooseArchiveTitle" = "选择鸿蒙固件压缩包（.zip）";
+"onboarding.firmware.inspecting" = "正在解析固件包信息…";
+"onboarding.firmware.inspectedMeta" = "机型：%@ · 版本：%@ · 大小：%@";
+"onboarding.firmware.onlyZipAllowed" = "请选择华为官方 .zip 格式固件包（例如 update_full_base.zip）。";
+"onboarding.firmware.unknownVersion" = "官方固件包";
+"onboarding.firmware.storageLocation" = "存储目录";
+"onboarding.firmware.freeSpaceBadge" = "可用 %@";
+"onboarding.firmware.changeFolder" = "更改…";
+"onboarding.firmware.chooseStorageTitle" = "选择 Macmony 存储目录";
+"onboarding.firmware.noMaintRuntimeWarning" = "全自动安装需要 Macmony.app 内置的 GuestRuntime 维护镜像。您仍可点击左下角「使用已有数据目录…」。";
+"onboarding.install.stage.download" = "下载官方固件包";
+"onboarding.install.stage.verify" = "校验固件包与 SHA-256";
+"onboarding.install.stage.format" = "创建 64 GB 稀疏系统磁盘";
+"onboarding.install.stage.unpack" = "解包鸿蒙电脑系统分区";
+"onboarding.install.stage.drivers" = "安装兼容驱动与图形栈";
+"onboarding.install.stage.fsck" = "校验文件系统完整性";
+"onboarding.install.paused" = "已暂停";
+"onboarding.install.pause" = "暂停";
+"onboarding.install.resume" = "继续";
+"onboarding.install.localArchiveBadge" = "本地固件包";
+"onboarding.install.failedTitle" = "安装未能完成";
+"onboarding.install.genericError" = "维护微虚拟机执行时遇到错误。";
+"onboarding.install.logTitle" = "安装详情日志";
+"onboarding.log.startingDownload" = "正在从 %@ 启动断点续传下载…";
+"onboarding.log.usingLocalArchive" = "使用本地固件包 %@。";
+"onboarding.log.startingMaintenance" = "正在启动隔离维护微虚拟机…";
+"onboarding.log.downloadPaused" = "用户已暂停下载。";
+"onboarding.log.downloadResumed" = "正在恢复下载…";
+"onboarding.log.completed" = "鸿蒙电脑容器已部署并通过文件系统校验。";
+"onboarding.eta.hoursMinutes" = "剩余约 %d 小时 %d 分钟";
+"onboarding.eta.minutesSeconds" = "剩余约 %d 分 %d 秒";
+"onboarding.eta.seconds" = "剩余约 %d 秒";
+"onboarding.ready.title" = "鸿蒙电脑已准备就绪";
+"onboarding.ready.subtitle" = "您可以按需调整以下共享与隐私选项，或直接启动鸿蒙电脑。";
+"onboarding.prefs.sharedFolder" = "共享文件夹";
+"onboarding.prefs.realWifi" = "真实 Wi-Fi 网络名称";
+"onboarding.prefs.realWifiNote" = "授权可选的 macOS 定位权限后，鸿蒙电脑可同步显示您 Mac 当前连接的真实 Wi-Fi 名称。";
+"onboarding.prefs.authorize" = "去授权…";
+"onboarding.prefs.camera" = "开启摄像头直通";
+"onboarding.prefs.microphone" = "开启麦克风输入";
+"onboarding.prefs.avPrivacyNote" = "摄像头与麦克风默认保持完全静默（指示灯不亮），仅当鸿蒙应用主动调用采集时才会按需开启。";
+"onboarding.action.continue" = "继续";
+"onboarding.action.back" = "上一步";
+"onboarding.action.useExistingFolder" = "使用已有数据目录…";
+"onboarding.action.downloadAndInstall" = "下载并安装";
+"onboarding.action.installFirmware" = "开始安装";
+"onboarding.action.finishLater" = "稍后启动";
+"onboarding.action.startHarmonyOS" = "启动鸿蒙电脑";
+
+/* Open-Source Licenses Window */
+"licenses.window.title" = "开源许可协议";
+"licenses.search.prompt" = "搜索组件或协议名称";
+"licenses.copy" = "复制协议全文";
+"licenses.copied" = "已复制";
+"licenses.empty.title" = "未找到匹配的许可协议";
+"licenses.empty.detail" = "请清空搜索关键词以浏览全部内置开源声明。";
+"licenses.textUnavailable" = "当前构建未包含完整协议正文。";
+"licenses.fallback.macmonyNotes" = "Macmony 为基于 GNU Affero 通用公共许可证 v3.0（AGPL-3.0）发布的自由软件。";
+"licenses.fallback.fullTextNotice" = "请通过完整应用打包流程（make app）构建 Macmony.app 以内置完整的第三方组件清单与开源协议正文。";
+
+/* Settings Shared Banner & Tabs */
+"settings.banner.restartRequired" = "部分设置需要重启鸿蒙电脑后才能生效。";
 "settings.tab.display" = "显示";
 "settings.tab.hardware" = "硬件";
 "settings.tab.devices" = "设备";
@@ -162,9 +299,9 @@
 "settings.devices.usb.attach" = "连接";
 "settings.devices.usb.detach" = "断开";
 "settings.devices.usb.status" = "状态";
-"settings.devices.usb.profileRequired" = "需要描述文件授权";
+"settings.devices.usb.notAvailable" = "当前构建暂不可用";
 "settings.devices.usb.readyFooter" = "虚拟机运行时，可将已连接的 USB 外设直接透传至鸿蒙电脑。";
-"settings.devices.usb.profileFooter" = "原生 macOS USB 直通需要为 %@ 嵌入包含 com.apple.developer.accessory-access.usb 权限的 macOS 描述文件。";
+"settings.devices.usb.unavailableFooter" = "USB 外设直通仅在获得 Apple 授权的签名版本中可用，其余全部鸿蒙电脑功能均不受影响。";
 "network.nat.display" = "NAT（共享网络）";
 "network.disabled.display" = "已禁用（离线）";
 "network.nat.short" = "NAT";
@@ -186,9 +323,13 @@
 "settings.storage.kernelImage" = "内核镜像";
 "settings.storage.initramfs" = "初始内存盘";
 "settings.storage.rootfsDisk" = "系统磁盘";
+"settings.storage.bundledRuntime" = "随 Macmony 内置";
+"settings.storage.bundledRuntime.help" = "已自动解析 Macmony 内置的 GuestRuntime 运行环境。";
 "settings.storage.diskCapacity" = "磁盘容量";
+"settings.storage.diskCapacity.summary" = "逻辑容量 %@ · 实际占用 %@";
 "settings.storage.unavailable" = "不可用";
 "settings.storage.expandEllipsis" = "扩容…";
+"settings.storage.repairDisk" = "修复磁盘";
 "settings.storage.resetEllipsis" = "重置…";
 "settings.storage.section.sharedDirs" = "共享目录";
 "settings.storage.sideloadFolder" = "应用安装目录";
@@ -232,8 +373,41 @@
 "store.status.rebooting" = "正在重启鸿蒙电脑…";
 "store.disk.preparingExpand" = "正在准备扩容至 %d GB…";
 "store.disk.expandedTo" = "磁盘已扩容至 %@";
+"store.disk.repairDone" = "系统磁盘已检查并修复完成";
 "store.disk.cloningFactory" = "正在克隆初始镜像…";
 "store.disk.resetFactoryDone" = "已重置为初始镜像";
+"store.disk.stage.checking" = "正在扩容前检查文件系统…";
+"store.disk.stage.growing" = "正在将稀疏磁盘扩容至 %d GB…";
+"store.disk.stage.resizing" = "正在调整 ext4 文件系统大小…";
+"store.disk.stage.verifying" = "正在校验文件系统完整性…";
+"store.disk.stage.repairing" = "正在修复 ext4 文件系统…";
+
+/* Structured Errors */
+"error.boot.ext4Corrupt" = "启动失败：rootfs.ext4 存在文件系统错误。请点击「修复系统磁盘」执行离线检查与修复。";
+"error.boot.scriptFailed" = "鸿蒙电脑启动脚本异常退出（退出码 %d），请在访达中查看启动日志排查原因。";
+"error.boot.exitedEarly" = "鸿蒙电脑在渲染首帧前已于 %d 秒后异常退出，请查看启动日志排查原因。";
+"error.disk.notFound" = "未找到磁盘镜像文件（%@）。";
+"error.disk.busy" = "系统磁盘正被运行中的虚拟机或其他进程占用。";
+"error.disk.invalidSize" = "目标容量（%d GB）必须大于当前容量（%d GB）且不超过 512 GB。";
+"error.disk.toolsUnavailable" = "缺少文件系统修复/扩容工具，请内置 GuestRuntime 或安装 e2fsprogs。";
+"error.disk.commandFailed" = "%@ 执行失败（退出码 %d）：%@";
+"error.disk.baseImageMissing" = "未找到初始恢复镜像（rootfs.base.ext4）。";
+"error.firmware.invalidURL" = "请输入有效的 HTTPS 固件链接（不支持凭据或自定义端口）。";
+"error.firmware.disallowedHost" = "域名「%@」不是受信任的华为官方固件服务器。";
+"error.firmware.insufficientSpace" = "磁盘可用空间不足（当前剩余 %@，至少需要 %@）。";
+"error.firmware.httpError" = "固件服务器返回 HTTP 状态码 %d。";
+"error.firmware.sizeMismatch" = "下载的固件包大小与预期不符（预期 %@，实际 %@）。";
+"error.firmware.invalidArchive" = "无效的鸿蒙固件包：%@";
+"error.firmware.cancelled" = "下载已取消。";
+"error.firmware.networkError" = "网络错误：%@";
+"error.firmware.fileNotFound" = "文件不存在。";
+"error.maintenance.runtimeUnavailable" = "当前构建未包含内置维护运行时镜像。";
+"error.maintenance.missingFile" = "缺少安装所需文件（%@）。";
+"error.maintenance.vmStartFailed" = "维护微虚拟机启动失败：%@";
+"error.maintenance.vmStoppedWithError" = "维护微虚拟机异常停止：%@";
+"error.maintenance.operationFailed" = "维护任务（%@）执行失败：%@";
+"error.maintenance.missingResult" = "维护任务（%@）在报告完成前已退出。";
+"error.maintenance.cancelled" = "维护任务已取消。";
 
 /* Open Panels */
 "panel.dataFolder.title" = "选择 Macmony 数据目录";
@@ -246,7 +420,7 @@
 "sideload.disabled.detailRestart" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」并重启鸿蒙电脑。";
 "sideload.disabled.detail" = "请在「设置 → 设备」中开启「官方 .hap 应用安装」。";
 "sideload.unsupported.title" = "不支持的文件格式";
-"sideload.unsupported.detail" = "请拖放鸿蒙 .hap、.hsp 或 .app 安装包进行安装。";
+"sideload.unsupported.detail" = "请拖放或打开鸿蒙 .hap、.hsp 或 .app 安装包进行安装。";
 "sideload.installing.title" = "正在安装 %@";
 "sideload.installing.preparing" = "正在为鸿蒙电脑准备安装包…";
 "sideload.installed.title" = "已安装 %@";

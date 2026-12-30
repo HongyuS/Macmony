@@ -5,7 +5,14 @@
 "window.control.title" = "Macmony";
 "window.display.title" = "HarmonyOS PC";
 
+/* Common Actions */
+"common.cancel" = "Cancel";
+"common.close" = "Close";
+"common.dismiss" = "Dismiss";
+"common.retry" = "Retry";
+
 /* Menu Bar */
+"menu.app.licenses" = "Open-Source Licenses…";
 "menu.vm.title" = "Virtual Machine";
 "menu.vm.start" = "Start";
 "menu.vm.showDisplay" = "Show Display";
@@ -13,6 +20,7 @@
 "menu.vm.resume" = "Resume";
 "menu.vm.stop" = "Stop";
 "menu.vm.installApp" = "Install App…";
+"menu.vm.setupAssistant" = "Setup Assistant…";
 
 /* Run States */
 "state.stopped" = "Stopped";
@@ -22,6 +30,29 @@
 "state.stopping" = "Stopping";
 "state.error" = "Error";
 
+/* Boot Phases & Display Overlays */
+"boot.phase.startingVM" = "Initializing virtual machine…";
+"boot.phase.bootingKernel" = "Booting ARM64 Linux kernel…";
+"boot.phase.mountingRootfs" = "Mounting HarmonyOS system volume…";
+"boot.phase.startingRuntime" = "Starting Macmony compatibility runtime…";
+"boot.phase.startingHarmonyOS" = "Starting HarmonyOS system services…";
+"boot.phase.startingDisplay" = "Initializing graphics composer…";
+"boot.phase.waitingFirstFrame" = "Waiting for HarmonyOS desktop…";
+"boot.phase.ready" = "HarmonyOS PC ready";
+"overlay.boot.title" = "Starting HarmonyOS PC";
+"overlay.stopping.title" = "Safely shutting down HarmonyOS PC…";
+"overlay.stopping.subtitle" = "Flushing disk caches and closing guest services.";
+"overlay.upgrading.shortTitle" = "Updating Drivers";
+"overlay.upgrading.title" = "Updating HarmonyOS graphics & system drivers… (your apps and data are preserved)";
+"overlay.upgrading.subtitle" = "Refreshing bundled runtime components cleanly before boot.";
+"overlay.upgrading.failed" = "Failed to update bundled HarmonyOS drivers.";
+
+/* Error Recovery Actions */
+"recovery.showBootLog" = "Show Boot Log in Finder";
+"recovery.retryMoltenVK" = "Retry with MoltenVK";
+"recovery.repairDisk" = "Repair System Disk";
+"recovery.settings" = "Settings";
+
 /* Control Window */
 "control.summary.vcpus" = "%d vCPUs";
 "control.summary.memory" = "%d GiB";
@@ -30,17 +61,25 @@
 "control.summary.standard" = "%d×%d";
 "control.summary.refreshHz" = "%d Hz";
 "control.summary.noAudio" = "No Audio";
-"control.chooseDataHint" = "Choose the Macmony data folder to get started.";
+"control.chooseDataHint" = "Set up HarmonyOS PC or choose an existing Macmony data folder to get started.";
 "control.action.showDisplay" = "Show Display";
 "control.action.stop" = "Stop";
 "control.action.start" = "Start";
+"control.action.openSharedFolder" = "Open Shared Folder";
+"control.action.setupAssistant" = "Set Up HarmonyOS PC…";
 "control.action.chooseDataFolder" = "Choose Data Folder…";
+"control.toolbar.sharedFolder" = "Shared Folder";
+"control.toolbar.sharedFolder.help" = "Open Shared Folder in Finder";
+"control.toolbar.setupAssistant" = "Setup Assistant";
+"control.toolbar.setupAssistant.help" = "Open the HarmonyOS PC Setup Assistant";
 "control.toolbar.settings" = "Settings";
 "control.toolbar.settings.help" = "Open Settings (⌘,)";
 
 /* Display Window & Toolbar */
 "display.subtitle.running" = "%@ · %.0f fps";
 "display.stopped.title" = "HarmonyOS PC Stopped";
+"display.metalError.title" = "Metal Display Initialization Failed";
+"display.vmError.title" = "HarmonyOS PC Failed to Start";
 "display.toolbar.pause" = "Pause";
 "display.toolbar.resume" = "Resume";
 "display.toolbar.stop" = "Stop";
@@ -82,7 +121,105 @@
 "status.edr.hdrActive" = "HDR %.1f× / %.1f× (%d nits · %@)";
 "status.edr.ready" = "EDR Ready %.1f× (%d nits · %@)";
 
-/* Settings Tabs */
+/* Onboarding Setup Wizard */
+"onboarding.window.title" = "Macmony Setup Assistant";
+"onboarding.step.welcome" = "Welcome";
+"onboarding.step.firmware" = "Firmware";
+"onboarding.step.install" = "Install";
+"onboarding.step.preferences" = "Ready";
+"onboarding.welcome.title" = "Welcome to Macmony";
+"onboarding.welcome.subtitle" = "Run HarmonyOS PC natively on Apple Silicon in a lightweight macOS 27 Linux microVM with Metal-accelerated Vulkan graphics.";
+"onboarding.welcome.checksTitle" = "System Compatibility";
+"onboarding.welcome.recommendedProfile" = "Recommended defaults for this Mac: %d vCPUs · %d GiB RAM · %d×%d · %d Hz";
+"onboarding.check.architecture" = "Processor";
+"onboarding.check.appleSiliconValue" = "Apple Silicon · %d cores · %d GiB RAM";
+"onboarding.check.unsupportedArch" = "Apple Silicon (ARM64) required";
+"onboarding.check.macos" = "Operating System";
+"onboarding.check.metal" = "Metal GPU";
+"onboarding.check.metalUnavailable" = "No Metal GPU detected";
+"onboarding.check.runtime" = "Bundled Guest Runtime";
+"onboarding.check.runtimeReady" = "Included & ready";
+"onboarding.check.runtimeReadyVersion" = "Included (v%@)";
+"onboarding.check.runtimeKernelOnly" = "Boot kernel found; setup runtime missing";
+"onboarding.check.runtimeMissing" = "Not bundled (use existing data folder)";
+"onboarding.check.diskSpace" = "Available Storage";
+"onboarding.check.diskSpaceValue" = "%@ available";
+"onboarding.check.diskSpaceNote" = "Requires ~25 GiB peak free space during setup (~13 GiB after cleaning up the firmware archive).";
+"onboarding.firmware.notice" = "Macmony is open-source software and includes no Huawei firmware. Download an official Huawei MateBook Pro firmware package directly from Huawei's servers, or import a local update_full_base.zip archive.";
+"onboarding.firmware.modeLabel" = "Firmware Source";
+"onboarding.firmware.modeDownload" = "Download Official Firmware";
+"onboarding.firmware.modeImport" = "Import Local Package";
+"onboarding.firmware.officialTitle" = "Official MateBook Pro HarmonyOS 7 PC Firmware";
+"onboarding.firmware.officialSubtitle" = "%@ (%@) · HarmonyOS %@ · %@";
+"onboarding.firmware.deleteAfterSetup" = "Delete firmware archive after setup (saves ~11.1 GiB)";
+"onboarding.firmware.customURL.title" = "Custom Official Huawei HOTA URL (Optional)";
+"onboarding.firmware.customURL.placeholder" = "Official Huawei HTTPS URL";
+"onboarding.firmware.customURL.hint" = "Leave empty to use the verified MateBook Pro 7.0.0.105 SP10 package. Only official Huawei HTTPS hosts are allowed.";
+"onboarding.firmware.customURL.valid" = "Valid official Huawei HTTPS URL";
+"onboarding.firmware.dropHint" = "Drag and drop update_full_base.zip here, or choose a local HarmonyOS PC firmware package.";
+"onboarding.firmware.chooseArchive" = "Choose Firmware Archive…";
+"onboarding.firmware.chooseArchiveTitle" = "Choose HarmonyOS Firmware Archive (.zip)";
+"onboarding.firmware.inspecting" = "Inspecting firmware archive…";
+"onboarding.firmware.inspectedMeta" = "Model: %@ · Version: %@ · Size: %@";
+"onboarding.firmware.onlyZipAllowed" = "Please select a Huawei firmware .zip archive (such as update_full_base.zip).";
+"onboarding.firmware.unknownVersion" = "Official Package";
+"onboarding.firmware.storageLocation" = "Storage Folder";
+"onboarding.firmware.freeSpaceBadge" = "%@ free";
+"onboarding.firmware.changeFolder" = "Change…";
+"onboarding.firmware.chooseStorageTitle" = "Choose Macmony Storage Folder";
+"onboarding.firmware.noMaintRuntimeWarning" = "Automated installation requires the bundled GuestRuntime maintenance image inside Macmony.app. You can still click \"Use Existing Data Folder…\" below.";
+"onboarding.install.stage.download" = "Download Official Firmware";
+"onboarding.install.stage.verify" = "Verify Archive & SHA-256";
+"onboarding.install.stage.format" = "Format 64 GB Sparse Disk";
+"onboarding.install.stage.unpack" = "Unpack HarmonyOS System";
+"onboarding.install.stage.drivers" = "Install Drivers & Graphics";
+"onboarding.install.stage.fsck" = "Verify Filesystem Integrity";
+"onboarding.install.paused" = "Paused";
+"onboarding.install.pause" = "Pause";
+"onboarding.install.resume" = "Resume";
+"onboarding.install.localArchiveBadge" = "Local archive";
+"onboarding.install.failedTitle" = "Installation Did Not Complete";
+"onboarding.install.genericError" = "Maintenance microVM exited with an error.";
+"onboarding.install.logTitle" = "Installation Log";
+"onboarding.log.startingDownload" = "Starting resumable HTTPS download from %@…";
+"onboarding.log.usingLocalArchive" = "Using local firmware archive %@.";
+"onboarding.log.startingMaintenance" = "Launching isolated maintenance microVM…";
+"onboarding.log.downloadPaused" = "Download paused by user.";
+"onboarding.log.downloadResumed" = "Resuming download…";
+"onboarding.log.completed" = "HarmonyOS PC container is provisioned and verified.";
+"onboarding.eta.hoursMinutes" = "%dh %dm left";
+"onboarding.eta.minutesSeconds" = "%dm %ds left";
+"onboarding.eta.seconds" = "%ds left";
+"onboarding.ready.title" = "HarmonyOS PC Is Ready";
+"onboarding.ready.subtitle" = "Review optional sharing and privacy permissions below, or start HarmonyOS PC right away.";
+"onboarding.prefs.sharedFolder" = "Shared Folder";
+"onboarding.prefs.realWifi" = "Real Wi-Fi Network Name";
+"onboarding.prefs.realWifiNote" = "Optional macOS Location permission lets HarmonyOS display your Mac's actual Wi-Fi SSID.";
+"onboarding.prefs.authorize" = "Authorize…";
+"onboarding.prefs.camera" = "Enable Camera Passthrough";
+"onboarding.prefs.microphone" = "Enable Microphone Input";
+"onboarding.prefs.avPrivacyNote" = "Camera and microphone stay completely idle (indicator light stays off) until a HarmonyOS app actively captures.";
+"onboarding.action.continue" = "Continue";
+"onboarding.action.back" = "Back";
+"onboarding.action.useExistingFolder" = "Use Existing Data Folder…";
+"onboarding.action.downloadAndInstall" = "Download & Install";
+"onboarding.action.installFirmware" = "Install Firmware";
+"onboarding.action.finishLater" = "Finish Later";
+"onboarding.action.startHarmonyOS" = "Start HarmonyOS PC";
+
+/* Open-Source Licenses Window */
+"licenses.window.title" = "Open-Source Licenses";
+"licenses.search.prompt" = "Filter components or licenses";
+"licenses.copy" = "Copy License";
+"licenses.copied" = "Copied";
+"licenses.empty.title" = "No Matching Licenses";
+"licenses.empty.detail" = "Try clearing the search filter to view all bundled open-source notices.";
+"licenses.textUnavailable" = "Full license text is not available in this build.";
+"licenses.fallback.macmonyNotes" = "Macmony is free software licensed under the GNU Affero General Public License v3.0.";
+"licenses.fallback.fullTextNotice" = "Build the full Macmony.app bundle (make app) to embed the complete third-party license manifest and full license texts.";
+
+/* Settings Shared Banner & Tabs */
+"settings.banner.restartRequired" = "Some settings require restarting HarmonyOS PC to take effect.";
 "settings.tab.display" = "Display";
 "settings.tab.hardware" = "Hardware";
 "settings.tab.devices" = "Devices";
@@ -162,9 +299,9 @@
 "settings.devices.usb.attach" = "Attach";
 "settings.devices.usb.detach" = "Detach";
 "settings.devices.usb.status" = "Status";
-"settings.devices.usb.profileRequired" = "Provisioning Profile Required";
+"settings.devices.usb.notAvailable" = "Not Available in This Build";
 "settings.devices.usb.readyFooter" = "Attach connected USB accessories directly to HarmonyOS PC while the virtual machine is running.";
-"settings.devices.usb.profileFooter" = "Native macOS USB passthrough requires a macOS provisioning profile authorizing com.apple.developer.accessory-access.usb for %@.";
+"settings.devices.usb.unavailableFooter" = "Direct USB device passthrough is only enabled in Apple-authorized signed builds. All other HarmonyOS PC features work normally without it.";
 "network.nat.display" = "NAT (Shared Network)";
 "network.disabled.display" = "Disabled (Offline)";
 "network.nat.short" = "NAT";
@@ -186,9 +323,13 @@
 "settings.storage.kernelImage" = "Kernel Image";
 "settings.storage.initramfs" = "Initramfs";
 "settings.storage.rootfsDisk" = "Rootfs Disk";
+"settings.storage.bundledRuntime" = "Bundled with Macmony";
+"settings.storage.bundledRuntime.help" = "Automatically resolved from Macmony's bundled GuestRuntime.";
 "settings.storage.diskCapacity" = "Disk Capacity";
+"settings.storage.diskCapacity.summary" = "%@ logical · %@ on disk";
 "settings.storage.unavailable" = "Unavailable";
 "settings.storage.expandEllipsis" = "Expand…";
+"settings.storage.repairDisk" = "Repair Disk";
 "settings.storage.resetEllipsis" = "Reset…";
 "settings.storage.section.sharedDirs" = "Shared Directories";
 "settings.storage.sideloadFolder" = "Sideload Folder";
@@ -232,8 +373,41 @@
 "store.status.rebooting" = "Rebooting HarmonyOS PC…";
 "store.disk.preparingExpand" = "Preparing expansion to %d GB…";
 "store.disk.expandedTo" = "Expanded disk to %@";
+"store.disk.repairDone" = "System disk verified and repaired";
 "store.disk.cloningFactory" = "Cloning factory base image…";
 "store.disk.resetFactoryDone" = "Reset to factory base image";
+"store.disk.stage.checking" = "Checking filesystem before expansion…";
+"store.disk.stage.growing" = "Growing sparse disk image to %d GB…";
+"store.disk.stage.resizing" = "Resizing ext4 filesystem…";
+"store.disk.stage.verifying" = "Verifying filesystem integrity…";
+"store.disk.stage.repairing" = "Repairing ext4 filesystem…";
+
+/* Structured Errors */
+"error.boot.ext4Corrupt" = "Boot failed because rootfs.ext4 reported filesystem errors. Click \"Repair System Disk\" to run an offline check and repair.";
+"error.boot.scriptFailed" = "HarmonyOS PC boot exited with code %d. Inspect the boot log in Finder for details.";
+"error.boot.exitedEarly" = "HarmonyOS PC exited unexpectedly after %d seconds before displaying a frame. Inspect the boot log for details.";
+"error.disk.notFound" = "Disk image not found (%@).";
+"error.disk.busy" = "The system disk is currently in use by a running virtual machine or another process.";
+"error.disk.invalidSize" = "Target size (%d GB) must be larger than the current size (%d GB) and at most 512 GB.";
+"error.disk.toolsUnavailable" = "Filesystem repair/resize tools are unavailable. Bundle GuestRuntime or install e2fsprogs.";
+"error.disk.commandFailed" = "%@ failed (exit %d): %@";
+"error.disk.baseImageMissing" = "Factory base image (rootfs.base.ext4) was not found.";
+"error.firmware.invalidURL" = "Please enter a valid HTTPS firmware URL without credentials or custom ports.";
+"error.firmware.disallowedHost" = "Host \"%@\" is not an allowed official Huawei firmware server.";
+"error.firmware.insufficientSpace" = "Not enough free disk space (%@ available, %@ required).";
+"error.firmware.httpError" = "Firmware server returned HTTP status %d.";
+"error.firmware.sizeMismatch" = "Downloaded archive size did not match expected size (expected %@, got %@).";
+"error.firmware.invalidArchive" = "Invalid HarmonyOS firmware archive: %@";
+"error.firmware.cancelled" = "Download cancelled.";
+"error.firmware.networkError" = "Network error: %@";
+"error.firmware.fileNotFound" = "File not found.";
+"error.maintenance.runtimeUnavailable" = "Bundled maintenance runtime is not available in this build.";
+"error.maintenance.missingFile" = "Required setup file not found (%@).";
+"error.maintenance.vmStartFailed" = "Failed to start maintenance microVM: %@";
+"error.maintenance.vmStoppedWithError" = "Maintenance microVM stopped with an error: %@";
+"error.maintenance.operationFailed" = "Maintenance task (%@) failed: %@";
+"error.maintenance.missingResult" = "Maintenance task (%@) exited before reporting completion.";
+"error.maintenance.cancelled" = "Maintenance task was cancelled.";
 
 /* Open Panels */
 "panel.dataFolder.title" = "Choose Macmony Data Folder";
@@ -246,7 +420,7 @@
 "sideload.disabled.detailRestart" = "Enable Official .hap Sideloading in Settings → Devices and restart HarmonyOS PC.";
 "sideload.disabled.detail" = "Enable Official .hap Sideloading in Settings → Devices.";
 "sideload.unsupported.title" = "Unsupported File";
-"sideload.unsupported.detail" = "Drop a HarmonyOS .hap, .hsp, or .app package to install.";
+"sideload.unsupported.detail" = "Drop or open a HarmonyOS .hap, .hsp, or .app package to install.";
 "sideload.installing.title" = "Installing %@";
 "sideload.installing.preparing" = "Preparing package for HarmonyOS…";
 "sideload.installed.title" = "Installed %@";

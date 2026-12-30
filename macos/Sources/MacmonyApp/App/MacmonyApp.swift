@@ -5,10 +5,30 @@ import SwiftUI
 @MainActor
 final class MacmonyAppDelegate: NSObject, NSApplicationDelegate {
     weak var store: MacmonyAppStore?
+    private var pendingOpenURLs: [URL] = []
+
+    func attachStore(_ store: MacmonyAppStore) {
+        self.store = store
+        if !pendingOpenURLs.isEmpty {
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            store.handleExternalOpenURLs(queued)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let store {
+            store.handleExternalOpenURLs(urls)
+        } else {
+            pendingOpenURLs.append(contentsOf: urls)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -16,7 +36,7 @@ final class MacmonyAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let store, store.runState.isActive || store.runState == .stopping else {
+        guard let store, store.runState.isActive || store.runState == .stopping || store.isUpgradingRuntime else {
             return .terminateNow
         }
         store.stopVM {
@@ -35,11 +55,12 @@ struct MacmonyApplication: App {
         WindowGroup(L10n.tr("window.control.title"), id: "control") {
             ControlWindowView(store: store)
                 .onAppear {
-                    appDelegate.store = store
+                    appDelegate.attachStore(store)
                 }
         }
         .windowResizability(.contentSize)
         .commands {
+            AppLicenseCommands()
             VirtualMachineCommands(store: store)
         }
 
@@ -48,7 +69,7 @@ struct MacmonyApplication: App {
                 .frame(minWidth: 800, minHeight: 500)
                 .windowFullScreenBehavior(.enabled)
                 .onAppear {
-                    appDelegate.store = store
+                    appDelegate.attachStore(store)
                 }
         }
         .defaultLaunchBehavior(.suppressed)
@@ -74,9 +95,28 @@ struct MacmonyApplication: App {
         }
         .restorationBehavior(.disabled)
 
+        Window(L10n.tr("licenses.window.title"), id: "licenses") {
+            LicensesView()
+                .frame(minWidth: 700, minHeight: 460)
+        }
+        .defaultSize(width: 820, height: 580)
+
         Settings {
             ContainerSettingsView(store: store)
-                .frame(width: 620, height: 640)
+                .frame(width: 640, height: 650)
+        }
+    }
+}
+
+private struct AppLicenseCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Divider()
+            Button(L10n.tr("menu.app.licenses")) {
+                openWindow(id: "licenses")
+            }
         }
     }
 }
@@ -89,18 +129,23 @@ private struct VirtualMachineCommands: Commands {
         CommandMenu(L10n.tr("menu.vm.title")) {
             Button(L10n.tr("menu.vm.start")) {
                 store.startVM()
-                if store.runState.isActive {
+                if store.runState.isActive || store.isUpgradingRuntime {
                     openWindow(id: "display", value: "primary")
                 }
             }
             .keyboardShortcut("r", modifiers: [.command])
-            .disabled(store.runState.isActive || !store.profile.isReadyToBoot)
+            .disabled(
+                store.runState.isActive
+                    || store.isUpgradingRuntime
+                    || store.diskOperationInProgress
+                    || !store.profile.isReadyToBoot
+            )
 
             Button(L10n.tr("menu.vm.showDisplay")) {
                 openWindow(id: "display", value: "primary")
             }
             .keyboardShortcut("d", modifiers: [.command, .shift])
-            .disabled(!store.runState.isActive)
+            .disabled(!store.runState.isActive && !store.isUpgradingRuntime)
 
             Divider()
 
@@ -114,7 +159,7 @@ private struct VirtualMachineCommands: Commands {
                 store.stopVM()
             }
             .keyboardShortcut(".", modifiers: [.command])
-            .disabled(!store.runState.isActive)
+            .disabled(!store.runState.isActive && !store.isUpgradingRuntime)
 
             Divider()
 
@@ -123,6 +168,14 @@ private struct VirtualMachineCommands: Commands {
             }
             .keyboardShortcut("i", modifiers: [.command, .shift])
             .disabled(store.runState != .running || !store.profile.enableSideload)
+
+            Divider()
+
+            Button(L10n.tr("menu.vm.setupAssistant")) {
+                store.openOnboardingWizard()
+                openWindow(id: "control")
+            }
+            .disabled(store.runState.isActive || store.isUpgradingRuntime)
         }
     }
 }
