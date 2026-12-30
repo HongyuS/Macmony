@@ -31,6 +31,23 @@ public typealias DirectYUVBlitHandler = @Sendable (
     _ swapUV: Bool
 ) -> Bool
 
+/// Asynchronous direct host GPU blit handler for NV12/NV21/P010/YCRCB_P010 frames.
+/// Returns `true` if the Metal command buffer was committed asynchronously (in which
+/// case `completion(succeeded)` MUST be invoked exactly once after GPU completion);
+/// returns `false` if submission failed synchronously (in which case `completion`
+/// will NOT be invoked and the session falls back immediately to CPU plane delivery).
+public typealias DirectYUVBlitAsyncHandler = @Sendable (
+    _ yResID: UInt32,
+    _ uvResID: UInt32,
+    _ srcYTexture: UnsafeMutableRawPointer,
+    _ srcUVTexture: UnsafeMutableRawPointer,
+    _ width: UInt32,
+    _ height: UInt32,
+    _ is10Bit: Bool,
+    _ swapUV: Bool,
+    _ completion: @escaping @Sendable (Bool) -> Void
+) -> Bool
+
 /// Cumulative diagnostic telemetry for the host VideoToolbox AF_VSOCK service.
 public struct VideoDecoderStats: Sendable, Equatable {
     public var sessionsOpened: UInt64 = 0
@@ -129,6 +146,7 @@ public final class VideoSession: @unchecked Sendable {
     private let isProfilingEnabled: @Sendable () -> Bool
     private let directBlitHandler: DirectNV12BlitHandler?
     private let directYUVBlitHandler: DirectYUVBlitHandler?
+    private let directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler?
     private let onStatsEvent: (@Sendable (StatsEvent) -> Void)?
     private let onFinished: (@Sendable (VideoSession) -> Void)?
 
@@ -136,6 +154,9 @@ public final class VideoSession: @unchecked Sendable {
     private var metalTextureCache: CVMetalTextureCache?
     private var countedHWAccel = false
     private let stateLock = NSLock()
+    private let writeLock = NSLock()
+    private let cacheLock = NSLock()
+    private let inFlightBlitGroup = DispatchGroup()
     private var stopped = false
 
     public enum StatsEvent: Sendable {
@@ -152,6 +173,7 @@ public final class VideoSession: @unchecked Sendable {
         isProfilingEnabled: (@Sendable () -> Bool)? = nil,
         directBlitHandler: DirectNV12BlitHandler? = nil,
         directYUVBlitHandler: DirectYUVBlitHandler? = nil,
+        directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil,
         onStatsEvent: (@Sendable (StatsEvent) -> Void)? = nil,
         onFinished: (@Sendable (VideoSession) -> Void)? = nil
     ) {
@@ -162,6 +184,7 @@ public final class VideoSession: @unchecked Sendable {
         self.isProfilingEnabled = isProfilingEnabled ?? { frameProfileEnvEnabled() }
         self.directBlitHandler = directBlitHandler
         self.directYUVBlitHandler = directYUVBlitHandler
+        self.directYUVBlitAsyncHandler = directYUVBlitAsyncHandler
         self.onStatsEvent = onStatsEvent
         self.onFinished = onFinished
     }
@@ -173,6 +196,7 @@ public final class VideoSession: @unchecked Sendable {
         isProfilingEnabled: (@Sendable () -> Bool)? = nil,
         directBlitHandler: DirectNV12BlitHandler? = nil,
         directYUVBlitHandler: DirectYUVBlitHandler? = nil,
+        directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil,
         onStatsEvent: (@Sendable (StatsEvent) -> Void)? = nil,
         onFinished: (@Sendable (VideoSession) -> Void)? = nil
     ) {
@@ -183,6 +207,7 @@ public final class VideoSession: @unchecked Sendable {
         self.isProfilingEnabled = isProfilingEnabled ?? { frameProfileEnvEnabled() }
         self.directBlitHandler = directBlitHandler
         self.directYUVBlitHandler = directYUVBlitHandler
+        self.directYUVBlitAsyncHandler = directYUVBlitAsyncHandler
         self.onStatsEvent = onStatsEvent
         self.onFinished = onFinished
     }
@@ -210,12 +235,15 @@ public final class VideoSession: @unchecked Sendable {
 
     private func runLoop() {
         defer {
+            inFlightBlitGroup.wait()
             decoder?.close()
             decoder = nil
+            cacheLock.lock()
             if let cache = metalTextureCache {
                 CVMetalTextureCacheFlush(cache, 0)
                 metalTextureCache = nil
             }
+            cacheLock.unlock()
             if closeFDOnFinish {
                 Darwin.close(fd)
             } else if let conn = connectionHolder as? VZVirtioSocketConnection {
@@ -262,6 +290,7 @@ public final class VideoSession: @unchecked Sendable {
     private func handleMessage(op: VideoOp, payload: Data) -> Bool {
         switch op {
         case .open:
+            inFlightBlitGroup.wait()
             guard let req = VideoOpenRequest(decoding: payload),
                   req.isEncoder == 0,
                   let codec = VideoCodec(rawValue: req.codec) else {
@@ -272,7 +301,7 @@ public final class VideoSession: @unchecked Sendable {
                 codec: codec,
                 initialWidth: req.width,
                 initialHeight: req.height,
-                preferLazyPixelBuffer: directYUVBlitHandler != nil || directBlitHandler != nil
+                preferLazyPixelBuffer: directYUVBlitAsyncHandler != nil || directYUVBlitHandler != nil || directBlitHandler != nil
             )
             countedHWAccel = false
             onStatsEvent?(.opened(codec))
@@ -354,6 +383,65 @@ public final class VideoSession: @unchecked Sendable {
                 if req.yResID != 0,
                    req.uvResID != 0,
                    want10Bit == (frame.pixelFormat == .p010),
+                   let asyncHandler = directYUVBlitAsyncHandler,
+                   let pb = frame.pixelBufferBox?.buffer {
+                    let readyCount = dec.readyCount
+                    let colorCICP = dec.colorAspectsCICP
+                    let blitStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
+                    if submitDirectYUVBlitAsync(
+                        pixelBuffer: pb,
+                        width: frame.width,
+                        height: frame.height,
+                        is10Bit: frame.pixelFormat == .p010,
+                        swapUV: swapUV,
+                        yResID: req.yResID,
+                        uvResID: req.uvResID,
+                        handler: asyncHandler,
+                        onComplete: { [self] blitted in
+                            guard !self.isStopped() else { return }
+                            if blitted {
+                                let blitNs = profile ? (DispatchTime.now().uptimeNanoseconds &- blitStart) : 0
+                                let reply = VideoReply(
+                                    status: VideoWire.statusDirect,
+                                    err: 0,
+                                    ready: readyCount,
+                                    inflight: 0,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    pixelFormat: frame.pixelFormat,
+                                    yBytes: 0,
+                                    uvBytes: 0,
+                                    reserved: colorCICP,
+                                    pts: frame.pts
+                                )
+                                let sendStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
+                                let ok = self.sendReply(op: .output, reply)
+                                let sendNs = profile ? (DispatchTime.now().uptimeNanoseconds &- sendStart) : 0
+                                if ok {
+                                    self.onStatsEvent?(.directFrameDelivered(blitNs: blitNs, sendNs: sendNs, profiled: profile))
+                                } else {
+                                    self.stop()
+                                }
+                                return
+                            }
+                            if !self.deliverCPUFallbackFrame(
+                                frame: frame,
+                                want10Bit: want10Bit,
+                                readyCount: readyCount,
+                                colorCICP: colorCICP,
+                                profile: profile
+                            ) {
+                                self.stop()
+                            }
+                        }
+                    ) {
+                        return true
+                    }
+                }
+
+                if req.yResID != 0,
+                   req.uvResID != 0,
+                   want10Bit == (frame.pixelFormat == .p010),
                    let blitHandler = activeBlitHandler,
                    let pb = frame.pixelBufferBox?.buffer {
                     let blitStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
@@ -392,44 +480,13 @@ public final class VideoSession: @unchecked Sendable {
                     }
                 }
 
-                // Fallback (or standard AF_VSOCK path): materialize tightly packed Y/UV planes,
-                // converting 8-bit <-> 10-bit cleanly if guest switched output color mid-stream.
-                let extStart = (profile && frame.yPlane.isEmpty) ? DispatchTime.now().uptimeNanoseconds : 0
-                guard var planes = frame.materializePlanes() else {
-                    return sendReply(op: .output, VideoReply(status: VideoWire.statusError, err: -12))
-                }
-                let outPixelFormat: VideoPixelFormat = want10Bit ? .p010 : .nv12
-                if outPixelFormat != frame.pixelFormat {
-                    planes = Self.convertPlaneBitDepth(
-                        yPlane: planes.yPlane,
-                        uvPlane: planes.uvPlane,
-                        from: frame.pixelFormat,
-                        to: outPixelFormat
-                    )
-                }
-                let lazyExtNs = (profile && extStart > 0) ? (DispatchTime.now().uptimeNanoseconds &- extStart) : 0
-
-                let reply = VideoReply(
-                    status: VideoWire.statusPicture,
-                    err: 0,
-                    ready: dec.readyCount,
-                    inflight: 0,
-                    width: frame.width,
-                    height: frame.height,
-                    pixelFormat: outPixelFormat,
-                    yBytes: UInt32(planes.yPlane.count),
-                    uvBytes: UInt32(planes.uvPlane.count),
-                    reserved: dec.colorAspectsCICP,
-                    pts: frame.pts
+                return deliverCPUFallbackFrame(
+                    frame: frame,
+                    want10Bit: want10Bit,
+                    readyCount: dec.readyCount,
+                    colorCICP: dec.colorAspectsCICP,
+                    profile: profile
                 )
-                let sendStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
-                let ok = sendReply(op: .output, reply, extra1: planes.yPlane, extra2: planes.uvPlane)
-                let sendNs = profile ? (DispatchTime.now().uptimeNanoseconds &- sendStart) : 0
-                let pixelBytes = UInt64(planes.yPlane.count + planes.uvPlane.count)
-                if ok {
-                    onStatsEvent?(.frameDelivered(bytes: pixelBytes, sendNs: sendNs, extractNs: lazyExtNs, profiled: profile))
-                }
-                return ok
             case .needsResize(let w, let h):
                 return sendReply(
                     op: .output,
@@ -475,6 +532,7 @@ public final class VideoSession: @unchecked Sendable {
             }
 
         case .flush:
+            inFlightBlitGroup.wait()
             decoder?.flush()
             let dims: (width: UInt32, height: UInt32) = decoder?.dimensions ?? (width: 0, height: 0)
             return sendReply(
@@ -489,13 +547,61 @@ public final class VideoSession: @unchecked Sendable {
             )
 
         case .close:
+            inFlightBlitGroup.wait()
             decoder?.close()
             decoder = nil
             return sendReply(op: .close, VideoReply(status: VideoWire.statusNone))
         }
     }
 
-    private func ensureMetalTextureCache() -> CVMetalTextureCache? {
+    private func deliverCPUFallbackFrame(
+        frame: DecodedVideoFrame,
+        want10Bit: Bool,
+        readyCount: Int32,
+        colorCICP: UInt32,
+        profile: Bool
+    ) -> Bool {
+        // Fallback (or standard AF_VSOCK path): materialize tightly packed Y/UV planes,
+        // converting 8-bit <-> 10-bit cleanly if guest switched output color mid-stream.
+        let extStart = (profile && frame.yPlane.isEmpty) ? DispatchTime.now().uptimeNanoseconds : 0
+        guard var planes = frame.materializePlanes() else {
+            return sendReply(op: .output, VideoReply(status: VideoWire.statusError, err: -12))
+        }
+        let outPixelFormat: VideoPixelFormat = want10Bit ? .p010 : .nv12
+        if outPixelFormat != frame.pixelFormat {
+            planes = Self.convertPlaneBitDepth(
+                yPlane: planes.yPlane,
+                uvPlane: planes.uvPlane,
+                from: frame.pixelFormat,
+                to: outPixelFormat
+            )
+        }
+        let lazyExtNs = (profile && extStart > 0) ? (DispatchTime.now().uptimeNanoseconds &- extStart) : 0
+
+        let reply = VideoReply(
+            status: VideoWire.statusPicture,
+            err: 0,
+            ready: readyCount,
+            inflight: 0,
+            width: frame.width,
+            height: frame.height,
+            pixelFormat: outPixelFormat,
+            yBytes: UInt32(planes.yPlane.count),
+            uvBytes: UInt32(planes.uvPlane.count),
+            reserved: colorCICP,
+            pts: frame.pts
+        )
+        let sendStart = profile ? DispatchTime.now().uptimeNanoseconds : 0
+        let ok = sendReply(op: .output, reply, extra1: planes.yPlane, extra2: planes.uvPlane)
+        let sendNs = profile ? (DispatchTime.now().uptimeNanoseconds &- sendStart) : 0
+        let pixelBytes = UInt64(planes.yPlane.count + planes.uvPlane.count)
+        if ok {
+            onStatsEvent?(.frameDelivered(bytes: pixelBytes, sendNs: sendNs, extractNs: lazyExtNs, profiled: profile))
+        }
+        return ok
+    }
+
+    private func ensureMetalTextureCacheLocked() -> CVMetalTextureCache? {
         if let existing = metalTextureCache {
             return existing
         }
@@ -509,17 +615,15 @@ public final class VideoSession: @unchecked Sendable {
         return cache
     }
 
-    private func performDirectYUVBlit(
+    private func createCVMetalTextures(
         pixelBuffer: CVPixelBuffer,
         width: UInt32,
         height: UInt32,
-        is10Bit: Bool,
-        swapUV: Bool,
-        yResID: UInt32,
-        uvResID: UInt32,
-        handler: DirectYUVBlitHandler
-    ) -> Bool {
-        guard let cache = ensureMetalTextureCache() else { return false }
+        is10Bit: Bool
+    ) -> (cache: CVMetalTextureCache, texYRef: CVMetalTexture, texUVRef: CVMetalTexture, mtlY: MTLTexture, mtlUV: MTLTexture)? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let cache = ensureMetalTextureCacheLocked() else { return nil }
         let w = Int(width)
         let h = Int(height)
         let uvW = (w + 1) / 2
@@ -539,15 +643,120 @@ public final class VideoSession: @unchecked Sendable {
               ) == kCVReturnSuccess,
               let texUVRef = cvUV,
               let mtlUV = CVMetalTextureGetTexture(texUVRef) else {
+            return nil
+        }
+        return (cache, texYRef, texUVRef, mtlY, mtlUV)
+    }
+
+    private func submitDirectYUVBlitAsync(
+        pixelBuffer: CVPixelBuffer,
+        width: UInt32,
+        height: UInt32,
+        is10Bit: Bool,
+        swapUV: Bool,
+        yResID: UInt32,
+        uvResID: UInt32,
+        handler: DirectYUVBlitAsyncHandler,
+        onComplete: @escaping @Sendable (Bool) -> Void
+    ) -> Bool {
+        guard let created = createCVMetalTextures(
+            pixelBuffer: pixelBuffer,
+            width: width,
+            height: height,
+            is10Bit: is10Bit
+        ) else {
             return false
         }
 
-        let ok = withExtendedLifetime((texYRef, texUVRef, mtlY, mtlUV)) {
-            let yPtr = Unmanaged.passUnretained(mtlY as AnyObject).toOpaque()
-            let uvPtr = Unmanaged.passUnretained(mtlUV as AnyObject).toOpaque()
+        // Retain the CVPixelBuffer + CVMetalTextures inside a Sendable box until
+        // Metal's addCompletedHandler fires so VideoToolbox cannot recycle the
+        // backing IOSurface while the GPU blit is still reading it.
+        final class RetainedBlitInputs: @unchecked Sendable {
+            var pixelBuffer: CVPixelBuffer?
+            var texYRef: CVMetalTexture?
+            var texUVRef: CVMetalTexture?
+            var mtlY: MTLTexture?
+            var mtlUV: MTLTexture?
+            init(
+                pixelBuffer: CVPixelBuffer,
+                texYRef: CVMetalTexture,
+                texUVRef: CVMetalTexture,
+                mtlY: MTLTexture,
+                mtlUV: MTLTexture
+            ) {
+                self.pixelBuffer = pixelBuffer
+                self.texYRef = texYRef
+                self.texUVRef = texUVRef
+                self.mtlY = mtlY
+                self.mtlUV = mtlUV
+            }
+            func release() {
+                mtlY = nil
+                mtlUV = nil
+                texYRef = nil
+                texUVRef = nil
+                pixelBuffer = nil
+            }
+        }
+        let retained = RetainedBlitInputs(
+            pixelBuffer: pixelBuffer,
+            texYRef: created.texYRef,
+            texUVRef: created.texUVRef,
+            mtlY: created.mtlY,
+            mtlUV: created.mtlUV
+        )
+
+        let yPtr = Unmanaged.passUnretained(created.mtlY as AnyObject).toOpaque()
+        let uvPtr = Unmanaged.passUnretained(created.mtlUV as AnyObject).toOpaque()
+
+        inFlightBlitGroup.enter()
+        let submitted = handler(yResID, uvResID, yPtr, uvPtr, width, height, is10Bit, swapUV) { [self, retained] ok in
+            retained.release()
+            self.cacheLock.lock()
+            if let cache = self.metalTextureCache {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+            self.cacheLock.unlock()
+            onComplete(ok)
+            self.inFlightBlitGroup.leave()
+        }
+        if !submitted {
+            retained.release()
+            inFlightBlitGroup.leave()
+            cacheLock.lock()
+            CVMetalTextureCacheFlush(created.cache, 0)
+            cacheLock.unlock()
+        }
+        return submitted
+    }
+
+    private func performDirectYUVBlit(
+        pixelBuffer: CVPixelBuffer,
+        width: UInt32,
+        height: UInt32,
+        is10Bit: Bool,
+        swapUV: Bool,
+        yResID: UInt32,
+        uvResID: UInt32,
+        handler: DirectYUVBlitHandler
+    ) -> Bool {
+        guard let created = createCVMetalTextures(
+            pixelBuffer: pixelBuffer,
+            width: width,
+            height: height,
+            is10Bit: is10Bit
+        ) else {
+            return false
+        }
+
+        let ok = withExtendedLifetime((created.texYRef, created.texUVRef, created.mtlY, created.mtlUV)) {
+            let yPtr = Unmanaged.passUnretained(created.mtlY as AnyObject).toOpaque()
+            let uvPtr = Unmanaged.passUnretained(created.mtlUV as AnyObject).toOpaque()
             return handler(yResID, uvResID, yPtr, uvPtr, width, height, is10Bit, swapUV)
         }
-        CVMetalTextureCacheFlush(cache, 0)
+        cacheLock.lock()
+        CVMetalTextureCacheFlush(created.cache, 0)
+        cacheLock.unlock()
         return ok
     }
 
@@ -595,6 +804,8 @@ public final class VideoSession: @unchecked Sendable {
         extra1: Data? = nil,
         extra2: Data? = nil
     ) -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         let repBytes = reply.encode()
         let e1Count = extra1?.count ?? 0
         let e2Count = extra2?.count ?? 0
@@ -704,6 +915,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
     private var profilingFlag = frameProfileEnvEnabled()
     private var directBlitClosure: DirectNV12BlitHandler?
     private var directYUVBlitClosure: DirectYUVBlitHandler?
+    private var directYUVBlitAsyncClosure: DirectYUVBlitAsyncHandler?
     private var decodeSamples = BoundedLatencyRing()
     private var extractSamples = BoundedLatencyRing()
     private var directBlitSamples = BoundedLatencyRing()
@@ -711,10 +923,12 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
 
     public init(
         directNV12BlitHandler: DirectNV12BlitHandler? = nil,
-        directYUVBlitHandler: DirectYUVBlitHandler? = nil
+        directYUVBlitHandler: DirectYUVBlitHandler? = nil,
+        directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? = nil
     ) {
         self.directBlitClosure = directNV12BlitHandler
         self.directYUVBlitClosure = directYUVBlitHandler
+        self.directYUVBlitAsyncClosure = directYUVBlitAsyncHandler
         super.init()
         internalStats.profilingEnabled = profilingFlag
     }
@@ -741,6 +955,19 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         set {
             lock.lock()
             directYUVBlitClosure = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Sets or clears the asynchronous host GPU zero-copy NV12/NV21/P010/YCRCB_P010 blit handler.
+    public var directYUVBlitAsyncHandler: DirectYUVBlitAsyncHandler? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return directYUVBlitAsyncClosure
+        }
+        set {
+            lock.lock()
+            directYUVBlitAsyncClosure = newValue
             lock.unlock()
         }
     }
@@ -822,6 +1049,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         lock.lock()
         let blitHandler = directBlitClosure
         let yuvBlitHandler = directYUVBlitClosure
+        let yuvBlitAsyncHandler = directYUVBlitAsyncClosure
         lock.unlock()
         let session = VideoSession(
             connection: connection,
@@ -830,6 +1058,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
             },
             directBlitHandler: blitHandler,
             directYUVBlitHandler: yuvBlitHandler,
+            directYUVBlitAsyncHandler: yuvBlitAsyncHandler,
             onStatsEvent: { [weak self] event in
                 self?.record(event)
             },
@@ -854,6 +1083,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
         lock.lock()
         let blitHandler = directBlitClosure
         let yuvBlitHandler = directYUVBlitClosure
+        let yuvBlitAsyncHandler = directYUVBlitAsyncClosure
         lock.unlock()
         let session = VideoSession(
             fileDescriptor: fileDescriptor,
@@ -863,6 +1093,7 @@ public final class VideoSocketService: NSObject, VZVirtioSocketListenerDelegate,
             },
             directBlitHandler: blitHandler,
             directYUVBlitHandler: yuvBlitHandler,
+            directYUVBlitAsyncHandler: yuvBlitAsyncHandler,
             onStatsEvent: { [weak self] event in
                 self?.record(event)
             },

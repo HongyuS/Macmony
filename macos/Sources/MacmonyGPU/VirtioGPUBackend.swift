@@ -190,6 +190,20 @@ public protocol VirtioGPURendererBackend: AnyObject, Sendable {
         is10Bit: Bool,
         swapUV: Bool
     ) -> Bool
+
+    /// Asynchronous variant of `blitNV12MetalTextures` that commits the Metal blit without
+    /// waiting for GPU completion and invokes `completion(succeeded)` from Metal's completion handler.
+    func blitNV12MetalTexturesAsync(
+        yResourceID: UInt32,
+        uvResourceID: UInt32,
+        srcYTexture: UnsafeMutableRawPointer,
+        srcUVTexture: UnsafeMutableRawPointer,
+        width: UInt32,
+        height: UInt32,
+        is10Bit: Bool,
+        swapUV: Bool,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) -> Bool
 }
 
 public extension VirtioGPURendererBackend {
@@ -205,6 +219,17 @@ public extension VirtioGPURendererBackend {
         height: UInt32,
         is10Bit: Bool,
         swapUV: Bool
+    ) -> Bool { false }
+    func blitNV12MetalTexturesAsync(
+        yResourceID: UInt32,
+        uvResourceID: UInt32,
+        srcYTexture: UnsafeMutableRawPointer,
+        srcUVTexture: UnsafeMutableRawPointer,
+        width: UInt32,
+        height: UInt32,
+        is10Bit: Bool,
+        swapUV: Bool,
+        completion: @escaping @Sendable (Bool) -> Void
     ) -> Bool { false }
 }
 

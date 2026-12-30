@@ -1284,4 +1284,136 @@ struct MacmonyVideoTests {
 
         #expect(rpc(.close, payload: Data())?.0.status == VideoWire.statusNone)
     }
+
+    @Test("VideoSocketService async direct YUV blit delivers statusDirect on GPU success and falls back to CPU on GPU error")
+    func videoSocketServiceAsyncDirectBlitAndFallback() throws {
+        let width: UInt32 = 320
+        let height: UInt32 = 240
+        let units = try encodeSyntheticAnnexBFrames(
+            codec: .hevc,
+            width: Int(width),
+            height: Int(height),
+            frameCount: 2,
+            lumaValues: [0x48, 0xA8]
+        )
+        #expect(units.count == 2)
+
+        var fds: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let clientFD = fds[0]
+        let serverFD = fds[1]
+        defer { Darwin.close(clientFD) }
+
+        final class AsyncBlitCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callIndex = 0
+            func next() -> Int {
+                lock.lock(); defer { lock.unlock() }
+                let cur = callIndex
+                callIndex += 1
+                return cur
+            }
+        }
+        let counter = AsyncBlitCounter()
+        let asyncQueue = DispatchQueue(label: "org.macmony.test.async-blit")
+
+        let service = VideoSocketService(
+            directYUVBlitAsyncHandler: { yResID, uvResID, _, _, w, h, is10Bit, swapUV, completion in
+                guard yResID == 101 && uvResID == 102 && w == width && h == height && !is10Bit && !swapUV else {
+                    return false
+                }
+                let call = counter.next()
+                asyncQueue.asyncAfter(deadline: .now() + .milliseconds(5)) {
+                    // First frame succeeds on GPU; second simulates GPU blit error to exercise CPU fallback.
+                    completion(call == 0)
+                }
+                return true
+            }
+        )
+        service.profilingEnabled = true
+        _ = service.attachTestSession(fileDescriptor: serverFD, closeOnFinish: true)
+
+        func sendAll(_ data: Data) -> Bool {
+            data.withUnsafeBytes { raw in
+                var off = 0
+                while off < data.count {
+                    let n = Darwin.send(clientFD, raw.baseAddress!.advanced(by: off), data.count - off, 0)
+                    if n <= 0 { return false }
+                    off += n
+                }
+                return true
+            }
+        }
+        func recvAll(_ count: Int) -> Data? {
+            var d = Data(count: count)
+            var got = 0
+            let ok = d.withUnsafeMutableBytes { raw -> Bool in
+                while got < count {
+                    let n = Darwin.recv(clientFD, raw.baseAddress!.advanced(by: got), count - got, 0)
+                    if n <= 0 { return false }
+                    got += n
+                }
+                return true
+            }
+            return ok ? d : nil
+        }
+        func rpc(_ op: VideoOp, payload: Data) -> (VideoReply, Data)? {
+            let hdr = VideoPacketHeader(op: op, payloadLength: UInt32(payload.count)).encode()
+            guard sendAll(hdr), (payload.isEmpty || sendAll(payload)) else { return nil }
+            guard let rHdrData = recvAll(VideoWire.headerSize),
+                  let rHdr = VideoPacketHeader(decoding: rHdrData),
+                  rHdr.isValid,
+                  let rBody = recvAll(Int(rHdr.payloadLength)),
+                  let rep = VideoReply(decoding: rBody) else {
+                return nil
+            }
+            let extra = rBody.count > VideoWire.replySize ? Data(rBody[VideoWire.replySize...]) : Data()
+            return (rep, extra)
+        }
+
+        let openReq = VideoOpenRequest(codec: .hevc, isEncoder: false, width: width, height: height).encode()
+        #expect(rpc(.open, payload: openReq)?.0.status == VideoWire.statusNone)
+
+        // Frame 0: async GPU blit succeeds -> 0-byte statusDirect reply.
+        var inReq0 = VideoInRequest(
+            pts: 0, flags: 0, color: 24, width: width, height: height, dataLength: UInt32(units[0].count)
+        ).encode()
+        inReq0.append(units[0])
+        #expect(rpc(.input, payload: inReq0)?.0.status == VideoWire.statusNone)
+
+        let outReq = VideoOutRequest(
+            color: 24, eos: false, wait: false,
+            width: width, height: height, stride: width,
+            yResID: 101, uvResID: 102
+        ).encode()
+        let res0 = rpc(.output, payload: outReq)
+        #expect(res0?.0.status == VideoWire.statusDirect)
+        #expect(res0?.0.yBytes == 0)
+        #expect(res0?.0.uvBytes == 0)
+        #expect(res0?.1.isEmpty == true)
+
+        // Frame 1: async GPU blit reports failure -> automatic CPU fallback with valid pixels.
+        var inReq1 = VideoInRequest(
+            pts: 20_000, flags: 0, color: 24, width: width, height: height, dataLength: UInt32(units[1].count)
+        ).encode()
+        inReq1.append(units[1])
+        #expect(rpc(.input, payload: inReq1)?.0.status == VideoWire.statusNone)
+
+        let res1 = rpc(.output, payload: outReq)
+        let expectedY = Int(width * height)
+        let expectedUV = Int(width * height / 2)
+        #expect(res1?.0.status == VideoWire.statusPicture)
+        #expect(res1?.0.yBytes == UInt32(expectedY))
+        #expect(res1?.0.uvBytes == UInt32(expectedUV))
+        #expect(res1?.1.count == expectedY + expectedUV)
+        if let payload = res1?.1, payload.count == expectedY + expectedUV {
+            #expect(abs(Int(payload[expectedY / 2]) - 0xA8) <= 20)
+        }
+
+        #expect(rpc(.flush, payload: Data())?.0.status == VideoWire.statusNone)
+        #expect(rpc(.close, payload: Data())?.0.status == VideoWire.statusNone)
+        #expect(service.stats.directFramesDelivered == 1)
+        #expect(service.stats.framesDelivered == 2)
+        #expect(service.stats.directBlitSampleCount == 1)
+    }
 }
