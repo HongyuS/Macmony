@@ -1,0 +1,1112 @@
+import AppKit
+import Foundation
+import MacmonyDisplay
+import MacmonyGPU
+import MacmonySideload
+import MacmonyVMM
+import MacmonyVideo
+import Metal
+import Observation
+import UniformTypeIdentifiers
+
+/// Main-actor observable store driving the `MacmonyApp` VM lifecycle, full-bleed display presentation,
+/// low-latency evdev input dispatch, clipboard synchronization, and `.hap` sideloading.
+@MainActor
+@Observable
+public final class MacmonyAppStore {
+    public var profile: ContainerProfile {
+        didSet {
+            profile.save()
+            attachedMetalView?.preferredFramesPerSecond = max(60, profile.refreshHz)
+            attachedMetalView?.autoResizeGuestDisplay = true
+            attachedMetalView?.rememberWindowState = profile.rememberWindowState
+            attachedMetalView?.enableRetinaHiDPI = profile.enableRetinaHiDPI
+            attachedMetalView?.enableEDR = profile.enableEDR
+            if oldValue.rememberWindowState && !profile.rememberWindowState {
+                DisplayWindowFrameStore.clear()
+            }
+            if runState.isActive && oldValue.networkMode != profile.networkMode {
+                let connected = (profile.networkMode == .nat)
+                if vm?.setNetworkConnected(connected) == true {
+                    lastStatusMessage = connected
+                        ? L10n.tr("store.status.networkConnected")
+                        : L10n.tr("store.status.networkDisconnected")
+                }
+            }
+            if !runState.isActive {
+                currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
+            }
+            if oldValue.rootfsDiskPath != profile.rootfsDiskPath {
+                refreshDiskUsage()
+            }
+        }
+    }
+    public var runState: VMRunState = .stopped
+    public var isRebooting: Bool = false
+    public var isDisplayFullScreen: Bool = false
+    public var sideloadBanner: SideloadBanner?
+
+    // Storage management state
+    public var diskUsage: DiskUsageInfo?
+    public var hasFactoryBaseImage: Bool = false
+    public var diskOperationInProgress: Bool = false
+    public var diskOperationStatus: String = ""
+    public var diskOperationError: String?
+
+    // Live telemetry (published at 2 Hz only when values change)
+    public var liveFPS: Double = 0.0
+    public var zeroCopyFrameCount: Int = 0
+    public var vsockCopyFrameCount: Int = 0
+    public var gpuCommandsProcessed: UInt64 = 0
+    public var videoFramesDecoded: UInt64 = 0
+    public var currentResolution: String = "1280 × 800"
+    public var activeDPI: Int = 160
+    public var hostDisplayCapabilities: DisplayCapabilities = DisplayCapabilities()
+    public var activeEDRGain: Float = 1.0
+    public var activeColorSpace: DisplayColorSpace = .sRGB
+    public var clipboardConnected: Bool = false
+    public var inputConnected: Bool = false
+    public var sideloadConnected: Bool = false
+    public var saveRestoreSupported: Bool = false
+    public var lastStatusMessage: String = L10n.tr("store.status.ready")
+
+    /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
+    public var onInstallDroppedHAP: ((URL) -> Void)?
+
+    private var vm: MacmonyVirtualMachine?
+    private let inputBridge = ActiveVMInputBridge()
+    @ObservationIgnored private let displayBridge = OffMainThreadDisplayBridge()
+    private var virglBackend: VirglRendererBackend?
+    private var sideloadCoordinator: SideloadCoordinator?
+    private var pasteboardSync: HostPasteboardSynchronizer?
+    private var telemetryTimer: Timer?
+    private weak var attachedMetalView: DisplayMetalView?
+    @ObservationIgnored private var bootGeometry: DisplayGeometry?
+    @ObservationIgnored private var vmStartTime: Date?
+    @ObservationIgnored private var userRequestedStop: Bool = false
+    @ObservationIgnored private var pendingStopCompletions: [@MainActor @Sendable () -> Void] = []
+    private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+
+    public init(profile: ContainerProfile = .resolvedDefault()) {
+        self.profile = profile
+        self.currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
+        self.activeDPI = profile.effectiveDPI
+        if !profile.isReadyToBoot, let missing = profile.missingPathsSummary {
+            self.lastStatusMessage = missing
+        }
+        refreshDiskUsage()
+    }
+
+    // MARK: - Storage Inspection & Management
+
+    public func refreshDiskUsage() {
+        guard !profile.rootfsDiskPath.isEmpty else {
+            diskUsage = nil
+            hasFactoryBaseImage = false
+            return
+        }
+        let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        diskUsage = try? DiskImageManager.inspect(at: diskURL)
+        let baseURL = DiskImageManager.factoryBaseURL(for: diskURL)
+        hasFactoryBaseImage = FileManager.default.fileExists(atPath: baseURL.path)
+            && baseURL.standardizedFileURL.path != diskURL.standardizedFileURL.path
+    }
+
+    public func expandRootfsDisk(toGB targetGB: Int) {
+        guard !runState.isActive && runState != .stopping && !diskOperationInProgress else { return }
+        let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        diskOperationInProgress = true
+        diskOperationError = nil
+        diskOperationStatus = L10n.fmt("store.disk.preparingExpand", targetGB)
+
+        let onProgress: @Sendable (String) -> Void = { [weak self] stage in
+            Task { @MainActor [weak self] in
+                self?.diskOperationStatus = stage
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let updated = try DiskImageManager.expandExt4Disk(at: diskURL, toGB: targetGB, onProgress: onProgress)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.diskUsage = updated
+                    self.diskOperationInProgress = false
+                    self.diskOperationStatus = L10n.fmt("store.disk.expandedTo", updated.formattedLogical)
+                    self.lastStatusMessage = self.diskOperationStatus
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.diskOperationInProgress = false
+                    self.diskOperationStatus = ""
+                    self.diskOperationError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func resetRootfsToFactoryBase() {
+        guard !runState.isActive && runState != .stopping && !diskOperationInProgress else { return }
+        let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+        let saveURL = profile.saveStatePath.isEmpty ? nil : URL(fileURLWithPath: profile.saveStatePath)
+        diskOperationInProgress = true
+        diskOperationError = nil
+        diskOperationStatus = L10n.tr("store.disk.cloningFactory")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let updated = try DiskImageManager.resetToFactoryBase(diskURL: diskURL, saveStateURL: saveURL)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.diskUsage = updated
+                    self.diskOperationInProgress = false
+                    self.diskOperationStatus = L10n.tr("store.disk.resetFactoryDone")
+                    self.lastStatusMessage = self.diskOperationStatus
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.diskOperationInProgress = false
+                    self.diskOperationStatus = ""
+                    self.diskOperationError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func attachMetalView(_ view: DisplayMetalView) {
+        attachedMetalView = view
+        view.preferredFramesPerSecond = max(60, profile.refreshHz)
+        view.autoResizeGuestDisplay = true
+        view.rememberWindowState = profile.rememberWindowState
+        view.enableRetinaHiDPI = profile.enableRetinaHiDPI
+        view.enableEDR = profile.enableEDR
+
+        let bridge = inputBridge
+        view.onInputPackets = { packets in
+            bridge.sendInputPacketsAsync(packets)
+        }
+        view.onCommitText = { text in
+            bridge.commitIMETextAsync(text)
+        }
+        view.onDisplayLinkVsync = { tsNs in
+            bridge.emitExternalVsync(timestampNs: tsNs)
+        }
+        view.onDisplayResizeRequested = { [weak self] newGeometry in
+            Task { @MainActor [weak self] in
+                self?.handleDynamicResize(newGeometry)
+            }
+        }
+        view.onDisplayCapabilitiesChanged = { [weak self] caps in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hostDisplayCapabilities = caps
+                self.inputBridge.updateDisplayCapabilitiesAsync(caps)
+            }
+        }
+        view.onFullScreenStateChanged = { [weak self] fullScreen in
+            self?.isDisplayFullScreen = fullScreen
+        }
+        view.onWindowFramePersistRequested = { [weak self] frame in
+            guard let self, self.profile.rememberWindowState else { return }
+            DisplayWindowFrameStore.save(frame)
+        }
+        let initialCaps = view.refreshHostDisplayCapabilities()
+        self.hostDisplayCapabilities = initialCaps
+        self.inputBridge.updateDisplayCapabilitiesAsync(initialCaps)
+        view.onWindowWillClose = { [weak self] in
+            guard let self else { return }
+            self.isDisplayFullScreen = false
+            self.displayBridge.detachView()
+            self.vm?.setExternalVsyncEnabled(false)
+            guard self.runState.isActive else { return }
+            self.stopVM()
+        }
+        let fallbackSize = NSSize(width: profile.width, height: profile.height)
+        if profile.rememberWindowState, let savedFrame = DisplayWindowFrameStore.load() {
+            view.configureRestoredWindowFrame(savedFrame, fallbackLogicalSize: fallbackSize)
+        } else {
+            view.configureInitialWindowContentSize(fallbackSize)
+        }
+
+        if let bootGeo = bootGeometry {
+            view.setBootGeometry(bootGeo)
+        }
+        displayBridge.attachView(view)
+        vm?.setExternalVsyncEnabled(true)
+        view.claimResponderFocus()
+    }
+
+    public func toggleDisplayFullScreen() {
+        attachedMetalView?.toggleFullScreen()
+    }
+
+    // MARK: - Path Pickers & Discovery
+
+    public func autoDetectDataDirectory() {
+        var fresh = ContainerProfile.resolvedDefault(
+            defaults: UserDefaults(suiteName: "org.macmony.app.autodetect.empty") ?? .standard
+        )
+        fresh.cpuCount = profile.cpuCount
+        fresh.memoryMB = profile.memoryMB
+        fresh.refreshHz = profile.refreshHz
+        fresh.width = profile.width
+        fresh.height = profile.height
+        fresh.enableRetinaHiDPI = profile.enableRetinaHiDPI
+        fresh.dpiScaleMode = profile.dpiScaleMode
+        fresh.enableEDR = profile.enableEDR
+        fresh.enableHardwareGPU = profile.enableHardwareGPU
+        fresh.vulkanBackend = profile.vulkanBackend
+        fresh.gpuSharedMemoryMB = profile.gpuSharedMemoryMB
+        fresh.enableVideoToolbox = profile.enableVideoToolbox
+        fresh.enableVulkanValidation = profile.enableVulkanValidation
+        fresh.autoResizeDisplay = true
+        fresh.rememberWindowState = profile.rememberWindowState
+        fresh.networkMode = profile.networkMode
+        fresh.macAddress = profile.macAddress
+        fresh.enableAudio = profile.enableAudio
+        fresh.enableClipboard = profile.enableClipboard
+        fresh.enableSideload = profile.enableSideload
+        fresh.sharedFolderPath = profile.sharedFolderPath
+        fresh.sharedFolderReadOnly = profile.sharedFolderReadOnly
+        profile = fresh
+        lastStatusMessage = profile.isReadyToBoot
+            ? L10n.tr("store.status.autoDetected")
+            : (profile.missingPathsSummary ?? L10n.tr("store.status.filesNotFound"))
+    }
+
+    public func randomizeMACAddress() {
+        profile.macAddress = ContainerProfile.randomLocallyAdministeredMAC()
+    }
+
+    public func chooseDataFolder() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("panel.dataFolder.title")
+        panel.message = L10n.tr("panel.dataFolder.message")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if !profile.dataDirectoryPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: profile.dataDirectoryPath)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            var updated = profile
+            updated.applyDataDirectory(url)
+            profile = updated
+            lastStatusMessage = profile.isReadyToBoot
+                ? L10n.fmt("store.status.loadedDataFolder", url.lastPathComponent)
+                : (profile.missingPathsSummary ?? L10n.tr("store.status.selectedFolder"))
+        }
+    }
+
+    public func browseFile(title: String, initialPath: String, assign: (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if !initialPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initialPath).deletingLastPathComponent()
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            assign(url.path)
+        }
+    }
+
+    public func browseDirectory(title: String, initialPath: String, assign: (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if !initialPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initialPath)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            assign(url.path)
+        }
+    }
+
+    public func chooseHAPPackageToSideload() {
+        guard profile.enableSideload else {
+            sideloadBanner = SideloadBanner(
+                title: L10n.tr("sideload.disabled.title"),
+                detail: L10n.tr("sideload.disabled.detailRestart"),
+                isError: true
+            )
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("panel.installApp.title")
+        panel.message = L10n.tr("panel.installApp.message")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            _ = handleDroppedFileURLs(panel.urls)
+        }
+    }
+
+    // MARK: - VM Lifecycle
+
+    public func startVM(restoreFromSavedState: Bool = false) {
+        guard !runState.isActive else { return }
+        guard profile.isReadyToBoot else {
+            let msg = profile.missingPathsSummary ?? L10n.tr("store.status.selectValidPaths")
+            runState = .error(msg)
+            lastStatusMessage = msg
+            return
+        }
+
+        // Ensure any prior VM / renderer resources are fully released before re-initializing.
+        cleanupResources()
+
+        let bootW = profile.effectiveBootWidth
+        let bootH = profile.effectiveBootHeight
+        let bootDPI = profile.effectiveDPI
+
+        runState = .starting
+        vmStartTime = Date()
+        userRequestedStop = false
+        lastStatusMessage = restoreFromSavedState
+            ? L10n.tr("store.status.restoringState")
+            : L10n.tr("store.status.starting")
+        displayBridge.resetCounters(width: bootW, height: bootH)
+        zeroCopyFrameCount = 0
+        vsockCopyFrameCount = 0
+        videoFramesDecoded = 0
+        liveFPS = 0.0
+        currentResolution = "\(bootW) × \(bootH)"
+        activeDPI = bootDPI
+
+        do {
+            var machineIDData: Data? = nil
+            var macAddr = profile.macAddress
+            let saveURL = URL(fileURLWithPath: profile.saveStatePath)
+
+            if restoreFromSavedState {
+                let sidecarURL = VMSavedStateMetadata.sidecarURL(for: saveURL)
+                if let data = try? Data(contentsOf: sidecarURL),
+                   let meta = try? JSONDecoder().decode(VMSavedStateMetadata.self, from: data),
+                   let id = meta.makeMachineIdentifier()
+                {
+                    machineIDData = id.dataRepresentation
+                    macAddr = meta.macAddress
+                }
+            }
+
+            let backend: VirglRendererBackend?
+            if profile.enableHardwareGPU {
+                backend = try VirglRendererBackend(
+                    vulkanBackend: profile.vulkanBackend.rawValue,
+                    enableValidation: profile.enableVulkanValidation
+                )
+            } else {
+                backend = nil
+            }
+            self.virglBackend = backend
+
+            let vkCmd = profile.enableHardwareGPU
+                ? "macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_virtio.so"
+                : "macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_lvp.so"
+            let sharedRoCmd = (profile.sharedFolderExists && profile.sharedFolderReadOnly) ? " macmony.shared_ro=1" : ""
+            let cmdline = "console=hvc0 rdinit=/init macmony.root=/dev/vda virtio_snd.pcm_buffer_ms=320 macmony.display_size=\(bootW)x\(bootH) macmony.dpi=\(bootDPI)\(sharedRoCmd) \(vkCmd)"
+
+            let sideloadDirURL: URL?
+            if profile.enableSideload && !profile.sideloadDirPath.isEmpty {
+                let dirURL = URL(fileURLWithPath: profile.sideloadDirPath)
+                let coordinator = SideloadCoordinator(sideloadDirectory: dirURL)
+                try coordinator.prepareTrustBeforeBoot()
+                self.sideloadCoordinator = coordinator
+                sideloadDirURL = dirURL
+            } else {
+                self.sideloadCoordinator = nil
+                sideloadDirURL = nil
+            }
+
+            var extraShares: [SharedDirectoryMount] = []
+            if profile.sharedFolderExists {
+                extraShares.append(
+                    SharedDirectoryMount(
+                        tag: "shared",
+                        hostURL: URL(fileURLWithPath: profile.sharedFolderPath),
+                        readOnly: profile.sharedFolderReadOnly
+                    )
+                )
+            }
+
+            let vmOptions = MacmonyVMOptions(
+                kernelURL: URL(fileURLWithPath: profile.kernelPath),
+                initrdURL: profile.initrdPath.isEmpty ? nil : URL(fileURLWithPath: profile.initrdPath),
+                commandLine: cmdline,
+                cpuCount: profile.cpuCount,
+                memorySizeBytes: UInt64(profile.memoryMB) * 1024 * 1024,
+                sharedDirectories: extraShares,
+                blockDevices: [BlockDeviceAttachment(imageURL: URL(fileURLWithPath: profile.rootfsDiskPath), readOnly: false)],
+                sideloadDirectoryURL: sideloadDirURL,
+                enableNATNetwork: profile.networkMode == .nat,
+                attachDisconnectedNetworkDevice: true,
+                macAddress: macAddr,
+                machineIdentifierData: machineIDData,
+                enableAudio: profile.enableAudio,
+                enableClipboard: profile.enableClipboard,
+                enableVideoToolbox: profile.enableVideoToolbox,
+                enableSideload: profile.enableSideload,
+                enableCustomVirtioGPU: profile.enableHardwareGPU,
+                customVirtioGPUSharedMemoryBytes: UInt64(profile.gpuSharedMemoryMB) * 1024 * 1024
+            )
+
+            let geometry = DisplayGeometry(
+                width: UInt32(bootW),
+                height: UInt32(bootH),
+                refreshHz: UInt32(profile.refreshHz),
+                dpi: UInt32(bootDPI)
+            )
+
+            let serialLogURL = URL(fileURLWithPath: profile.rootfsDiskPath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("last-boot-serial.log")
+
+            let initialCaps = attachedMetalView?.refreshHostDisplayCapabilities()
+                ?? DisplayCapabilities.capture(from: NSScreen.main, enableEDR: profile.enableEDR)
+            self.hostDisplayCapabilities = initialCaps
+
+            let instance = try MacmonyVirtualMachine(
+                options: vmOptions,
+                displayGeometry: geometry,
+                displayCapabilities: initialCaps,
+                virtioGPUBackend: backend,
+                serialLogURL: serialLogURL,
+                echoSerialToStdout: false
+            )
+            self.vm = instance
+            self.inputBridge.setVM(instance)
+            self.saveRestoreSupported = instance.saveRestoreSupported
+
+            let metalDevice = attachedMetalView?.device ?? defaultMetalDevice
+            let dispBridge = displayBridge
+            if attachedMetalView != nil {
+                instance.setExternalVsyncEnabled(true)
+            }
+
+            instance.onDisplayHandshake = { [weak self] geo in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.bootGeometry == nil {
+                        self.bootGeometry = geo
+                        self.activeDPI = Int(geo.dpi)
+                        self.attachedMetalView?.setBootGeometry(geo)
+                    }
+                }
+            }
+            // Off-main-thread frame submission directly to CAMetalDisplayLink renderer (zero main-thread hops).
+            instance.onFrame = { frame in
+                dispBridge.submitCPUFrame(frame)
+            }
+            instance.onResourceFrameAsync = { [weak instance] seq, resource, done in
+                guard let gpuHost = instance?.virtioGPUHost else {
+                    done()
+                    return
+                }
+                let submittedAtNs = FrameProfiler.nowNs()
+                let opaque = resource.format.isOpaqueFormat
+                    || (resource.flags & DisplayWireProtocol.frameFlagOpaque) != 0
+                if let texture = gpuHost.exportZeroCopyTexture(for: resource, device: metalDevice) {
+                    dispBridge.submitTexture(
+                        texture,
+                        width: Int(resource.logicalWidth),
+                        height: Int(resource.logicalHeight),
+                        forceOpaqueAlpha: opaque,
+                        edrGain: resource.edrGain,
+                        colorSpace: resource.colorSpace,
+                        submittedAtNs: submittedAtNs,
+                        onSnapshotCompleted: done
+                    )
+                } else if let frame = gpuHost.captureZeroCopyFrame(for: resource, seq: seq) {
+                    dispBridge.submitCPUFrame(frame, submittedAtNs: submittedAtNs)
+                    done()
+                } else {
+                    done()
+                }
+            }
+            instance.onCursorUpdate = { update in
+                dispBridge.submitCursor(update)
+            }
+            instance.onInputClientConnected = { [weak self] _ in
+                Task { @MainActor [weak self] in self?.inputConnected = true }
+            }
+            instance.onInputClientDisconnected = { [weak self] in
+                Task { @MainActor [weak self] in self?.inputConnected = false }
+            }
+            if profile.enableClipboard {
+                instance.onClipboardClientConnected = { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.clipboardConnected = true }
+                }
+                instance.onGuestClipboardText = { [weak self] text in
+                    Task { @MainActor [weak self] in
+                        self?.pasteboardSync?.applyGuestText(text)
+                    }
+                }
+                instance.onHostClipboardRequested = {
+                    NSPasteboard.general.string(forType: .string)
+                }
+                let bridge = inputBridge
+                let sync = HostPasteboardSynchronizer { hostText in
+                    bridge.sendClipboardTextAsync(hostText)
+                }
+                sync.start()
+                self.pasteboardSync = sync
+            }
+            if profile.enableSideload {
+                instance.onSideloadClientConnected = { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.sideloadConnected = true }
+                }
+                instance.onSideloadClientDisconnected = { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.sideloadConnected = false }
+                }
+            }
+            instance.onVMStopped = { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    self?.handleVMStopped(reason)
+                }
+            }
+
+            if restoreFromSavedState {
+                try instance.restoreMachineState(from: saveURL)
+                try instance.resume()
+            } else {
+                try instance.start()
+            }
+
+            runState = .running
+            lastStatusMessage = restoreFromSavedState
+                ? L10n.tr("store.status.restoredRunning")
+                : L10n.tr("store.status.running")
+            startTelemetryTimer()
+        } catch {
+            cleanupResources()
+            runState = .error(error.localizedDescription)
+            lastStatusMessage = error.localizedDescription
+        }
+    }
+
+    public func stopVM(completion: (@MainActor @Sendable () -> Void)? = nil) {
+        if let completion {
+            pendingStopCompletions.append(completion)
+        }
+        guard let instance = vm else {
+            runState = .stopped
+            drainStopCompletions()
+            return
+        }
+        guard runState != .stopping else { return }
+        userRequestedStop = true
+        runState = .stopping
+        lastStatusMessage = L10n.tr("store.status.shuttingDown")
+        attachedMetalView?.releaseAllPressedKeys()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            instance.stopGracefully(graceSeconds: 8.0)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.runState == .stopping {
+                    self.handleVMStopped(.guestStoppedCleanly)
+                }
+            }
+        }
+    }
+
+    public func togglePauseResume() {
+        guard let instance = vm else { return }
+        do {
+            if runState == .running {
+                attachedMetalView?.releaseAllPressedKeys()
+                try instance.pause()
+                runState = .paused
+                lastStatusMessage = L10n.tr("store.status.paused")
+            } else if runState == .paused {
+                try instance.resume()
+                runState = .running
+                lastStatusMessage = L10n.tr("store.status.resumed")
+                attachedMetalView?.claimResponderFocus()
+            }
+        } catch {
+            lastStatusMessage = error.localizedDescription
+        }
+    }
+
+    public func saveVMState() {
+        guard let instance = vm, runState == .running || runState == .paused else { return }
+        let saveURL = URL(fileURLWithPath: profile.saveStatePath)
+        do {
+            let wasRunning = (runState == .running)
+            if wasRunning {
+                attachedMetalView?.releaseAllPressedKeys()
+                try instance.pause()
+                runState = .paused
+            }
+            try instance.saveMachineState(to: saveURL)
+            lastStatusMessage = L10n.fmt("store.status.savedState", saveURL.lastPathComponent)
+            if wasRunning {
+                try instance.resume()
+                runState = .running
+            }
+        } catch {
+            lastStatusMessage = L10n.fmt("store.status.saveStateFailed", error.localizedDescription)
+        }
+    }
+
+    // MARK: - Sideloading
+
+    public func handleDroppedFileURLs(_ urls: [URL]) -> Bool {
+        let supported = urls.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "hap" || ext == "hsp" || ext == "app"
+        }
+        guard let first = supported.first else {
+            sideloadBanner = SideloadBanner(
+                title: L10n.tr("sideload.unsupported.title"),
+                detail: L10n.tr("sideload.unsupported.detail"),
+                isError: true
+            )
+            return false
+        }
+        guard profile.enableSideload else {
+            sideloadBanner = SideloadBanner(
+                title: L10n.tr("sideload.disabled.title"),
+                detail: L10n.tr("sideload.disabled.detail"),
+                isError: true
+            )
+            return false
+        }
+        if let handler = onInstallDroppedHAP {
+            handler(first)
+        } else if runState == .running, let session = vm?.activeSideloadSession, let coordinator = sideloadCoordinator {
+            sideloadBanner = SideloadBanner(
+                title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
+                detail: L10n.tr("sideload.installing.preparing")
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let result = try await coordinator.installPackagesAsync(
+                        urls: supported,
+                        session: session,
+                        autoLaunch: true
+                    ) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.sideloadBanner = SideloadBanner(
+                                title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
+                                detail: progress.detail
+                            )
+                        }
+                    }
+                    if result.ok {
+                        self.sideloadBanner = SideloadBanner(
+                            title: L10n.fmt("sideload.installed.title", result.bundleName),
+                            detail: result.launched
+                                ? L10n.fmt("sideload.installed.launched", result.abilityName)
+                                : L10n.tr("sideload.installed.verified")
+                        )
+                    } else {
+                        self.sideloadBanner = SideloadBanner(
+                            title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
+                            detail: result.error.isEmpty ? result.bmOutput : result.error,
+                            isError: true
+                        )
+                    }
+                } catch {
+                    self.sideloadBanner = SideloadBanner(
+                        title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
+                        detail: error.localizedDescription,
+                        isError: true
+                    )
+                }
+            }
+        } else {
+            do {
+                let stagedDir = URL(fileURLWithPath: profile.sideloadDirPath).appendingPathComponent("staged")
+                try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+                let dest = stagedDir.appendingPathComponent(first.lastPathComponent)
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: first, to: dest)
+                sideloadBanner = SideloadBanner(
+                    title: L10n.fmt("sideload.staged.title", first.lastPathComponent),
+                    detail: L10n.tr("sideload.staged.detail")
+                )
+            } catch {
+                sideloadBanner = SideloadBanner(
+                    title: L10n.tr("sideload.stagingFailed.title"),
+                    detail: error.localizedDescription,
+                    isError: true
+                )
+            }
+        }
+        return true
+    }
+
+    // MARK: - Private Presentation & Telemetry
+
+    private func handleDynamicResize(_ geometry: DisplayGeometry) {
+        guard geometry.width >= geometry.height, geometry.width >= 960, geometry.height >= 600 else {
+            return
+        }
+        let targetDPI = UInt32(profile.effectiveDPI)
+        let effective = DisplayGeometry(
+            width: geometry.width,
+            height: geometry.height,
+            refreshHz: geometry.refreshHz,
+            dpi: targetDPI
+        )
+        currentResolution = "\(effective.width) × \(effective.height)"
+        activeDPI = Int(effective.dpi)
+        guard runState == .running else { return }
+        _ = vm?.sendDisplayResize(effective)
+    }
+
+    private func startTelemetryTimer() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshTelemetry()
+            }
+        }
+    }
+
+    private func refreshTelemetry() {
+        let snap = displayBridge.telemetrySnapshot()
+        if liveFPS != snap.fps { liveFPS = snap.fps }
+        if zeroCopyFrameCount != snap.zeroCopyFrames { zeroCopyFrameCount = snap.zeroCopyFrames }
+        if vsockCopyFrameCount != snap.vsockCopyFrames { vsockCopyFrameCount = snap.vsockCopyFrames }
+        let resText = "\(snap.width) × \(snap.height)"
+        if currentResolution != resText { currentResolution = resText }
+        if abs(activeEDRGain - snap.edrGain) > 0.01 { activeEDRGain = snap.edrGain }
+        if activeColorSpace != snap.colorSpace { activeColorSpace = snap.colorSpace }
+        let cmds = vm?.virtioGPUHost?.stats.commandsProcessed ?? 0
+        if gpuCommandsProcessed != cmds { gpuCommandsProcessed = cmds }
+        let vFrames = vm?.videoDecoderStats.framesDecoded ?? 0
+        if videoFramesDecoded != vFrames { videoFramesDecoded = vFrames }
+    }
+
+    private func handleVMStopped(_ reason: VMStopReason) {
+        let serial = vm?.serialLogText ?? ""
+        let wasUserStop = userRequestedStop
+        let elapsed = vmStartTime.map { Date().timeIntervalSince($0) } ?? 999.0
+        let snap = displayBridge.telemetrySnapshot()
+        let totalFrames = snap.zeroCopyFrames + snap.vsockCopyFrames
+        cleanupResources()
+        refreshDiskUsage()
+
+        switch reason {
+        case .guestStoppedCleanly:
+            let outcome = GuestLifecycleClassifier.classify(
+                serialLog: serial,
+                elapsedSeconds: elapsed,
+                userRequestedStop: wasUserStop,
+                framesRendered: totalFrames
+            )
+            switch outcome {
+            case .cleanStop:
+                isRebooting = false
+                runState = .stopped
+                lastStatusMessage = L10n.tr("store.status.stoppedCleanly")
+            case .guestPoweroff:
+                isRebooting = false
+                runState = .stopped
+                lastStatusMessage = L10n.tr("store.status.poweredOffCleanly")
+            case .guestReboot:
+                isRebooting = true
+                runState = .stopped
+                lastStatusMessage = L10n.tr("store.status.rebooting")
+                drainStopCompletions()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, self.isRebooting else { return }
+                    self.isRebooting = false
+                    self.startVM()
+                }
+                return
+            case .bootFailure(let message):
+                isRebooting = false
+                runState = .error(message)
+                lastStatusMessage = message
+            }
+        case .stoppedWithError(let err):
+            isRebooting = false
+            runState = .error(err)
+            lastStatusMessage = err
+        }
+        drainStopCompletions()
+    }
+
+    private func drainStopCompletions() {
+        let callbacks = pendingStopCompletions
+        pendingStopCompletions.removeAll()
+        for cb in callbacks {
+            cb()
+        }
+    }
+
+    private func cleanupResources() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+        pasteboardSync?.stop()
+        pasteboardSync = nil
+        inputBridge.setVM(nil)
+        vm?.setExternalVsyncEnabled(false)
+        vm = nil
+        virglBackend?.shutdown()
+        virglBackend = nil
+        bootGeometry = nil
+        displayBridge.clearPendingMedia()
+        inputConnected = false
+        clipboardConnected = false
+        sideloadConnected = false
+        videoFramesDecoded = 0
+        liveFPS = 0.0
+    }
+}
+
+/// Lock-protected non-MainActor bridge forwarding interactive AppKit input and clipboard events
+/// off the main thread immediately.
+private final class ActiveVMInputBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var vm: MacmonyVirtualMachine?
+    private let clipboardQueue = DispatchQueue(label: "org.macmony.app.clipboard.tx", qos: .userInteractive)
+
+    func setVM(_ vm: MacmonyVirtualMachine?) {
+        lock.lock()
+        self.vm = vm
+        lock.unlock()
+    }
+
+    func sendInputPacketsAsync(_ packets: [InputPacket]) {
+        lock.lock()
+        let active = vm
+        lock.unlock()
+        active?.sendInputPacketsAsync(packets)
+    }
+
+    func commitIMETextAsync(_ text: String) {
+        lock.lock()
+        let active = vm
+        lock.unlock()
+        guard let active else { return }
+        clipboardQueue.async {
+            _ = active.commitIMEText(text)
+        }
+    }
+
+    func sendClipboardTextAsync(_ text: String) {
+        lock.lock()
+        let active = vm
+        lock.unlock()
+        guard let active else { return }
+        clipboardQueue.async {
+            _ = active.sendClipboardText(text)
+        }
+    }
+
+    func emitExternalVsync(timestampNs: UInt64) {
+        lock.lock()
+        let active = vm
+        lock.unlock()
+        active?.emitExternalVsync(timestampNs: timestampNs)
+    }
+
+    func updateDisplayCapabilitiesAsync(_ caps: DisplayCapabilities) {
+        lock.lock()
+        let active = vm
+        lock.unlock()
+        guard let active else { return }
+        clipboardQueue.async {
+            _ = active.updateDisplayCapabilities(caps)
+        }
+    }
+}
+
+/// Lock-protected off-main-thread display bridge submitting incoming guest textures and frames
+/// straight to `DisplayMetalView`'s `CAMetalDisplayLink` renderer with zero main-thread hops.
+private final class OffMainThreadDisplayBridge: @unchecked Sendable {
+    struct TelemetrySnapshot: Sendable {
+        let fps: Double
+        let zeroCopyFrames: Int
+        let vsockCopyFrames: Int
+        let width: Int
+        let height: Int
+        let edrGain: Float
+        let colorSpace: DisplayColorSpace
+    }
+
+    private let lock = NSLock()
+    private weak var metalView: DisplayMetalView?
+    private var lastTexture: MTLTexture?
+    private var lastForceOpaqueAlpha: Bool = false
+    private var lastEDRGain: Float = 1.0
+    private var lastColorSpace: DisplayColorSpace = .sRGB
+    private var lastCPUFrame: DisplayFrame?
+    private var lastCursorPixelsUpdate: DisplayCursorUpdate?
+    private var lastCursorStateUpdate: DisplayCursorUpdate?
+    private var zeroCopyCount: Int = 0
+    private var vsockCopyCount: Int = 0
+    private var width: Int = 1280
+    private var height: Int = 800
+    private var recentTimestampsNs: [UInt64] = []
+
+    func attachView(_ view: DisplayMetalView) {
+        lock.lock()
+        metalView = view
+        let tex = lastTexture
+        let lw = width
+        let lh = height
+        let opaque = lastForceOpaqueAlpha
+        let gain = lastEDRGain
+        let space = lastColorSpace
+        let cpu = lastCPUFrame
+        let cursorPix = lastCursorPixelsUpdate
+        let cursorState = lastCursorStateUpdate
+        lock.unlock()
+        if let tex {
+            view.submitTexture(tex, logicalWidth: lw, logicalHeight: lh, forceOpaqueAlpha: opaque, edrGain: gain, colorSpace: space)
+        } else if let cpu {
+            view.submitCPUFrame(cpu)
+        }
+        if let cursorPix {
+            view.submitCursor(cursorPix)
+        }
+        if let cursorState, cursorState != cursorPix {
+            view.submitCursor(cursorState)
+        }
+    }
+
+    func detachView() {
+        lock.lock()
+        metalView = nil
+        lock.unlock()
+    }
+
+    func resetCounters(width: Int, height: Int) {
+        lock.lock()
+        zeroCopyCount = 0
+        vsockCopyCount = 0
+        self.width = width
+        self.height = height
+        lastTexture = nil
+        lastCPUFrame = nil
+        lastCursorPixelsUpdate = nil
+        lastCursorStateUpdate = nil
+        recentTimestampsNs.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    func clearPendingMedia() {
+        lock.lock()
+        lastTexture = nil
+        lastCPUFrame = nil
+        lastCursorPixelsUpdate = nil
+        lastCursorStateUpdate = nil
+        recentTimestampsNs.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    func submitCursor(_ update: DisplayCursorUpdate) {
+        lock.lock()
+        if update.hasPixels {
+            lastCursorPixelsUpdate = update
+        }
+        lastCursorStateUpdate = update
+        let view = metalView
+        lock.unlock()
+        view?.submitCursor(update)
+    }
+
+    func submitTexture(
+        _ texture: MTLTexture,
+        width: Int,
+        height: Int,
+        forceOpaqueAlpha: Bool = false,
+        edrGain: Float = 1.0,
+        colorSpace: DisplayColorSpace = .sRGB,
+        submittedAtNs: UInt64,
+        onSnapshotCompleted: (@Sendable () -> Void)? = nil
+    ) {
+        lock.lock()
+        zeroCopyCount += 1
+        self.width = width
+        self.height = height
+        lastTexture = texture
+        lastForceOpaqueAlpha = forceOpaqueAlpha
+        lastEDRGain = edrGain
+        lastColorSpace = colorSpace
+        lastCPUFrame = nil
+        recordTimestampLocked(submittedAtNs)
+        let view = metalView
+        lock.unlock()
+        if let view {
+            view.submitTexture(
+                texture,
+                logicalWidth: width,
+                logicalHeight: height,
+                forceOpaqueAlpha: forceOpaqueAlpha,
+                edrGain: edrGain,
+                colorSpace: colorSpace,
+                submittedAtNs: submittedAtNs,
+                onSnapshotCompleted: onSnapshotCompleted
+            )
+        } else {
+            onSnapshotCompleted?()
+        }
+    }
+
+    func submitCPUFrame(_ frame: DisplayFrame, submittedAtNs: UInt64 = FrameProfiler.nowNs()) {
+        lock.lock()
+        vsockCopyCount += 1
+        self.width = frame.logicalWidth
+        self.height = frame.logicalHeight
+        lastCPUFrame = frame
+        lastEDRGain = frame.edrGain
+        lastColorSpace = frame.colorSpace
+        recordTimestampLocked(submittedAtNs)
+        let view = metalView
+        lock.unlock()
+        view?.submitCPUFrame(frame, submittedAtNs: submittedAtNs)
+    }
+
+    private func recordTimestampLocked(_ nowNs: UInt64) {
+        recentTimestampsNs.append(nowNs)
+        let cutoff = nowNs > 2_000_000_000 ? nowNs - 2_000_000_000 : 0
+        if let firstValid = recentTimestampsNs.firstIndex(where: { $0 >= cutoff }), firstValid > 0 {
+            recentTimestampsNs.removeFirst(firstValid)
+        }
+    }
+
+    func telemetrySnapshot() -> TelemetrySnapshot {
+        let nowNs = FrameProfiler.nowNs()
+        let cutoff = nowNs > 2_000_000_000 ? nowNs - 2_000_000_000 : 0
+        lock.lock()
+        recentTimestampsNs.removeAll(where: { $0 < cutoff })
+        let fps: Double
+        if recentTimestampsNs.count >= 2,
+           let first = recentTimestampsNs.first,
+           let last = recentTimestampsNs.last,
+           last > first
+        {
+            let dt = Double(last - first) / 1_000_000_000.0
+            fps = dt > 0.05 ? round((Double(recentTimestampsNs.count - 1) / dt) * 10.0) / 10.0 : 0.0
+        } else {
+            fps = 0.0
+        }
+        let snap = TelemetrySnapshot(
+            fps: fps,
+            zeroCopyFrames: zeroCopyCount,
+            vsockCopyFrames: vsockCopyCount,
+            width: width,
+            height: height,
+            edrGain: lastEDRGain,
+            colorSpace: lastColorSpace
+        )
+        lock.unlock()
+        return snap
+    }
+}
