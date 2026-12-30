@@ -1,87 +1,92 @@
-<p align="center">
-  <img src="docs/header.svg" alt="Droidmony" width="880">
-</p>
+# Macmony
 
-<p align="center">
-  在 Android 手机上运行 HarmonyOS 的应用，无需 root，也不使用虚拟机。
-</p>
+在搭载 **macOS 27+** 的 Apple Silicon Mac 上，通过轻量级 4 KB 页 ARM64 Linux 微虚拟机、Virtio-GPU Venus 硬件图形加速与原生 Metal 渲染，运行桌面版 HarmonyOS 7 PC。
 
-<p align="center">
-  <a href="#开始使用">开始使用</a> ·
-  <a href="#工作原理">工作原理</a> ·
-  <a href="docs/building.zh.md">构建</a> ·
-  <a href="README.md">English</a> ·
-  <a href="README.ja.md">日本語</a>
+<p>
+  <a href="#主要特性">主要特性</a> ·
+  <a href="#架构概览">架构概览</a> ·
+  <a href="#环境要求">环境要求</a> ·
+  <a href="#构建步骤">构建步骤</a> ·
+  <a href="#致谢">致谢</a> ·
+  <a href="README.md">English</a>
 </p>
 
 ---
 
-Droidmony 可以在 Android 手机上启动 HUAWEI 原版的 HarmonyOS 7。程序直接在手机的 CPU 上运行，内核的工作由 Droidmony 的运行时承担。除了 Pura 70 Pro+ 的 HarmonyOS，也可以运行 MateBook Pro 的桌面版 HarmonyOS。
+Macmony 利用 Apple Silicon 上的 `Virtualization.framework` 微虚拟机运行桌面版 HarmonyOS 7 PC（`MateBook Pro` / `HAD-W24`）。由于 Apple Silicon 宿主机采用 16 KB 内存页，而 HarmonyOS 用户态二进制依赖 4 KB 内存页，Macmony 通过轻量级 4 KB 页 ARM64 Linux 6.12 内核、用户态容器运行时（`msh`）以及原生 macOS 27 Virtio/Metal 宿主机桥接层，实现接近原生的桌面体验。
 
-> **仍在开发中。** 部分功能还无法使用，显示也存在一些问题。目前支持搭载 Snapdragon 芯片的手机；Mali 和 Immortalis GPU 正在试验中（[列表](docs/mali.md)）。
+## 主要特性
 
-## 功能
+- **硬件 GPU 加速与 120 Hz Metal 显示**：基于 `VZCustomVirtioDevice` 与 `VZVirtioSharedMemoryRegion` 的 Virtio-GPU Venus 方案，宿主机通过 `virglrenderer` + **KosmicKrisp**（Vulkan 1.4 on Metal，支持运行时切换 MoltenVK）实现零拷贝 `MTLHeap` 扫描输出、持久化宿主机 `VkPipelineCache`、支持 VSync 相位提前调度的 120 Hz `CAMetalDisplayLink`、窗口实时自适应缩放、原生 macOS 全屏幕与硬件光标叠加。
+- **EDR 高动态范围与硬件视频解码**：支持 `.rgba16Float` Display P3 / Rec.2100 HLG 与 PQ 10-bit HDR 管线，配合 macOS VideoToolbox 硬件 H.264/HEVC 解码与异步零拷贝 NV12/P010 `MTLHeap` GPU Blit。
+- **原生 macOS 桌面与生态同步**：
+  - Mac ↔ 虚拟机系统状态实时同步（`AF_VSOCK` 5005 端口）：MacBook 电量与充电状态、自适应 Wi-Fi / 有线以太网状态、时区、深色模式以及按需定位服务（GNSS HAL）。
+  - 1:1 原生鼠标指针、MacBook 多指触控板手势与滚动、中文输入法（IME）、双向剪贴板以及 VirtioFS 共享文件夹（`Docs/Shared`）。
+  - CoreAudio Virtio-Sound 音频播放与可选麦克风采集。
+  - 原生 macOS 27 USB 直通（`VZXHCIControllerConfiguration` + `VZUSBPassthroughDevice`），支持 FAT32（含 CP936 中文文件名）、exFAT 与 NTFS 外接 U 盘热插拔、安全移除及关机自动卸载。
+  - 本地 `.hap` 签名与侧载安装、虚拟机挂起/恢复以及 APFS 稀疏磁盘在线扩容。
+- **原生 SwiftUI 应用**：简洁的单机控制窗口、独立虚拟机显示窗口、四分页设置界面（显示 / 硬件 / 设备 / 存储）、完整中英文界面以及 Developer ID + Hardened Runtime 签名支持。
 
-- **多个容器。** 手机版和桌面版 HarmonyOS 可以并存，应用和数据各自独立。
-- **GPU 渲染。** 画面、玻璃效果和 WebGL 都由手机的 GPU 绘制，并支持 120 Hz 屏幕。
-- **声音、相机与传感器。** HarmonyOS 可以使用 Android 的扬声器、麦克风、相机、手电筒、振动和运动传感器。
-- **与 Android 同步。** 网络、SIM 卡状态、电量、屏幕亮度、时间和时区会随 Android 变化。
-- **安装 `.hap`。** 未签名的包也可以安装，Droidmony 会在手机上为它签名。
-- **编辑系统。** 可以更改型号和序列号，打开 root Shell、日志以及 HUAWEI 原装的恢复模式。
-- **三指菜单。** 从屏幕顶部向下滑动，可以打开电脑布局的键盘、性能显示和电源菜单。也可以改用屏幕上的按钮打开。
+## 架构概览
 
-## 尚未支持
+| 层级 | 目录 | 职责 |
+|---|---|---|
+| **macOS 宿主机应用与 VMM** | `macos/` | Swift/Metal macOS 27 `Virtualization.framework` 宿主机、自定义 Virtio-GPU Venus 设备、120 Hz Metal 显示、VideoToolbox 解码器、USB 直通、系统状态同步、HAP 签名器、SwiftUI 应用与 CLI |
+| **宿主机 `virglrenderer` Venus** | `macos/Vendor/`, `macos/Sources/MacmonyVirgl/` | macOS ARM64 `virglrenderer` 构建脚本、`MTLHeap` 导入导出与持久化管线缓存 / QoS 补丁、Objective-C++ 桥接层 |
+| **Guest 4 KB Linux 内核** | `guest/kernel/` | ARM64 Linux 6.12（`CONFIG_ARM64_4K_PAGES=y`）配置、virtio/USB/文件系统补丁及 initramfs |
+| **固件准备与根文件系统** | `guest/firmware/` | MateBook Pro HOTA 固件检查、SHA-256 校验、原生 EROFS/ext4 解包器（`image.cc`）与稀疏 ext4 构建脚本 |
+| **Guest 运行时与 VDI 驱动** | `runtime/`, `drivers/`, `guest/runtime/`, `chip/`, `overlay/`, `guest/sideload/` | `msh` HarmonyOS 容器运行时、Venus Vulkan ICD 前端与 SPIR-V 清理器、`AF_VSOCK` 显示/光标/音频/视频/输入/剪贴板/系统同步/侧载桥接、GNSS HAL 与软件 TEE |
 
-以下是接下来想要实现的内容，没有固定的先后顺序，也欢迎参与。
+关于 HarmonyOS 用户态运行时与图形转换层原理，可进一步参考 [docs/how-it-works.md](docs/how-it-works.md)（英文）。
 
-- **Adreno 和 Mali 以外的 GPU。** 搭载 Xclipse 或 PowerVR 的手机，以及 G57、G68、G77、G78 等较旧的 Mali GPU（[列表](docs/mali.md)），还无法运行 HarmonyOS。
-- **从 AppGallery 下载应用。** 它要求提供只有 HUAWEI 真机才有的证书，因此无法使用（[原因说明](docs/appgallery.zh.md)）。HUAWEI ID 可以登录，应用可以通过 Droidmony 安装 `.hap` 文件。
-- **通话和短信。** 可以显示 SIM 卡状态，但无法在 HarmonyOS 中打电话或收发短信。
-- **蓝牙、NFC 和定位。**
-- **指纹识别。**
-- **USB。** HarmonyOS 无法识别连接到 USB 接口的设备，只有键盘和鼠标可以通过 Android 使用。调试只能通过 Wi-Fi 进行，且尚未充分测试。
-- **休眠时的闹钟。** HarmonyOS 无法唤醒休眠中的 Android。
-- **在 HarmonyOS 中更新系统。** 尚未确认能否正常更新。
-- **相机拍摄模式。** 人像、夜景和专业模式拍出的照片与普通拍照模式相同。
-- **HDR。** 可以开启，但仍在试验阶段。
-- **同时运行多个容器。** 可以创建多个容器，但同一时间只能运行一个。
-- **其他机型的固件。** 目前只测试过 Pura 70 Pro+ 和 MateBook Pro。
+## 环境要求
 
-## 工作原理
+- **Apple Silicon Mac**（M1 / M2 / M3 / M4 系列），运行 **macOS 27 或更高版本**
+- **Xcode**（macOS 27 SDK）及 Homebrew 构建工具（`meson`、`ninja`、`pkg-config`、`python3`）
+- **Vulkan SDK**（提供默认的 `libkosmickrisp_icd.json` 或备选的 `MoltenVK_icd.json`）
+- Linux ARM64 容器环境（如 OrbStack 或 Docker），用于构建 Guest 内核、musl 运行时/驱动与 ext4 根文件系统
+- Git 仓库外至少 **30 GiB** 可用磁盘空间，用于存放固件与容器镜像
 
-HarmonyOS 的每个进程都作为应用内的普通 Linux 进程运行。Android 内核没有的功能，以及应用无权使用的系统调用，都由 Droidmony 的运行时代为处理。
+> **关于 USB 直通签名**：原生 `VZUSBPassthroughDevice` 直通需要授权 `org.macmony.app` 使用 `com.apple.developer.accessory-access.usb` 的 macOS Developer Portal 描述文件（`.provisionprofile`）。`macos/Makefile` 会在本地存在匹配描述文件时自动嵌入；未配置描述文件时会自动跳过该权限，保证本地构建不会触发 AMFI 终止。
 
-图形部分使用 Mesa 的 Turnip 驱动（Adreno）或 PanVK 驱动（Mali），加上为 HarmonyOS 编写的适配层，交给手机的 GPU 绘制。画面、触摸、声音、视频、相机、传感器、振动、Wi-Fi 和 SIM 卡通过专用驱动与 Android 连接。
+## 构建步骤
 
-详情请参阅 [docs/how-it-works.md](docs/how-it-works.md)（英文）。
+1. **构建宿主机 `virglrenderer`（Venus）**：
+   ```bash
+   ./macos/Vendor/build_virglrenderer.sh
+   ```
+   后端与 Vulkan SDK 配置说明见 [macos/Vendor/README.md](macos/Vendor/README.md)。
 
-## 开始使用
+2. **构建 macOS 应用、CLI 并运行 Swift 单元测试**：
+   ```bash
+   cd macos
+   make app && make test
+   ```
+   可选签名与公证环境变量：`MACMONY_CODESIGN_IDENTITY`、`MACMONY_PROVISIONING_PROFILE`，以及 `make notarize MACMONY_NOTARY_PROFILE=<profile>`。
 
-1. 从[发布页面](https://github.com/NarYuki/Droidmony/releases/latest)下载 APK 并安装，也可以[自行构建](docs/building.zh.md)。
-2. 打开 Droidmony，在初次设置中解除电池和进程数的限制。HarmonyOS 会使用 100 多个进程。
-3. 创建容器。应用会从 HUAWEI 的服务器下载固件（7 GB，桌面版为 12 GB），也可以使用已有的更新包。
-4. 启动容器，完成初始设置。
+3. **构建 4 KB Guest Linux 内核与 initramfs**：
+   详见 [guest/kernel/README.md](guest/kernel/README.md)。
 
-需要 Android 12 或更高版本，以及 4.19 或更高版本的内核。创建容器需要 13 GB 可用空间，桌面版需要 22 GB。
+4. **准备 HarmonyOS PC 固件并部署 Guest 运行时与驱动**：
+   详见 [guest/firmware/README.md](guest/firmware/README.md) 与 [guest/runtime/README.md](guest/runtime/README.md)。
 
-## 参与项目
+## 当前局限
 
-问题、建议和机型测试结果请提交到 [issue](https://github.com/NarYuki/Droidmony/issues/new/choose)，使用上的疑问请发到 [Discussions](https://github.com/NarYuki/Droidmony/discussions)。提交 Pull Request 的方法见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md)。也欢迎翻译应用（[翻译方法](docs/translating.zh.md)）。安全漏洞请[私下报告](SECURITY.md#安全)。
+- **仅支持 Apple Silicon + macOS 27+**：不支持 Intel Mac 或 macOS 26 及更早版本。
+- **AppGallery 应用下载**：应用市场依赖华为真机硬件证书（[原因说明](docs/appgallery.zh.md)）。HUAWEI ID 可正常登录，第三方与自签 `.hap` 可直接通过 Macmony 侧载安装。
+- **摄像头直通与富媒体剪贴板**：计划在后续更新中支持（当前已支持双向纯文本剪贴板）。
+- **不包含固件文件**：本仓库不包含任何 HUAWEI 固件镜像，需在本地自行下载与准备。
 
-## 权利声明
+## 参与贡献与安全
 
-Droidmony 是独立项目，与 Huawei 和 Google 没有关联。HarmonyOS、HUAWEI、Pura、MateBook 和 AppGallery 是 Huawei 的商标，Android 是 Google LLC 的商标。本仓库不包含 HUAWEI 的固件。
+贡献规范、提交格式与 Pull Request 指南请见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md)（[English](CONTRIBUTING.md)）。如发现安全问题，请按 [SECURITY.md](SECURITY.md) 私下报告。
 
-图标中的机器人由 Google 创建并共享的 Android 机器人修改而成，依照[知识共享 署名 3.0](https://creativecommons.org/licenses/by/3.0/)许可证使用。
+## 法律声明与许可证
 
-## 许可证
+Macmony 为独立开源项目，与华为（Huawei）及苹果（Apple）无任何关联或背书关系。HarmonyOS、HUAWEI、MateBook 与 AppGallery 为华为商标；macOS、Apple Silicon、Metal 与 VideoToolbox 为 Apple Inc. 商标。
 
-[AGPL-3.0](LICENSE)。他人的成果适用各自的许可证（[THIRD_PARTY.md](THIRD_PARTY.md)）。
+本项目采用 [AGPL-3.0](LICENSE) 许可证发布，第三方组件沿用其各自许可证（[THIRD_PARTY.md](THIRD_PARTY.md)）。
 
 ## 致谢
 
-Droidmony 的灵感来自 [iDroid](https://github.com/tiann/iDroid)，在此衷心感谢。
-
-Mali GPU 的移植由 [adamk324](https://github.com/adamk324) 完成，基于 Mesa 的 PanVK 以及 [panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) 针对 Arm 内核驱动的补丁。
-
-可选的系统级桥接能力（如 WLAN 扫描与切换）使用 RikkaApps 的 [Shizuku-API](https://github.com/RikkaApps/Shizuku-API)，并以 [HSSkyBoy/Shizuku](https://github.com/HSSkyBoy/Shizuku) 作为设计标准和推荐版本。
+Macmony 基于 **[NarYuki/Droidmony](https://github.com/NarYuki/Droidmony)** 分支构建，直接继承了其 HarmonyOS 容器运行时（`msh`）、VDI 驱动接口、HPS 毛玻璃 Vulkan 模糊、软件 TEE 与固件解包基础。衷心感谢 Droidmony 作者与全体贡献者，同时感谢 [iDroid](https://github.com/tiann/iDroid)、[Mesa](https://mesa3d.org/)（Venus、Zink、KosmicKrisp）与 [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer)。
