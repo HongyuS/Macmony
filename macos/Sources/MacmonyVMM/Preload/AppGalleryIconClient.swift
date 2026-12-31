@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Fetched raw icon bytes returned by `AppGalleryIconClient`, tagged with whether they came from disk cache.
@@ -21,6 +22,7 @@ public enum AppGalleryIconError: Error, LocalizedError, Equatable, Sendable {
     case tokenExpired
     case invalidTokenResponse
     case iconNotFound(String)
+    case detailNotFound(String)
     case invalidImageData
     case networkError(String)
     case cancelled
@@ -46,6 +48,8 @@ public enum AppGalleryIconError: Error, LocalizedError, Equatable, Sendable {
             return "AppGallery returned an invalid interface token response"
         case .iconNotFound(let bundle):
             return "AppGallery icon metadata not found for \(bundle)"
+        case .detailNotFound(let bundle):
+            return "AppGallery detail metadata not found for \(bundle)"
         case .invalidImageData:
             return "Downloaded AppGallery icon payload is not a valid image"
         case .networkError(let detail):
@@ -83,25 +87,39 @@ public actor AppGalleryIconClient {
 
     public static let defaultMaxConcurrentFetches: Int = 6
     public static let defaultMaxIconBytes: Int = 2 * 1024 * 1024 // 2 MiB
+    public static let defaultMaxScreenshotBytes: Int = 8 * 1024 * 1024 // 8 MiB (PC PNGs can exceed 2 MiB)
     public static let defaultMaxAPIResponseBytes: Int = 512 * 1024 // 512 KiB
     public static let defaultTokenTTLSeconds: TimeInterval = 840 // Proactive refresh before 900s JWT exp
     public static let defaultCacheTTLSeconds: TimeInterval = 14 * 24 * 60 * 60 // 14 days
+    public static let defaultDetailCacheTTLSeconds: TimeInterval = 7 * 24 * 60 * 60 // 7 days
+    public static let defaultScreenshotCacheTTLSeconds: TimeInterval = 14 * 24 * 60 * 60 // 14 days
     public static let defaultNegativeCacheTTLSeconds: TimeInterval = 10 * 60 // 10 minutes
     public static let defaultRequestTimeoutSeconds: TimeInterval = 10.0
 
     private static let userAgent = "Macmony/1.0"
     private static let maxIconRedirects = 3
+    private static let detailPageSize = 50
 
     private struct CachedToken: Sendable {
         let jwt: String
         let expiresAt: Date
     }
 
+    private struct DetailCacheKey: Hashable, Sendable {
+        let bundleName: String
+        let locale: String
+    }
+
     private let cacheDirectory: URL?
+    private let detailCacheDirectory: URL?
+    private let screenshotCacheDirectory: URL?
     private let maxConcurrentFetches: Int
     private let maxIconBytes: Int
+    private let maxScreenshotBytes: Int
     private let tokenTTLSeconds: TimeInterval
     private let cacheTTLSeconds: TimeInterval
+    private let detailCacheTTLSeconds: TimeInterval
+    private let screenshotCacheTTLSeconds: TimeInterval
     private let negativeCacheTTLSeconds: TimeInterval
     private let identityID: String
     private let clock: @Sendable () -> Date
@@ -112,28 +130,62 @@ public actor AppGalleryIconClient {
     private var cachedToken: CachedToken?
     private var inFlightTokenTask: Task<String, Error>?
     private var inFlightBundleTasks: [String: Task<AppGalleryIconPayload?, Never>] = [:]
+    private var inFlightDetailTasks: [DetailCacheKey: Task<AppGalleryAppDetail?, Never>] = [:]
+    private var inFlightScreenshotTasks: [String: Task<AppGalleryIconPayload?, Never>] = [:]
     private var negativeCache: [String: Date] = [:]
+    private var detailNegativeCache: [DetailCacheKey: Date] = [:]
+    private var screenshotNegativeCache: [String: Date] = [:]
 
     private var activeRemoteSlots: Int = 0
     private var slotWaiters: [CheckedContinuation<Void, Never>] = []
 
-    /// Creates a new AppGallery icon client without performing any network or filesystem work.
+    /// Creates a new AppGallery client without performing any network or filesystem work.
     public init(
         cacheDirectory: URL? = AppGalleryIconClient.defaultCacheDirectory(),
+        detailCacheDirectory: URL? = nil,
+        screenshotCacheDirectory: URL? = nil,
         sessionConfiguration: URLSessionConfiguration? = nil,
         maxConcurrentFetches: Int = AppGalleryIconClient.defaultMaxConcurrentFetches,
         maxIconBytes: Int = AppGalleryIconClient.defaultMaxIconBytes,
+        maxScreenshotBytes: Int = AppGalleryIconClient.defaultMaxScreenshotBytes,
         tokenTTLSeconds: TimeInterval = AppGalleryIconClient.defaultTokenTTLSeconds,
         cacheTTLSeconds: TimeInterval = AppGalleryIconClient.defaultCacheTTLSeconds,
+        detailCacheTTLSeconds: TimeInterval = AppGalleryIconClient.defaultDetailCacheTTLSeconds,
+        screenshotCacheTTLSeconds: TimeInterval = AppGalleryIconClient.defaultScreenshotCacheTTLSeconds,
         negativeCacheTTLSeconds: TimeInterval = AppGalleryIconClient.defaultNegativeCacheTTLSeconds,
         identityID: String = UUID().uuidString.lowercased(),
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.cacheDirectory = cacheDirectory?.standardizedFileURL
+        let normalizedIconDir = cacheDirectory?.standardizedFileURL
+        let defaultIconDir = Self.defaultCacheDirectory()?.standardizedFileURL
+        self.cacheDirectory = normalizedIconDir
+        if let explicitDetailDir = detailCacheDirectory?.standardizedFileURL {
+            self.detailCacheDirectory = explicitDetailDir
+        } else if normalizedIconDir == defaultIconDir {
+            self.detailCacheDirectory = Self.defaultDetailCacheDirectory()?.standardizedFileURL
+        } else if let normalizedIconDir {
+            self.detailCacheDirectory = normalizedIconDir.appendingPathComponent("details", isDirectory: true).standardizedFileURL
+        } else {
+            self.detailCacheDirectory = nil
+        }
+
+        if let explicitShotDir = screenshotCacheDirectory?.standardizedFileURL {
+            self.screenshotCacheDirectory = explicitShotDir
+        } else if normalizedIconDir == defaultIconDir {
+            self.screenshotCacheDirectory = Self.defaultScreenshotCacheDirectory()?.standardizedFileURL
+        } else if let normalizedIconDir {
+            self.screenshotCacheDirectory = normalizedIconDir.appendingPathComponent("screenshots", isDirectory: true).standardizedFileURL
+        } else {
+            self.screenshotCacheDirectory = nil
+        }
+
         self.maxConcurrentFetches = max(1, maxConcurrentFetches)
         self.maxIconBytes = max(1024, maxIconBytes)
+        self.maxScreenshotBytes = max(1024, maxScreenshotBytes)
         self.tokenTTLSeconds = max(1, tokenTTLSeconds)
         self.cacheTTLSeconds = max(1, cacheTTLSeconds)
+        self.detailCacheTTLSeconds = max(1, detailCacheTTLSeconds)
+        self.screenshotCacheTTLSeconds = max(1, screenshotCacheTTLSeconds)
         self.negativeCacheTTLSeconds = max(1, negativeCacheTTLSeconds)
         self.identityID = identityID
         self.clock = clock
@@ -167,6 +219,20 @@ public actor AppGalleryIconClient {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Macmony", isDirectory: true)
             .appendingPathComponent("AppGalleryIcons", isDirectory: true)
+    }
+
+    /// Standard macOS user cache location for parsed AppGallery detail JSON (`~/Library/Caches/Macmony/AppGalleryDetails`).
+    public static func defaultDetailCacheDirectory() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Macmony", isDirectory: true)
+            .appendingPathComponent("AppGalleryDetails", isDirectory: true)
+    }
+
+    /// Standard macOS user cache location for AppGallery screenshots (`~/Library/Caches/Macmony/AppGalleryScreenshots`).
+    public static func defaultScreenshotCacheDirectory() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Macmony", isDirectory: true)
+            .appendingPathComponent("AppGalleryScreenshots", isDirectory: true)
     }
 
     // MARK: - Public API
@@ -203,9 +269,98 @@ public actor AppGalleryIconClient {
         return await task.value
     }
 
-    /// Clears all negative-cache backoff entries (e.g., on explicit user Refresh).
+    /// Clears all negative-cache backoff entries across icons, details, and screenshots
+    /// (e.g., on explicit user Refresh).
     public func clearNegativeCache() {
         negativeCache.removeAll()
+        detailNegativeCache.removeAll()
+        screenshotNegativeCache.removeAll()
+    }
+
+    /// Fetches rich Huawei AppGallery store metadata and screenshots for `bundleName` under `localeIdentifier`
+    /// (`"zh_CN"` or `"en_US"`), consulting the off-main-thread disk cache first, coalescing concurrent
+    /// callers per `(bundleName, locale)`, and falling back cleanly to `nil` offline or on error.
+    public func appDetail(for bundleName: String, localeIdentifier: String) async -> AppGalleryAppDetail? {
+        guard Self.isSafeBundleName(bundleName) else {
+            return nil
+        }
+
+        let locale = Self.normalizedLocaleIdentifier(localeIdentifier)
+        let key = DetailCacheKey(bundleName: bundleName, locale: locale)
+
+        if let cached = readValidDetailDiskCache(for: key) {
+            return cached
+        }
+
+        if let blockedUntil = detailNegativeCache[key] {
+            if clock() < blockedUntil {
+                return nil
+            }
+            detailNegativeCache.removeValue(forKey: key)
+        }
+
+        if let existing = inFlightDetailTasks[key] {
+            return await existing.value
+        }
+
+        let task = Task<AppGalleryAppDetail?, Never> { [self] in
+            await self.performCoalescedDetailFetch(for: key)
+        }
+        inFlightDetailTasks[key] = task
+        return await task.value
+    }
+
+    /// Downloads (or loads from disk cache) raw validated screenshot image bytes from an allowlisted
+    /// AppGallery CDN URL, enforcing the 8 MiB streaming size cap and image magic-byte validation.
+    public func screenshotData(for url: URL) async -> Data? {
+        await fetchScreenshotPayload(for: url)?.data
+    }
+
+    /// Downloads (or loads from disk cache) validated screenshot image bytes tagged with `fromDiskCache`
+    /// so callers decoding via `ImageIO` can evict corrupt cached files and retry once.
+    public func fetchScreenshotPayload(for url: URL) async -> AppGalleryIconPayload? {
+        guard let validated = try? Self.validateIconURL(url.absoluteString) else {
+            return nil
+        }
+        let cacheKey = validated.absoluteString
+
+        if let cached = readValidScreenshotDiskCache(forURLString: cacheKey) {
+            return AppGalleryIconPayload(data: cached, fromDiskCache: true)
+        }
+
+        if let blockedUntil = screenshotNegativeCache[cacheKey] {
+            if clock() < blockedUntil {
+                return nil
+            }
+            screenshotNegativeCache.removeValue(forKey: cacheKey)
+        }
+
+        if let existing = inFlightScreenshotTasks[cacheKey] {
+            return await existing.value
+        }
+
+        let task = Task<AppGalleryIconPayload?, Never> { [self] in
+            await self.performCoalescedScreenshotFetch(for: validated, cacheKey: cacheKey)
+        }
+        inFlightScreenshotTasks[cacheKey] = task
+        return await task.value
+    }
+
+    /// Removes the on-disk cached screenshot and any negative-cache entry for `url`.
+    public func invalidateCachedScreenshot(for url: URL) {
+        let key = url.absoluteString
+        screenshotNegativeCache.removeValue(forKey: key)
+        guard let fileURL = screenshotCacheFileURL(forURLString: key) else { return }
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Records a downstream screenshot decode failure in the negative cache and removes any cached file.
+    public func recordScreenshotDecodeFailure(for url: URL) {
+        let key = url.absoluteString
+        if let fileURL = screenshotCacheFileURL(forURLString: key) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        recordScreenshotNegativeCache(forURLString: key)
     }
 
     /// Removes the on-disk cached icon and any negative-cache entry for `bundleName`
@@ -344,7 +499,10 @@ public actor AppGalleryIconClient {
                         let trimmed = icon.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { continue }
 
-                        if let pkg = refsApp["package"] as? String, pkg == bundleName {
+                        let pkgName = (refsApp["packageName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let legacyPkg = (refsApp["package"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pkg = (pkgName?.isEmpty == false ? pkgName : nil) ?? (legacyPkg?.isEmpty == false ? legacyPkg : nil)
+                        if pkg == bundleName {
                             return try validateIconURL(trimmed)
                         }
                         if fallbackIconString == nil {
@@ -414,6 +572,61 @@ public actor AppGalleryIconClient {
             return nil
         } catch {
             recordNegativeCache(for: bundleName)
+            return nil
+        }
+    }
+
+    private func performCoalescedDetailFetch(for key: DetailCacheKey) async -> AppGalleryAppDetail? {
+        defer {
+            inFlightDetailTasks.removeValue(forKey: key)
+        }
+
+        await acquireConcurrencySlot()
+        defer { releaseConcurrencySlot() }
+
+        do {
+            let detail = try await resolveAppDetailWithTokenRetry(
+                for: key.bundleName,
+                locale: key.locale
+            )
+            writeDetailDiskCache(detail, for: key)
+            detailNegativeCache.removeValue(forKey: key)
+            return detail
+        } catch let err as AppGalleryIconError where err == .cancelled {
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            recordDetailNegativeCache(for: key)
+            return nil
+        }
+    }
+
+    private func performCoalescedScreenshotFetch(
+        for url: URL,
+        cacheKey: String
+    ) async -> AppGalleryIconPayload? {
+        defer {
+            inFlightScreenshotTasks.removeValue(forKey: cacheKey)
+        }
+
+        await acquireConcurrencySlot()
+        defer { releaseConcurrencySlot() }
+
+        do {
+            let bytes = try await downloadCDNImageBytes(from: url, maxBytes: maxScreenshotBytes)
+            guard Self.isValidImagePayload(bytes) else {
+                throw AppGalleryIconError.invalidImageData
+            }
+            writeScreenshotDiskCache(bytes, forURLString: cacheKey)
+            screenshotNegativeCache.removeValue(forKey: cacheKey)
+            return AppGalleryIconPayload(data: bytes, fromDiskCache: false)
+        } catch let err as AppGalleryIconError where err == .cancelled {
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            recordScreenshotNegativeCache(forURLString: cacheKey)
             return nil
         }
     }
@@ -498,31 +711,72 @@ public actor AppGalleryIconClient {
         return try Self.parseInterfaceToken(from: data)
     }
 
-    // MARK: - Page Detail Lookup & Icon Download
+    // MARK: - Page Detail Lookup & CDN Image Download
 
-    private func resolveIconURLWithTokenRetry(for bundleName: String) async throws -> URL {
+    private func withTokenRetry<T: Sendable>(
+        _ operation: (String) async throws -> T
+    ) async throws -> T {
         let firstJWT = try await acquireToken(forceRefresh: false)
         do {
-            return try await fetchPageDetailIconURL(for: bundleName, jwt: firstJWT)
+            return try await operation(firstJWT)
         } catch AppGalleryIconError.tokenExpired {
             invalidateToken(ifMatching: firstJWT)
             // If another concurrent request already refreshed to a newer token, reuse it instead of double-refreshing.
             let refreshedJWT = try await acquireToken(forceRefresh: false)
-            return try await fetchPageDetailIconURL(for: bundleName, jwt: refreshedJWT)
+            return try await operation(refreshedJWT)
         }
     }
 
-    private func fetchPageDetailIconURL(for bundleName: String, jwt: String) async throws -> URL {
+    private func resolveIconURLWithTokenRetry(for bundleName: String) async throws -> URL {
+        try await withTokenRetry { jwt in
+            let data = try await fetchPageDetailJSON(
+                for: bundleName,
+                pageSize: 1,
+                locale: nil,
+                jwt: jwt
+            )
+            return try Self.parseIconURL(fromPageDetailJSON: data, bundleName: bundleName)
+        }
+    }
+
+    private func resolveAppDetailWithTokenRetry(
+        for bundleName: String,
+        locale: String
+    ) async throws -> AppGalleryAppDetail {
+        try await withTokenRetry { jwt in
+            let data = try await fetchPageDetailJSON(
+                for: bundleName,
+                pageSize: Self.detailPageSize,
+                locale: locale,
+                jwt: jwt
+            )
+            return try Self.parseAppDetail(
+                fromPageDetailJSON: data,
+                bundleName: bundleName,
+                fetchedAt: clock()
+            )
+        }
+    }
+
+    private func fetchPageDetailJSON(
+        for bundleName: String,
+        pageSize: Int,
+        locale: String?,
+        jwt: String
+    ) async throws -> Data {
         let url = try Self.validateAPIURL(Self.pageDetailEndpointURL.absoluteString)
         let epochMs = Int64((clock().timeIntervalSince1970 * 1000.0).rounded())
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "pageNum": 1,
-            "pageSize": 1,
+            "pageSize": pageSize,
             "pageId": "webAgPackage|\(bundleName)",
             "clientPackage": "com.huawei.hmsapp.appgallery",
             "accountZone": "CN",
         ]
+        if let locale {
+            payload["locale"] = locale
+        }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
         var request = URLRequest(url: url)
@@ -549,11 +803,15 @@ public actor AppGalleryIconClient {
         guard http.statusCode == 200 else {
             throw AppGalleryIconError.httpError(http.statusCode)
         }
-        return try Self.parseIconURL(fromPageDetailJSON: data, bundleName: bundleName)
+        return data
     }
 
     private func downloadIconBytes(from iconURL: URL) async throws -> Data {
-        let validated = try Self.validateIconURL(iconURL.absoluteString)
+        try await downloadCDNImageBytes(from: iconURL, maxBytes: maxIconBytes)
+    }
+
+    private func downloadCDNImageBytes(from imageURL: URL, maxBytes: Int) async throws -> Data {
+        let validated = try Self.validateIconURL(imageURL.absoluteString)
         var request = URLRequest(url: validated)
         request.httpMethod = "GET"
         request.timeoutInterval = Self.defaultRequestTimeoutSeconds
@@ -563,7 +821,7 @@ public actor AppGalleryIconClient {
         let (data, http) = try await coordinator.perform(
             session: session,
             request: request,
-            maxBytes: maxIconBytes,
+            maxBytes: maxBytes,
             maxRedirects: Self.maxIconRedirects,
             allowRedirect: { candidateURL in
                 (try? AppGalleryIconClient.validateIconURL(candidateURL.absoluteString)) != nil
@@ -573,8 +831,8 @@ public actor AppGalleryIconClient {
         guard http.statusCode == 200 else {
             throw AppGalleryIconError.httpError(http.statusCode)
         }
-        guard data.count <= maxIconBytes else {
-            throw AppGalleryIconError.payloadTooLarge(limitBytes: maxIconBytes)
+        guard data.count <= maxBytes else {
+            throw AppGalleryIconError.payloadTooLarge(limitBytes: maxBytes)
         }
         return data
     }
@@ -639,7 +897,145 @@ public actor AppGalleryIconClient {
         negativeCache[bundleName] = clock().addingTimeInterval(negativeCacheTTLSeconds)
     }
 
-    private static func parseIntValue(_ raw: Any?) -> Int? {
+    private func detailCacheFileURL(for key: DetailCacheKey) -> URL? {
+        guard let detailCacheDirectory,
+              Self.isSafeBundleName(key.bundleName),
+              Self.isSafeBundleName(key.locale)
+        else {
+            return nil
+        }
+        let filename = "\(key.bundleName).\(key.locale).json"
+        let fileURL = detailCacheDirectory.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
+        let rootPrefix = detailCacheDirectory.path.hasSuffix("/")
+            ? detailCacheDirectory.path
+            : detailCacheDirectory.path + "/"
+        guard fileURL.path.hasPrefix(rootPrefix) else { return nil }
+        return fileURL
+    }
+
+    private func readValidDetailDiskCache(for key: DetailCacheKey) -> AppGalleryAppDetail? {
+        guard let fileURL = detailCacheFileURL(for: key) else { return nil }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return nil }
+
+        guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+              values.isRegularFile == true
+        else {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+
+        if let fileSize = values.fileSize, fileSize > Self.defaultMaxAPIResponseBytes {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+
+        if let modifiedAt = values.contentModificationDate {
+            let age = clock().timeIntervalSince(modifiedAt)
+            if age > detailCacheTTLSeconds {
+                return nil
+            }
+        }
+
+        guard let data = try? Data(contentsOf: fileURL),
+              data.count <= Self.defaultMaxAPIResponseBytes,
+              let decoded = try? JSONDecoder().decode(AppGalleryAppDetail.self, from: data),
+              decoded.bundleName == key.bundleName
+        else {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+
+        let contentAge = clock().timeIntervalSince(decoded.fetchedAt)
+        if contentAge > detailCacheTTLSeconds {
+            return nil
+        }
+        return decoded
+    }
+
+    private func writeDetailDiskCache(_ detail: AppGalleryAppDetail, for key: DetailCacheKey) {
+        guard let detailCacheDirectory, let fileURL = detailCacheFileURL(for: key) else { return }
+        do {
+            try FileManager.default.createDirectory(at: detailCacheDirectory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(detail)
+            try data.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.modificationDate: clock()], ofItemAtPath: fileURL.path)
+        } catch {
+            // Best-effort disk caching; failure does not block returning the fetched detail.
+        }
+    }
+
+    private func recordDetailNegativeCache(for key: DetailCacheKey) {
+        detailNegativeCache[key] = clock().addingTimeInterval(negativeCacheTTLSeconds)
+    }
+
+    private func screenshotCacheFileURL(forURLString urlString: String) -> URL? {
+        guard let screenshotCacheDirectory else { return nil }
+        let digest = SHA256.hash(data: Data(urlString.utf8)).map { String(format: "%02x", $0) }.joined()
+        let fileURL = screenshotCacheDirectory
+            .appendingPathComponent("\(digest).img", isDirectory: false)
+            .standardizedFileURL
+        let rootPrefix = screenshotCacheDirectory.path.hasSuffix("/")
+            ? screenshotCacheDirectory.path
+            : screenshotCacheDirectory.path + "/"
+        guard fileURL.path.hasPrefix(rootPrefix) else { return nil }
+        return fileURL
+    }
+
+    private func readValidScreenshotDiskCache(forURLString urlString: String) -> Data? {
+        guard let fileURL = screenshotCacheFileURL(forURLString: urlString) else { return nil }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return nil }
+
+        guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+              values.isRegularFile == true
+        else {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+
+        if let fileSize = values.fileSize, fileSize > maxScreenshotBytes {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+
+        if let modifiedAt = values.contentModificationDate {
+            let age = clock().timeIntervalSince(modifiedAt)
+            if age > screenshotCacheTTLSeconds {
+                return nil
+            }
+        }
+
+        guard let data = try? Data(contentsOf: fileURL),
+              data.count <= maxScreenshotBytes,
+              Self.isValidImagePayload(data)
+        else {
+            try? fm.removeItem(at: fileURL)
+            return nil
+        }
+        return data
+    }
+
+    private func writeScreenshotDiskCache(_ data: Data, forURLString urlString: String) {
+        guard let screenshotCacheDirectory,
+              let fileURL = screenshotCacheFileURL(forURLString: urlString)
+        else {
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: screenshotCacheDirectory, withIntermediateDirectories: true)
+            try data.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.modificationDate: clock()], ofItemAtPath: fileURL.path)
+        } catch {
+            // Best-effort disk caching; failure does not block returning the fetched screenshot.
+        }
+    }
+
+    private func recordScreenshotNegativeCache(forURLString urlString: String) {
+        screenshotNegativeCache[urlString] = clock().addingTimeInterval(negativeCacheTTLSeconds)
+    }
+
+    internal static func parseIntValue(_ raw: Any?) -> Int? {
         if let intVal = raw as? Int { return intVal }
         if let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
             return num.intValue

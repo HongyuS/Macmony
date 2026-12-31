@@ -810,6 +810,594 @@ struct AppGalleryIconClientTests {
         #expect(results == 6)
         #expect(state.peak(lock: activeLock) <= 2)
     }
+
+    // MARK: - AppGallery Rich Detail & Screenshot Tests
+
+    @Test("parseIconURL matches real Huawei refs_app.packageName ahead of unrelated entries with legacy package fallback")
+    func parseIconURLPrefersPackageNameMatch() throws {
+        let obj: [String: Any] = [
+            "rtnCode": 0,
+            "pages": [
+                [
+                    "data": [
+                        "cardlist": [
+                            "layoutData": [
+                                [
+                                    "data": [
+                                        [
+                                            "list": [
+                                                [
+                                                    "refs_app": [
+                                                        "packageName": "com.other.unrelated",
+                                                        "icon": "https://appimg-drcn.dbankcdn.com/other.webp",
+                                                    ]
+                                                ],
+                                                [
+                                                    "refs_app": [
+                                                        "packageName": "com.target.app",
+                                                        "icon": "https://appimg-drcn.dbankcdn.com/target.png",
+                                                    ]
+                                                ],
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        let resolved = try AppGalleryIconClient.parseIconURL(
+            fromPageDetailJSON: data,
+            bundleName: "com.target.app"
+        )
+        #expect(resolved.absoluteString == "https://appimg-drcn.dbankcdn.com/target.png")
+    }
+
+    @Test("Full 7-card page-detail parsing sends pageSize=50 + locale, extracts rich metadata, ignores unrelated cards, and validates appGalleryWebURL")
+    func fullSevenCardDetailParsingAndLocaleRequest() async throws {
+        let sessionID = UUID().uuidString
+        let cacheDir = try IconFixtures.makeTempCacheDir()
+        defer {
+            MockIconURLProtocol.unregister(sessionID: sessionID)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_799_000_000))
+
+        MockIconURLProtocol.register(sessionID: sessionID) { req in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/getInterfaceCode") {
+                return .response(statusCode: 200, headers: [:], body: Data("\"jwt.detail.1\"".utf8))
+            }
+            if path.hasSuffix("/page-detail") {
+                let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any]
+                #expect(bodyObj?["pageSize"] as? Int == 50)
+                let locale = bodyObj?["locale"] as? String ?? ""
+                #expect(locale == "zh_CN" || locale == "en_US")
+                let isEnglish = (locale == "en_US")
+                let responseJSON = DetailFixtures.makeSevenCardPageDetailJSON(
+                    bundleName: "com.test.office.pc",
+                    appID: "C5765880207854473781",
+                    developer: "Test Office Co.",
+                    tagline: "Desktop office suite",
+                    introduction: "Line one.\n\nLine two with details.",
+                    categoryName: isEnglish ? "Business" : "商务",
+                    score: 4.3,
+                    ratingCount: 5814,
+                    downCountDesc: isEnglish ? "6M installs" : "637 万次安装",
+                    minAge: 3,
+                    tariffDesc: isEnglish ? "Free" : "免费",
+                    adaptationDesc: isEnglish ? "Designed for computers" : "专为 PC 设计",
+                    privacyURL: "https://privacy.example.org/policy",
+                    icpFiling: "粤ICP备13015957号-43A",
+                    materials: [
+                        [
+                            "deviceTypes": ["0"],
+                            "screenShots": [
+                                [
+                                    "url": "https://appimg-drcn.dbankcdn.com/phone1.webp",
+                                    "thumbnailUrl": "https://appimg-drcn.dbankcdn.com/phone1_thumb.webp",
+                                    "resolution": "1080*1920",
+                                    "rotated": false,
+                                ]
+                            ],
+                        ],
+                        [
+                            "deviceTypes": ["15"],
+                            "screenShots": [
+                                [
+                                    "url": "https://appimg-drcn.dbankcdn.com/pc1.jpg",
+                                    "thumbnailUrl": "https://appimg-drcn.dbankcdn.com/pc1.jpg",
+                                    "resolution": "1920*1080",
+                                    "rotated": false,
+                                ],
+                                [
+                                    "url": "https://appimg-drcn.dbankcdn.com/pc2.jpg",
+                                    "thumbnailUrl": "https://appimg-drcn.dbankcdn.com/pc2.jpg",
+                                    "resolution": "1920*1080",
+                                    "rotated": false,
+                                ],
+                            ],
+                        ],
+                    ]
+                )
+                return .response(statusCode: 200, headers: ["Content-Type": "application/json"], body: responseJSON)
+            }
+            return .response(statusCode: 404, headers: [:], body: Data())
+        }
+
+        let client = AppGalleryIconClient(
+            cacheDirectory: cacheDir,
+            sessionConfiguration: MockIconURLProtocol.makeConfiguration(sessionID: sessionID),
+            clock: { clock.now() }
+        )
+
+        let zhDetail = try #require(await client.appDetail(for: "com.test.office.pc", localeIdentifier: "zh-Hans"))
+        #expect(zhDetail.bundleName == "com.test.office.pc")
+        #expect(zhDetail.appID == "C5765880207854473781")
+        #expect(zhDetail.appGalleryWebURL?.absoluteString == "https://appgallery.huawei.com/app/detail?id=C5765880207854473781")
+        #expect(zhDetail.developer == "Test Office Co.")
+        #expect(zhDetail.tagline == "Desktop office suite")
+        #expect(zhDetail.introduction == "Line one.\n\nLine two with details.")
+        #expect(zhDetail.categoryName == "商务")
+        #expect(zhDetail.ratingScore == 4.3)
+        #expect(zhDetail.ratingCount == 5814)
+        #expect(zhDetail.installCountText == "637 万次安装")
+        #expect(zhDetail.minAge == 3)
+        #expect(zhDetail.tariffText == "免费")
+        #expect(zhDetail.adaptationText == "专为 PC 设计")
+        #expect(zhDetail.privacyPolicyURL?.absoluteString == "https://privacy.example.org/policy")
+        #expect(zhDetail.icpFilingNumber == "粤ICP备13015957号-43A")
+        #expect(zhDetail.screenshots.count == 2)
+        #expect(zhDetail.screenshots[0].url.absoluteString == "https://appimg-drcn.dbankcdn.com/pc1.jpg")
+        #expect(zhDetail.screenshots[0].width == 1920)
+        #expect(zhDetail.screenshots[0].height == 1080)
+        #expect(zhDetail.screenshots[0].isLandscape == true)
+
+        // Malformed appIDs must never synthesize an AppGallery web URL.
+        let badIDDetail = AppGalleryAppDetail(bundleName: "com.test.bad", appID: "C123&redirect=evil")
+        #expect(badIDDetail.appGalleryWebURL == nil)
+    }
+
+    @Test("Screenshot bucket priority selects PC (15) > tablet (4) > phone (0) and rejects disallowed screenshot & privacy URLs")
+    func screenshotBucketPriorityAndURLSecurity() throws {
+        // 1. PC bucket ("15") has only disallowed URL -> cleanly falls back to tablet ("4") over phone ("0").
+        let fallbackToTablet = DetailFixtures.makeSevenCardPageDetailJSON(
+            bundleName: "com.test.buckets",
+            appID: "C10001",
+            developer: "Dev",
+            tagline: "Tag",
+            introduction: "Intro",
+            categoryName: "Tools",
+            score: 0.0, // score <= 0 must become nil
+            ratingCount: 0,
+            downCountDesc: "10K",
+            minAge: 12,
+            tariffDesc: "Free",
+            adaptationDesc: nil,
+            privacyURL: "http://insecure.example.com/privacy", // non-HTTPS must be rejected!
+            icpFiling: nil, // null ICP must stay nil
+            materials: [
+                [
+                    "deviceTypes": ["15"],
+                    "screenShots": [
+                        ["url": "https://evil.example.com/hijack.jpg", "resolution": "1920*1080", "rotated": false],
+                        ["url": "http://appimg-drcn.dbankcdn.com/plainhttp.jpg", "resolution": "1920*1080", "rotated": false],
+                    ],
+                ],
+                [
+                    "deviceTypes": ["0"],
+                    "screenShots": [
+                        ["url": "https://appimg-drcn.dbankcdn.com/phone.webp", "resolution": "1080*1920", "rotated": false],
+                    ],
+                ],
+                [
+                    "deviceTypes": ["4"],
+                    "screenShots": [
+                        ["url": "https://cdn.hicloud.com/tablet.png", "resolution": "2560*1600", "rotated": false],
+                    ],
+                ],
+            ]
+        )
+        let parsed1 = try AppGalleryIconClient.parseAppDetail(
+            fromPageDetailJSON: fallbackToTablet,
+            bundleName: "com.test.buckets"
+        )
+        #expect(parsed1.ratingScore == nil)
+        #expect(parsed1.ratingCount == nil)
+        #expect(parsed1.privacyPolicyURL == nil)
+        #expect(parsed1.icpFilingNumber == nil)
+        #expect(parsed1.screenshots.count == 1)
+        #expect(parsed1.screenshots[0].url.absoluteString == "https://cdn.hicloud.com/tablet.png")
+        #expect(parsed1.screenshots[0].isLandscape == true)
+
+        // 2. Phone-only bucket ("0") selected when neither "15" nor "4" exists; portrait 1080*1920 isLandscape == false.
+        let phoneOnly = DetailFixtures.makeSevenCardPageDetailJSON(
+            bundleName: "com.test.phoneonly",
+            appID: "C10002",
+            developer: "Dev",
+            tagline: "Tag",
+            introduction: "Intro",
+            categoryName: "Tools",
+            score: 3.5,
+            ratingCount: 20,
+            downCountDesc: "5K",
+            minAge: 3,
+            tariffDesc: "Free",
+            adaptationDesc: nil,
+            privacyURL: "https://user:pass@privacy.example.com/p", // credentials must be rejected!
+            icpFiling: nil,
+            materials: [
+                [
+                    "deviceTypes": ["0"],
+                    "screenShots": [
+                        ["url": "https://appimg-drcn.dbankcdn.com/portrait.webp", "resolution": "1080*1920", "rotated": false],
+                    ],
+                ],
+            ]
+        )
+        let parsed2 = try AppGalleryIconClient.parseAppDetail(
+            fromPageDetailJSON: phoneOnly,
+            bundleName: "com.test.phoneonly"
+        )
+        #expect(parsed2.privacyPolicyURL == nil)
+        #expect(parsed2.screenshots.count == 1)
+        #expect(parsed2.screenshots[0].width == 1080)
+        #expect(parsed2.screenshots[0].height == 1920)
+        #expect(parsed2.screenshots[0].isLandscape == false)
+
+        // 3. Direct validateExternalHTTPSURL checks
+        #expect(AppGalleryIconClient.validateExternalHTTPSURL("https://privacy.example.cn/doc") != nil)
+        #expect(AppGalleryIconClient.validateExternalHTTPSURL("http://privacy.example.cn/doc") == nil)
+        #expect(AppGalleryIconClient.validateExternalHTTPSURL("javascript:alert(1)") == nil)
+        #expect(AppGalleryIconClient.validateExternalHTTPSURL("https://") == nil)
+        #expect(AppGalleryIconClient.validateExternalHTTPSURL("https://u:p@example.com/doc") == nil)
+    }
+
+    @Test("Detail disk cache isolates locales (zh_CN vs en_US), respects TTL expiry, self-heals corrupt JSON, and honors negative-cache reset")
+    func detailDiskCacheLocaleIsolationTTLCorruptRecoveryAndNegativeBackoff() async throws {
+        let sessionID = UUID().uuidString
+        let cacheDir = try IconFixtures.makeTempCacheDir()
+        let detailCacheDir = cacheDir.appendingPathComponent("details-explicit", isDirectory: true)
+        defer {
+            MockIconURLProtocol.unregister(sessionID: sessionID)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_799_100_000))
+        let detailCalls = AtomicInt()
+        let failNegOnce = AtomicInt()
+
+        MockIconURLProtocol.register(sessionID: sessionID) { req in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/getInterfaceCode") {
+                return .response(statusCode: 200, headers: [:], body: Data("\"jwt.dcache\"".utf8))
+            }
+            if path.hasSuffix("/page-detail") {
+                let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any]
+                let pageId = bodyObj?["pageId"] as? String ?? ""
+                let locale = bodyObj?["locale"] as? String ?? "zh_CN"
+
+                if pageId.contains("com.test.flaky.detail") {
+                    if failNegOnce.increment() == 1 {
+                        return .response(statusCode: 429, headers: [:], body: Data())
+                    }
+                    return .response(
+                        statusCode: 200,
+                        headers: [:],
+                        body: DetailFixtures.makeSevenCardPageDetailJSON(
+                            bundleName: "com.test.flaky.detail",
+                            appID: "C99999",
+                            developer: "Recovered Dev",
+                            tagline: "Recovered",
+                            introduction: "Back online",
+                            categoryName: "Tools",
+                            score: 4.0,
+                            ratingCount: 10,
+                            downCountDesc: "1K",
+                            minAge: 3,
+                            tariffDesc: "Free",
+                            adaptationDesc: nil,
+                            privacyURL: nil,
+                            icpFiling: nil,
+                            materials: []
+                        )
+                    )
+                }
+
+                let callNo = detailCalls.increment()
+                let isEn = (locale == "en_US")
+                return .response(
+                    statusCode: 200,
+                    headers: [:],
+                    body: DetailFixtures.makeSevenCardPageDetailJSON(
+                        bundleName: "com.test.localized",
+                        appID: "C12345",
+                        developer: "Dev v\(callNo)",
+                        tagline: "Tag",
+                        introduction: "Intro",
+                        categoryName: isEn ? "Business" : "商务",
+                        score: 4.5,
+                        ratingCount: 100,
+                        downCountDesc: isEn ? "1M installs" : "100 万次安装",
+                        minAge: 3,
+                        tariffDesc: isEn ? "Free" : "免费",
+                        adaptationDesc: nil,
+                        privacyURL: nil,
+                        icpFiling: nil,
+                        materials: []
+                    )
+                )
+            }
+            return .response(statusCode: 404, headers: [:], body: Data())
+        }
+
+        let client = AppGalleryIconClient(
+            cacheDirectory: cacheDir,
+            detailCacheDirectory: detailCacheDir,
+            sessionConfiguration: MockIconURLProtocol.makeConfiguration(sessionID: sessionID),
+            detailCacheTTLSeconds: 600,
+            negativeCacheTTLSeconds: 600,
+            clock: { clock.now() }
+        )
+
+        // 1. Fetch zh_CN and en_US -> stored as separate locale JSON files on disk.
+        let zh1 = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "zh-Hans"))
+        let en1 = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "en"))
+        #expect(zh1.categoryName == "商务")
+        #expect(en1.categoryName == "Business")
+        #expect(detailCalls.current == 2)
+
+        let zhFile = detailCacheDir.appendingPathComponent("com.test.localized.zh_CN.json")
+        let enFile = detailCacheDir.appendingPathComponent("com.test.localized.en_US.json")
+        #expect(FileManager.default.fileExists(atPath: zhFile.path))
+        #expect(FileManager.default.fileExists(atPath: enFile.path))
+
+        // 2. Warm disk cache hit avoids network completely.
+        let zh2 = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "zh_CN"))
+        #expect(zh2.developer == zh1.developer)
+        #expect(detailCalls.current == 2)
+
+        // 3. Corrupt zh_CN JSON on disk self-heals from network without affecting en_US cache.
+        try Data("{not-valid-json".utf8).write(to: zhFile, options: .atomic)
+        let zhHealed = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "zh_CN"))
+        #expect(zhHealed.developer == "Dev v3")
+        #expect(detailCalls.current == 3)
+
+        let enStillCached = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "en_US"))
+        #expect(enStillCached.developer == en1.developer)
+        #expect(detailCalls.current == 3)
+
+        // 4. Advance clock past 7-day/600s TTL -> refreshes en_US from network.
+        clock.advance(by: 700)
+        let enRefreshed = try #require(await client.appDetail(for: "com.test.localized", localeIdentifier: "en_US"))
+        #expect(enRefreshed.developer == "Dev v4")
+        #expect(detailCalls.current == 4)
+
+        // 5. Negative cache backoff on HTTP 429 and immediate reset on clearNegativeCache().
+        #expect(await client.appDetail(for: "com.test.flaky.detail", localeIdentifier: "zh_CN") == nil)
+        #expect(failNegOnce.current == 1)
+        clock.advance(by: 60)
+        #expect(await client.appDetail(for: "com.test.flaky.detail", localeIdentifier: "zh_CN") == nil)
+        #expect(failNegOnce.current == 1) // served from negative cache, zero extra network calls
+
+        await client.clearNegativeCache()
+        let recovered = try #require(await client.appDetail(for: "com.test.flaky.detail", localeIdentifier: "zh_CN"))
+        #expect(recovered.developer == "Recovered Dev")
+        #expect(failNegOnce.current == 2)
+    }
+
+    @Test("Screenshot download accepts >2 MiB PNG-as-.jpg payloads, caches to disk, rejects >8 MiB payloads, and blocks disallowed hosts/redirects")
+    func screenshotLargePNGAcceptanceCapAndSecurity() async throws {
+        let sessionID = UUID().uuidString
+        let cacheDir = try IconFixtures.makeTempCacheDir()
+        let screenshotCacheDir = cacheDir.appendingPathComponent("shots-explicit", isDirectory: true)
+        defer {
+            MockIconURLProtocol.unregister(sessionID: sessionID)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let shotCalls = AtomicInt()
+        let evilCalls = AtomicInt()
+
+        // 2.5 MiB PNG bytes served at a `.jpg` path (exceeds 2 MiB defaultMaxIconBytes, well within 8 MiB screenshot cap).
+        let largePNGBytes = IconFixtures.makePNG(tag: 0x42, extraBytes: 2_500_000)
+        // > 8 MiB PNG payload that MUST be rejected mid-stream.
+        let oversizedPNGBytes = IconFixtures.makePNG(tag: 0x7E, extraBytes: (8 * 1024 * 1024) + 65_536)
+
+        MockIconURLProtocol.register(sessionID: sessionID) { req in
+            let host = req.url?.host ?? ""
+            let path = req.url?.path ?? ""
+            if host == "evil.example.com" {
+                evilCalls.increment()
+                return .response(statusCode: 200, headers: [:], body: IconFixtures.makePNG())
+            }
+            if path.hasSuffix("/foxit_pc_shot.jpg") {
+                shotCalls.increment()
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/octet-stream"],
+                    body: largePNGBytes,
+                    chunkSize: 262_144
+                )
+            }
+            if path.hasSuffix("/too_large.jpg") {
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/octet-stream"],
+                    body: oversizedPNGBytes,
+                    chunkSize: 524_288
+                )
+            }
+            if path.hasSuffix("/bad_redirect.jpg") {
+                return .redirect(statusCode: 302, location: "https://evil.example.com/pwn.jpg")
+            }
+            if path.hasSuffix("/not_image.jpg") {
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/html"],
+                    body: Data("<html>not an image payload at all</html>".utf8)
+                )
+            }
+            return .response(statusCode: 404, headers: [:], body: Data())
+        }
+
+        let client = AppGalleryIconClient(
+            cacheDirectory: cacheDir,
+            screenshotCacheDirectory: screenshotCacheDir,
+            sessionConfiguration: MockIconURLProtocol.makeConfiguration(sessionID: sessionID)
+        )
+
+        let largeURL = URL(string: "https://appimg-drcn.dbankcdn.com/screens/foxit_pc_shot.jpg")!
+        let fetched = try #require(await client.screenshotData(for: largeURL))
+        #expect(fetched.count == largePNGBytes.count)
+        #expect(fetched == largePNGBytes)
+        #expect(shotCalls.current == 1)
+
+        // Second call serves straight from disk cache with zero additional network requests.
+        let cachedPayload = try #require(await client.fetchScreenshotPayload(for: largeURL))
+        #expect(cachedPayload.fromDiskCache == true)
+        #expect(cachedPayload.data == largePNGBytes)
+        #expect(shotCalls.current == 1)
+
+        // > 8 MiB payload rejected cleanly.
+        let hugeURL = URL(string: "https://appimg-drcn.dbankcdn.com/screens/too_large.jpg")!
+        #expect(await client.screenshotData(for: hugeURL) == nil)
+
+        // Non-image HTML payload rejected cleanly by magic-byte check.
+        let badMagicURL = URL(string: "https://appimg-drcn.dbankcdn.com/screens/not_image.jpg")!
+        #expect(await client.screenshotData(for: badMagicURL) == nil)
+
+        // Disallowed host, plain HTTP, and cross-host redirect all blocked with zero hits to evil host.
+        #expect(await client.screenshotData(for: URL(string: "https://evil.example.com/direct.jpg")!) == nil)
+        #expect(await client.screenshotData(for: URL(string: "http://appimg-drcn.dbankcdn.com/plain.jpg")!) == nil)
+        #expect(await client.screenshotData(for: URL(string: "https://appimg-drcn.dbankcdn.com/screens/bad_redirect.jpg")!) == nil)
+        #expect(evilCalls.current == 0)
+    }
+}
+
+private enum DetailFixtures {
+    static func makeSevenCardPageDetailJSON(
+        bundleName: String,
+        appID: String,
+        developer: String,
+        tagline: String,
+        introduction: String,
+        categoryName: String,
+        score: Double,
+        ratingCount: Int,
+        downCountDesc: String,
+        minAge: Int,
+        tariffDesc: String,
+        adaptationDesc: String?,
+        privacyURL: String?,
+        icpFiling: String?,
+        materials: [[String: Any]]
+    ) -> Data {
+        var headerItem: [String: Any] = [
+            "developer": developer,
+            "commentInfo": [
+                "score": score,
+                "totalRatingCount": ratingCount,
+            ],
+            "refs_app": [
+                "appId": appID,
+                "packageName": bundleName,
+                "memo": tagline,
+                "kindName": categoryName,
+                "minAge": minAge,
+                "tariffDesc": tariffDesc,
+                "version": "99.9.9-store-only",
+                "versionCode": 99999999,
+                "icon": "https://appimg-drcn.dbankcdn.com/icon.webp",
+            ],
+        ]
+        if let adaptationDesc {
+            headerItem["appAdaptationDesc"] = adaptationDesc
+        }
+
+        var aboutItem: [String: Any] = [
+            "developer": developer,
+        ]
+        if let privacyURL {
+            aboutItem["appPrivacy"] = [
+                "privacyUrl": privacyURL,
+                "privacyName": "Privacy Policy",
+            ]
+        }
+        if let icpFiling {
+            aboutItem["appRecordalInfo"] = [
+                "title": "备案号",
+                "appRecordalInfo": icpFiling,
+            ]
+        } else {
+            aboutItem["appRecordalInfo"] = NSNull()
+        }
+
+        let obj: [String: Any] = [
+            "rtnCode": 0,
+            "pages": [
+                [
+                    "data": [
+                        "card": [
+                            "data": [
+                                [
+                                    "list": [
+                                        [
+                                            "refs_app": [
+                                                "packageName": bundleName,
+                                                "downCountDesc": downCountDesc,
+                                                "fullSize": 0,
+                                                "sizeDesc": "0 KB",
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        "cardlist": [
+                            "layoutData": [
+                                // Card 0: Header
+                                ["data": [["list": [headerItem]]]],
+                                // Card 1: Preview screenshots
+                                ["data": [["list": [["multipleDeviceMaterials": materials]]]]],
+                                // Card 2: Test version stub (must not overwrite header fields)
+                                ["data": [["list": [["refs_app": ["packageName": bundleName]]]]]],
+                                // Card 3: Intro
+                                ["data": [["list": [["appIntro": introduction]]]]],
+                                // Card 4: Comment card (no `list` key, matching real AppGallery payload)
+                                ["data": [["showCommentCard": true, "starInfo": "{}"]]],
+                                // Card 5: Privacy personal data card
+                                ["data": [["list": [["appPrivacyRelatedPersonalData": ["title": "Privacy"]]]]]],
+                                // Card 6: About card (privacyUrl + ICP)
+                                ["data": [["list": [aboutItem]]]],
+                                // Extra unrelated recommendation card (must be ignored!)
+                                [
+                                    "data": [
+                                        [
+                                            "list": [
+                                                [
+                                                    "developer": "Wrong Unrelated Developer",
+                                                    "refs_app": [
+                                                        "packageName": "com.unrelated.other",
+                                                        "memo": "Wrong tagline",
+                                                    ],
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                            ]
+                        ],
+                    ]
+                ]
+            ],
+        ]
+        return try! JSONSerialization.data(withJSONObject: obj)
+    }
 }
 
 private final class ConcurrencyRecorder: @unchecked Sendable {
