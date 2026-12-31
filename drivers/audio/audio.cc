@@ -1,12 +1,14 @@
-// Sound: replaces the vendor's libaudio_primary_impl.z.so, which wants the Kirin sound chip. Implements OpenHarmony's audio VDI (audio_vdi/, the same
-// layout as in the firmware: checked against its libaudio_primary_impl_vendor.z.so)
-// on the Android app's stream (protocol/pcm.h). Recording comes from the phone's microphone. No fast (mmap) streams: reported missing, so that the system uses the normal ones.
+// Sound: replaces the vendor's libaudio_primary_impl.z.so. Implements OpenHarmony's
+// audio VDI (audio_vdi/, matching the firmware's libaudio_primary_impl_vendor.z.so)
+// on top of the Linux virtio-snd ALSA PCM devices (/dev/snd/pcmC0D0*).
+// No fast (mmap) streams: reported missing, so the system uses normal streams.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include "audio_vdi/audio_types_vdi.h"
@@ -23,7 +25,7 @@ static i64 ns(){ timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*
 static void until(i64 t){ timespec x={(time_t)(t/1000000000),(long)(t%1000000000)}; clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&x,nullptr); }
 static void stamp(AudioTimeStampVdi*t){ timespec x; clock_gettime(CLOCK_MONOTONIC,&x); t->tvSec=x.tv_sec; t->tvNSec=x.tv_nsec; }
 
-// ---- the kernel's PCM device (ALSA virtio-snd primary, Unix ring fallback) ----
+// ---- the kernel's PCM device (ALSA virtio-snd) ----
 #include "alsa_pcm.h"
 // ---- playback ----
 template<class...A> static i32 yes(A...){ return OK; } template<class...A> static i32 no(A...){ return NOSUP; }
@@ -34,7 +36,7 @@ static const u8*gain(Render*r,const int8_t*f,u32 n){ float v=r->mute?0:r->vol; i
   switch(r->at.format){ case AUDIO_VDI_FORMAT_TYPE_PCM_16_BIT: for(u32 i=0;i<n/2;i++)((int16_t*)o)[i]=(int16_t)(((const int16_t*)f)[i]*v); break; case AUDIO_VDI_FORMAT_TYPE_PCM_32_BIT: { i64 k=(i64)(v*65536); for(u32 i=0;i<n/4;i++)((i32*)o)[i]=(i32)((((const i32*)f)[i]*k)>>16); break; }
     case AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT: for(u32 i=0;i<n/4;i++)((float*)o)[i]=((const float*)f)[i]*v; break;
     case AUDIO_VDI_FORMAT_TYPE_PCM_24_BIT: for(u32 i=0;i+3<=n;i+=3){ const u8*q=(const u8*)f+i; i32 x=(i32)((u32)q[0]<<8|(u32)q[1]<<16|(u32)q[2]<<24)>>8; x=(i32)(x*v); o[i]=(u8)x; o[i+1]=(u8)(x>>8); o[i+2]=(u8)(x>>16); } break; default: return (const u8*)f; } return o; }
-// The thread that brings the sound has 40 ms for each part; Huawei's kernel gives it real time, which Android does not give to an app: then before all the others
+// The audio render thread has 40 ms per period; raise its priority ahead of normal tasks.
 static void first(Render*r){ i32 t=(i32)syscall(SYS_gettid); if(r->who!=t){ r->who=t; syscall(SYS_setpriority,0,0,-19); } }
 static i32 r_frame(IAudioRenderVdi*s,const int8_t*f,u32 n,u64*done){ if(!s||!f||!done)return INVAL; Lock l(R->m); if(!R->run)return FAIL; first(R); u32 fb=R->at.channelCount*bytes_of(R->at.format),c=n/fb; if(R->pcm.fd<0&&!R->paused&&ns()>R->retry&&!R->pcm.open_(R->at))R->retry=ns()+100000000; bool ok=R->pcm.fd>=0&&R->pcm.write(gain(R,f,c*fb),c);
   if(!ok){ R->pcm.shut(); i64 t=ns(); if(R->retry<t)R->retry=t+100000000; /* reopen quickly instead of half-second silence */ if(R->clock<t-200000000)R->clock=t; R->clock+=(i64)c*1000000000/R->at.sampleRate; until(R->clock); } R->frames+=c; *done=n; return OK; }   // without a card time still passes
@@ -54,9 +56,9 @@ static void fill(IAudioRenderVdi*s){ s->GetLatency=r_latency; s->RenderFrame=r_f
   s->SetSampleAttributes=[](auto*s,const AudioSampleAttributesVdi*a){ if(!a||!bytes_of(a->format))return (i32)INVAL; Lock l(R->m); quiet(R); R->at=*a; if(R->run&&!R->paused)R->pcm.open_(R->at); return (i32)OK; }; s->GetSampleAttributes=[](auto*s,AudioSampleAttributesVdi*a){ *a=R->at; return (i32)OK; }; s->GetCurrentChannelId=[](auto*,u32*c){ *c=0; return (i32)OK; }; s->SetExtraParams=yes; s->GetExtraParams=no;
   s->ReqMmapBuffer=no; s->GetMmapPosition=no; s->AddAudioEffect=yes; s->RemoveAudioEffect=yes; s->GetFrameBufferSize=[](auto*s,u64*n){ *n=(u64)R->at.sampleRate/50*R->at.channelCount*bytes_of(R->at.format); return (i32)OK; }; s->Start=r_start; s->Stop=r_stop; s->Pause=r_pause; s->Resume=r_resume; s->Flush=r_flush; s->TurnStandbyMode=r_standby; s->AudioDevDump=yes; s->IsSupportsPauseAndResume=[](auto*,bool*a,bool*b){ *a=*b=true; return (i32)OK; }; s->SetBufferSize=yes; }
 #undef R
-// ---- recording: the microphone where there is one, else silence at the right speed ----
+// ---- recording: the host microphone when available, else silence at the right pace ----
 struct Mic { pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER; Pcm pcm; i64 retry=0;
-  bool take(const AudioSampleAttributesVdi&a,u8*p,u32 n){ Lock l(m); if(pcm.fd<0){ if(ns()<retry)return false; if(!pcm.open_(a,D_MIC)){ retry=ns()+2000000000; return false; } LOG(5,"the microphone is on"); } if(pcm.read(p,n/pcm.fb))return true; pcm.shut(); retry=ns()+500000000; return false; }
+  bool take(const AudioSampleAttributesVdi&a,u8*p,u32 n){ Lock l(m); if(pcm.fd<0){ if(ns()<retry)return false; if(!pcm.open_(a,true)){ retry=ns()+2000000000; return false; } LOG(5,"the microphone is on"); } if(pcm.read(p,n/pcm.fb))return true; pcm.shut(); retry=ns()+500000000; return false; }
   void off(){ Lock l(m); if(pcm.fd>=0)LOG(5,"the microphone is off"); pcm.shut(); retry=0; } };
 struct Capture:IAudioCaptureVdi { Mic mic; AudioSampleAttributesVdi at; float vol=1; bool mute=false,run=false; u64 frames=0; i64 clock=0; };
 #define R ((Capture*)s)

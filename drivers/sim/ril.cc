@@ -1,6 +1,5 @@
-// libmsh_ril.z.so: the modem's side of HarmonyOS' radio interface layer (telephony_ril_adapter, HRilOps). The phone's real modem belongs to Android, so this one only tells what Android
-// says about the card and the network (/dev/msh/sim, written by Net.java): the operator's name, the strength, the kind of network, roaming. Android tells an app neither the card's
-// numbers nor lets it make calls or read messages: the numbers are visibly made up (all zeros), calls and messages are answered with "not supported".
+// libmsh_ril.z.so: virtual modem adapter for HarmonyOS' radio interface layer (telephony_ril_adapter, HRilOps).
+// Reports virtual SIM/network state from /dev/msh/sim (if present); voice calls and SMS return "not supported".
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -17,7 +16,7 @@ struct Report{ Tell call,data,modem,network,sim,sms,rescue; void*timer; }; stati
 static void ok(Tell t,const Req*q,const void*d=0,size_t n=0){ t(q->slot,Info{q,0,0,0,{},0},(const uint8_t*)d,n); }
 static void no(Tell t,const Req*q){ t(q->slot,Info{q,0,0,1,{},0},0,0); }
 static void event(Tell t,int slot,int what,const void*d=0,size_t n=0){ t(slot,Info{0,what,1,0,{},0},(const uint8_t*)d,n); }
-// ---- what Android says ----
+// ---- host-provided SIM state ----
 struct Sim{ int state,level,type,roaming,zone; char sim[8],simname[64],net[8],netname[64]; bool operator==(const Sim&o)const{ return !memcmp(this,&o,sizeof o); } };
 static Sim sim(int slot){ Sim s; memset(&s,0,sizeof s); s.zone=99999; char b[800]; int f=slot<0||slot>1?-1:open(slot?"/dev/msh/sim1":"/dev/msh/sim",O_RDONLY|O_CLOEXEC); if(f<0)return s; long n=read(f,b,sizeof b-1); close(f); if(n<=0)return s; b[n]=0;
   for(char*l=b;*l;){ char*e=strchr(l,'\n'); if(e)*e=0; char*v=strchr(l,'='); if(v){ *v++=0; auto is=[&](const char*k){ return !strcmp(l,k); }; if(is("state"))s.state=atoi(v); else if(is("level"))s.level=atoi(v); else if(is("type"))s.type=atoi(v); else if(is("roaming"))s.roaming=*v=='t'; else if(is("zone"))s.zone=atoi(v); else if(is("sim"))strncpy(s.sim,v,7); else if(is("net"))strncpy(s.net,v,7); else if(is("simname"))strncpy(s.simname,v,63); else if(is("netname"))strncpy(s.netname,v,63); } if(!e)break; l=e+1; }
@@ -48,13 +47,13 @@ static void automatic(const Req*q){ int z=0; ok(R->network,q,&z,4); } static voi
 // ---- the modem ----
 static void setPower(const Req*q,int on,int){ if(q->slot==0||q->slot==1)power[q->slot]=on!=0; ok(R->modem,q); event(R->modem,q->slot,1501,&power[q->slot==1],4); event(R->network,q->slot,1401); }
 static void getPower(const Req*q){ ok(R->modem,q,&power[q->slot==1],4); }
-// what the app says about it (Identity.kt), a line "name=value" each
+// optional virtual modem identity key=value pairs in /dev/msh/modem
 static void modemSays(const Req*q,const char*name,bool each,const char*none){ char b[512],k[16]; snprintf(k,sizeof k,each?"%s%d=":"%s=",name,q->slot==1); const char*v=none; int f=open("/dev/msh/modem",O_RDONLY|O_CLOEXEC); long n=f<0?0:read(f,b,sizeof b-1); if(f>=0)close(f); b[n>0?n:0]=0;
   for(char*l=b;*l;){ char*e=strchr(l,'\n'); if(e)*e=0; if(!strncmp(l,k,strlen(k))&&l[strlen(k)])v=l+strlen(k); if(!e)break; l=e+1; } ok(R->modem,q,v,strlen(v)+1); }
 static void getImei(const Req*q){ modemSays(q,"imei",true,"000000000000000"); } static void getMeid(const Req*q){ modemSays(q,"meid",true,"00000000000000"); } static void getBaseband(const Req*q){ modemSays(q,"baseband",false,"unknown"); }
 static void getImeiSv(const Req*q){ ok(R->modem,q,"01",3); }
 static void voice(const Req*q){ struct{ int service,domain,roaming,sim,lock,mode; const char*modeName; int act; const char*actName; } v={}; Sim s=sim(q->slot); v.modeName=v.actName=""; if(served(q->slot,s)){ int t=tech(s.type); v.service=2; v.domain=3; v.roaming=s.roaming; v.sim=1; v.mode=t==12?8:t==9||t==10?6:3; v.modeName=t==12?"NR":t==9||t==10?"LTE":"WCDMA"; v.act=t==12?103:t==9||t==10?101:41; v.actName=v.modeName; } else v.sim=255; ok(R->modem,q,&v,sizeof v); }
-// ---- mobile data ---- "rmnet0" of runtime/net.cc, whose data takes Android's way, with the address in run/net's words
+// ---- mobile data ---- "rmnet0" of runtime/net.cc, with the address in /dev/msh/net
 struct Call{ int reason,retry,cid,active; const char*type,*port,*address,*dns,*dns2,*gateway; int mtu; const char*p1,*p2; int session; }; static int calls[2]; // bits: cid 1..
 struct Where{ char ip[24],gw[20],dns[20]; }; static bool where(Where&w){ FILE*f=fopen("/dev/msh/net","re"); if(!f)return false; unsigned a[4]={}; int k=fscanf(f,"%u %u %u %u",a,a+1,a+2,a+3); fclose(f); if(k!=4||!a[0])return false; auto t=[](char*o,unsigned v){ return sprintf(o,"%u.%u.%u.%u",v&255,v>>8&255,v>>16&255,v>>24); }; int n=t(w.ip,a[0]); sprintf(w.ip+n,"/%u",a[1]>32?32:a[1]); t(w.gw,a[2]); t(w.dns,a[3]); return true; }
 static Call dataCall(int cid,const Where&w){ return Call{0,0,cid,1,"IP","rmnet0",w.ip,w.dns,"",w.gw,1500,"","",0}; }
@@ -73,4 +72,4 @@ extern "C" __attribute__((visibility("default"))) const Ops*RilInitOps(const Rep
   set(callOps,0,noCalls); set(simOps,0,getStatus); set(simOps,1,getIo); set(simOps,2,getImsi); set(simOps,3,lockStatus); set(simOps,12,fine); set(simOps,17,zero); set(simOps,26,fine); set(simOps,27,fine); set(simOps,28,primary); set(simOps,29,fine);
   for(int k[]={0,5,6,7,8,9,11};int i:k)set(dataOps,i,dataFine); set(dataOps,1,connect); set(dataOps,2,disconnect); set(dataOps,3,list); set(dataOps,10,speed); set(dataOps,12,connect); set(dataOps,18,connect);
   set(networkOps,1,getSignal); set(networkOps,2,getCs); set(networkOps,3,getPs); set(networkOps,4,getOperator); set(networkOps,8,automatic); set(networkOps,10,preferred); for(int k[]={9,11,13,14,15,17};int i:k)set(networkOps,i,done); set(modemOps,0,setPower); set(modemOps,1,getPower); set(modemOps,2,getImei); set(modemOps,3,getImeiSv); set(modemOps,4,getMeid); set(modemOps,5,voice); set(modemOps,6,getBaseband);
-  pthread_t t; if(!pthread_create(&t,0,watch,0))pthread_detach(t); LOG("the modem that Android runs"); return &ops; }
+  pthread_t t; if(!pthread_create(&t,0,watch,0))pthread_detach(t); LOG("virtual RIL modem ready"); return &ops; }

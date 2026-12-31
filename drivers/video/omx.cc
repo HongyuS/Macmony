@@ -1,8 +1,7 @@
 // Video: replaces the vendor's libOMX_Core.z.so. A standard OpenMAX IL 1.1 core
-// with one component per codec; the bitstream goes either to the macOS host
-// VideoToolbox server over AF_VSOCK (vsock_video.h) or to the Android MediaCodec
-// host over Unix socket (protocol/video.h), and decoded NV12/NV21/P010 pictures
-// arrive in HarmonyOS shared screen buffers.
+// with one component per codec; bitstreams and raw frames are bridged to the macOS
+// host VideoToolbox server over AF_VSOCK (vsock_video.h), and decoded NV12/NV21/P010
+// pictures arrive in HarmonyOS shared screen buffers.
 #include "link.h"
 #include "ohos.h"
 #include <linux/vm_sockets.h>
@@ -21,11 +20,12 @@
 #endif
 #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshvideo",__VA_ARGS__)
 typedef int64_t i64;
-#include "video.h"
 #include "vsock_video.h"
 #include "display/vsock_disp.h"
 enum : u32 { OK=0, BadName=0x80001003, BadParam=0x80001005, NotImpl=0x80001006, NoRes=0x80001000, BadIndex=0x8000101A, NoMore=0x8000100E, BadState=0x80001018 };
 enum { Loaded=1, Idle=2, Executing=3, Pause=4 }; enum { cState, cFlush, cDisable, cEnable }; enum { evDone, evError, evMark, evPort }; enum { fEOS=1, fCORRUPT=8, fSYNC=0x20, fCONFIG=0x80 };
+enum { V_OPEN, V_IN, V_OUT, V_FLUSH, V_CLOSE };
+enum { VS_NONE=0, VS_PIC=1, VS_END=2, VS_BUSY=3 };
 struct Hdr { u32 size,ver; u8*buf; u32 alloc,filled,off; void*app,*plat,*inpriv,*outpriv,*mark,*markdata; u32 tick; i64 ts; u32 flags,outport,inport; }; static_assert(sizeof(Hdr)==112);
 struct PortDef { u32 size,ver,port,dir,count,mincount,bufsize,enabled,populated,domain; const char*mime; void*native; u32 w,h; int stride; u32 slice,bitrate,rate,conceal,coding,color; void*win; u32 contiguous,align; }; static_assert(sizeof(PortDef)==112);
 struct Comp; struct Calls { u32(*event)(Comp*,void*,u32,u32,u32,void*); u32(*emptied)(Comp*,void*,Hdr*); u32(*filled)(Comp*,void*,Hdr*); };
@@ -37,7 +37,6 @@ struct Kind { const char*name,*role; int codec,coding; bool enc; }; static const
 struct Dyn { int type; BufferHandle*b; }; // a picture to encode: the buffer changes each time
 template<class T,int N> struct Ring { T v[N]; u32 h=0,t=0; bool empty()const{ return h==t; } u32 n()const{ return h-t; } bool put(T x){ if(h-t==N)return false; v[h++%N]=x; return true; } T get(){ return v[t++%N]; } };
 struct Cmd { u32 c,p; }; struct Ans { int status,ready,inflight; u32 w,h,pixfmt,cicp; int pad; i64 pts; };
-enum { PHONE=1 };
 static u32 next_id=1;
 
 static int vsock_video_connect() {
@@ -64,14 +63,6 @@ static int vsock_video_connect() {
     return -1;
   }
   return s;
-}
-
-static bool prefer_vsock_video() {
-  const char* tr = getenv("MACMONY_VIDEO_TRANSPORT");
-  if (tr && !strcmp(tr, "unix")) return false;
-  if (tr && !strcmp(tr, "vsock")) return true;
-  if (getenv("MACMONY_VIDEO_VSOCK_PORT") != nullptr) return true;
-  return access(MSHDISP, F_OK) != 0;
 }
 
 static bool vsock_recv_reply(int fd, MacmonyVideoHeader& hdr, MacmonyVideoReply& rep) {
@@ -234,7 +225,7 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
   // making films: what the system asked for, and the times of the pictures inside (the chip gets microseconds, the system may count in nanoseconds)
   u32 bitrate=10000000,control=1,gop=60,aspects=0; bool set=false,key=false; u32 kept[8][64]; u32 nkept=0; Ring<i64,128> times;
   u32 in_buf_type=8;
-  bool use_vsock=false; int vsock_fd=-1; bool host_scanout_encode=false;
+  int vsock_fd=-1; bool host_scanout_encode=false;
   u8* recv_scratch=nullptr; size_t recv_scratch_cap=0;
   u32 color_aspects[8]={0}; bool packed_input=false;
   static bool is_rgb_fmt(u32 f){ return f==12u||f==13u||f==20u||f==34u; }
@@ -389,7 +380,7 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
     }
     return rep.status;
   }
-  bool encoder(){ if(use_vsock)return vsock_set_encoder(); VMsg q; memset(&q,0,sizeof q); q.op=V_SET; q.w=(int)port[0].w; q.h=(int)port[0].h; q.color=port[0].color; q.size=bitrate; q.uv=port[0].rate; q.stride=(int)gop; q.wait=(int)control; q.ready=(int)aspects; q.flags=key; key=false; set=true; return v.ask(q)&&q.status>=0; }
+  bool encoder(){ return vsock_set_encoder(); }
   // The system counts in nanoseconds or in microseconds, from the start of the machine or of the film, and does not say which. Pictures of one film are never a second apart, so a step of a million is nanoseconds
   i64 t0=0,t1=0; int unit=0; i64 micros(i64 t){ if(!unit){ t0=t1=t; unit=1; } if(unit==1&&t-t1>=1000000)unit=1000; t1=t; return (t-t0)/unit; }
   BufferHandle* extract_enc_bh(Hdr* h) const {
@@ -402,23 +393,16 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
   bool film(){ if(!set&&!in.empty()){ Hdr*h=in.v[in.t%64]; BufferHandle*b=extract_enc_bh(h); if(b){ port[0].color=(u32)b->format; if(b->width>0&&b->height>0&&(!port[0].w||!port[0].h)){ port[0].w=(u32)b->width; port[0].h=(u32)b->height; } } } // what comes counts: HarmonyOS says NV12 and sends ten-bit or RGBA pictures
     if(!set&&in.empty())return false; if(!set||key){ pthread_mutex_unlock(&m); if(!encoder())LOG(6,"no encoder"); pthread_mutex_lock(&m); }
     if(!in.empty()&&!eos_in&&times.n()<100){ Hdr*h=in.v[in.t%64]; pthread_mutex_unlock(&m); int st=0; if(h->filled){ BufferHandle*b=extract_enc_bh(h); if(!once){ once=true; LOG(4,"first picture of a film: %{public}u bytes, bufType %{public}u, format %{public}d, %{public}dx%{public}d, time %{public}lld",h->filled,in_buf_type,b?b->format:(int)port[0].color,b?b->width:(int)port[0].w,b?b->height:(int)port[0].h,(long long)h->ts); }
-      if(use_vsock){
-        st=vsock_enc_in(b, (in_buf_type==2u)?(h->buf+h->off):nullptr, h->filled, micros(h->ts), h->flags);
-        if(st<0)LOG(6,"vsock encoder rejected picture: format %{public}d",b?b->format:(int)port[0].color);
-      } else {
-        VMsg q; memset(&q,0,sizeof q); q.op=V_IN; if(b&&b->fd>=0){ q.color=(u32)b->format; q.w=b->width; q.h=b->height; q.stride=b->stride; q.uv=(u64)b->stride*((b->height+1)&~1); q.size=(u64)b->size; q.pts=micros(h->ts); st=v.ask(q,b->fd)?q.status:-1; } else st=-1; if(st<0)LOG(6,"a picture was not taken: format %{public}d, %{public}d",b?b->format:-1,q.err);
-      } } pthread_mutex_lock(&m); if(st==VS_BUSY){ if(times.empty()){ nap(); return true; } } else { in.get(); if(h->flags&fEOS)eos_in=true; if(h->filled&&!st)times.put(h->ts); nin++; h->filled=0; pthread_mutex_unlock(&m); done(0,h); if(st<0&&!broken){ broken=true; event(evError,NoRes,0); } pthread_mutex_lock(&m); return true; } }
-    if(!out.empty()&&!eos_out&&(!times.empty()||eos_in)){ Hdr*h=out.v[out.t%64]; pthread_mutex_unlock(&m); int st=-1; u32 out_flags=0; int out_err=0;
-      if(use_vsock){
-        st=vsock_enc_out(h,eos_in,in.empty(),out_flags);
-      } else {
-        VMsg q; memset(&q,0,sizeof q); q.op=V_OUT; q.eos=eos_in; q.wait=in.empty(); st=v.ask(q)?q.status:-1; out_flags=q.flags; out_err=q.err; if(st==VS_PIC&&q.size>h->alloc)st=-1; if(st==VS_PIC){ memcpy(h->buf,v.m,q.size); h->filled=(u32)q.size; h->flags=0x10|(q.flags&1?fSYNC:0)|(q.flags&2?fCONFIG:0); } else if(st==VS_END){ h->filled=0; h->flags=fEOS; } h->off=0;
-      }
+      st=vsock_enc_in(b, (in_buf_type==2u)?(h->buf+h->off):nullptr, h->filled, micros(h->ts), h->flags);
+      if(st<0)LOG(6,"vsock encoder rejected picture: format %{public}d",b?b->format:(int)port[0].color);
+    } pthread_mutex_lock(&m); if(st==VS_BUSY){ if(times.empty()){ nap(); return true; } } else { in.get(); if(h->flags&fEOS)eos_in=true; if(h->filled&&!st)times.put(h->ts); nin++; h->filled=0; pthread_mutex_unlock(&m); done(0,h); if(st<0&&!broken){ broken=true; event(evError,NoRes,0); } pthread_mutex_lock(&m); return true; } }
+    if(!out.empty()&&!eos_out&&(!times.empty()||eos_in)){ Hdr*h=out.v[out.t%64]; pthread_mutex_unlock(&m); u32 out_flags=0;
+      int st=vsock_enc_out(h,eos_in,in.empty(),out_flags);
       pthread_mutex_lock(&m);
       if(st==VS_PIC||st==VS_END){ out.get(); h->ts=0; if(st==VS_PIC&&!(out_flags&2u)&&!times.empty())h->ts=times.get(); if(st==VS_END){ eos_out=true; LOG(4,"end of the film: %{public}u in, %{public}u out",(u32)nin,(u32)nout); } else if(!nout++)LOG(4,"first bytes of a film: %{public}u",h->filled); pthread_mutex_unlock(&m); done(1,h); pthread_mutex_lock(&m); return true; }
-      if(st<0){ LOG(6,"encoding failed: %{public}d",out_err); broken=true; pthread_mutex_unlock(&m); event(evError,NoRes,0); pthread_mutex_lock(&m); } else nap(); return true; }
+      if(st<0){ LOG(6,"encoding failed: %{public}d",st); broken=true; pthread_mutex_unlock(&m); event(evError,NoRes,0); pthread_mutex_lock(&m); } else nap(); return true; }
     return false; }
-  bool once=false; Vid v; Ans told(VMsg&q,int fd=-1){ if(!v.ask(q,fd))return {-1}; return {q.status,q.ready,q.inflight,(u32)q.w,(u32)q.h,0u,0u,q.err,q.pts}; }
+  bool once=false;
 
   Ans vsock_open() {
     int s = vsock_video_connect();
@@ -434,7 +418,6 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
     }
     if (rhdr.payload_len > sizeof(rep)) mvid_drain(s, rhdr.payload_len - sizeof(rep));
     vsock_fd = s;
-    use_vsock = true;
     host_scanout_encode = k->enc && ((rep.reserved & kMacmonyVideoOpenFlagScanoutEncode) != 0u);
     return {rep.status, rep.ready, rep.inflight, rep.width, rep.height, rep.pixel_format, rep.reserved, rep.err, rep.pts};
   }
@@ -659,26 +642,14 @@ struct Comp:Table { const Kind*k; u32 id; pthread_mutex_t m=PTHREAD_MUTEX_INITIA
   }
 
   Ans ask(int op,const void*data=nullptr,size_t n=0,u64 pts=0,u64 flags=0){
-    if(op==V_OPEN){
-      if(prefer_vsock_video()){
-        Ans a=vsock_open();
-        if(a.status>=0)return a;
-        if(getenv("MACMONY_VIDEO_TRANSPORT")&&!strcmp(getenv("MACMONY_VIDEO_TRANSPORT"),"vsock"))return a;
-      }
-      Ans a{}; a.status=v.open_(k->codec|(k->enc?2:0),k->enc?8<<20:2<<20)?0:-1; return a;
-    }
-    if(use_vsock){
-      if(op==V_IN)return vsock_in(data,n,pts,flags);
-      if(op==V_FLUSH)return vsock_simple(MVID_FLUSH);
-      if(op==V_CLOSE)return vsock_simple(MVID_CLOSE);
-      return {-1};
-    }
-    VMsg q; memset(&q,0,sizeof q); q.op=(u32)op; q.color=port[1].color; q.pts=(i64)pts; q.flags=(u32)flags; q.size=n; q.w=(int)port[0].w; q.h=(int)port[0].h;
-    if(n&&!v.data(data,n))return {-1}; Ans a=told(q); if(op==V_CLOSE)v.shut(); return a;
+    if(op==V_OPEN)return vsock_open();
+    if(op==V_IN)return vsock_in(data,n,pts,flags);
+    if(op==V_FLUSH)return vsock_simple(MVID_FLUSH);
+    if(op==V_CLOSE)return vsock_simple(MVID_CLOSE);
+    return {-1};
   }
   Ans picture(BufferHandle*b,bool eos,bool idle){
-    if(use_vsock)return vsock_out(b,eos,idle);
-    VMsg q; memset(&q,0,sizeof q); q.op=V_OUT; q.color=port[1].color; q.eos=eos; q.wait=idle; q.w=b->width; q.h=b->height; q.stride=b->stride; q.uv=(u64)b->stride*((b->height+1)&~1); q.size=(u64)b->size; return told(q,b->fd);
+    return vsock_out(b,eos,idle);
   }
   void event(u32 e,u32 a,u32 b){ if(cb.event)cb.event(this,app,e,a,b,nullptr); }
   void done(int p,Hdr*h){ if(p)cb.filled(this,app,h); else cb.emptied(this,app,h); }
@@ -754,7 +725,7 @@ static u32 c_set(Comp*c,u32 i,const void*v){ auto*u=(const u32*)v; if(!ours(c)||
   case 0x01000017: return OK;                                               // OMX_IndexParamStandardComponentRole
   case 0x02000001: { auto*d=(const PortDef*)v; if(d->port>1||d->size<sizeof(PortDef))return BadParam; PortDef&o=c->port[d->port]; if(d->bufsize&&d->port==0)o.bufsize=d->bufsize>64u<<20?64u<<20:d->bufsize; if(d->count>=1&&d->count<=32){ o.count=d->count; if(o.count<o.mincount)o.mincount=o.count; } o.rate=d->rate; if(d->w&&d->h&&d->w<=16384&&d->h<=16384){ c->set_size((int)d->port,d->w,d->h); if(!d->port)c->set_size(1,d->w,d->h); } LOG(4,"port %{public}u: %{public}ux%{public}u, %{public}u x %{public}u bytes, format %{public}u",d->port,o.w,o.h,o.count,o.bufsize,o.color); return OK; }
   case 0x6fa00002: LOG(4,"port %{public}u uses buffer type %{public}u",u[2],u[3]); return u[3]==(u[2]?4u:2u)?OK:BadParam;
-  case 0x6fa00004: { u32 f=u[3]?u[3]:u[4]; LOG(4,"port %{public}u: %{public}u %{public}u",u[2],u[3],u[4]); if(u[2]==1){ if((f!=12||PHONE)&&f!=24&&f!=25&&f!=35&&f!=36)return BadParam; c->port[1].color=f; if(c->port[1].w&&c->port[1].h)c->set_size(1,c->port[1].w,c->port[1].h); } return OK; }
+  case 0x6fa00004: { u32 f=u[3]?u[3]:u[4]; LOG(4,"port %{public}u: %{public}u %{public}u",u[2],u[3],u[4]); if(u[2]==1){ if(f!=24&&f!=25&&f!=35&&f!=36)return BadParam; c->port[1].color=f; if(c->port[1].w&&c->port[1].h)c->set_size(1,c->port[1].w,c->port[1].h); } return OK; }
   case 0x6fa00008: { u32 n=u[0]/4; if(n>8)n=8; if(n>=3)memcpy(c->color_aspects,u,n*4); return OK; }
   case 0x6fa00009: return OK;                                               // FrameRateAdaptiveMode / working freq
   case 0x6fa0000a: return OK;
@@ -823,5 +794,5 @@ EXPORT u32 OMX_SetupTunnel(void*,u32,void*,u32){ return NotImpl; } EXPORT u32 OM
 EXPORT u32 OMX_GetHandle(void**out,char*name,void*app,Calls*cb){ const Kind*k=nullptr; for(auto&x:kinds)if(!strcmp(name,x.name))k=&x; if(!k){ LOG(4,"no %{public}s",name); return BadName; } 
   auto*c=new Comp; memset((void*)(Table*)c,0,sizeof(Table)); c->k=k; c->size=sizeof(Table); c->ver=0x00000101; c->app=app; c->cb=*cb; c->version=c_version; c->Table::command=c_command; c->getp=c->getc=c_get; c->setp=c->setc=c_set; c->ext=c_ext; c->state=c_state; c->tunnel=c_none; c->use=c_buf; c->alloc=c_alloc; c->free_=c_free; c->empty=c_empty; c->fill=c_fill; c->calls=c_calls; c->deinit=c_deinit; c->egl=c_egl; c->role=c_role;
   pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca,CLOCK_MONOTONIC); pthread_cond_init(&c->cv,&ca); c->id=__atomic_fetch_add(&next_id,1,__ATOMIC_RELAXED); for(int p=0;p<2;p++){ PortDef&d=c->port[p]; memset((void*)&d,0,sizeof d); d.size=sizeof d; d.ver=c->ver; d.port=p; d.dir=p; d.count=p?8:6; d.mincount=p?4:2; d.enabled=1; d.domain=1; d.coding=(p!=0)==k->enc?k->coding:0; d.color=(p!=0)==k->enc?0:24; c->set_size(p,1920,1080); }
-  Ans a=c->ask(V_OPEN); if(a.status<0){ LOG(6,"the other side refused a decoder"); delete c; return NoRes; } if(pthread_create(&c->th,0,[](void*p)->void*{ ((Comp*)p)->work(); return nullptr; },c)){ delete c; return NoRes; } *out=(Table*)c; LOG(4,"%{public}s opened (%{public}s)",name,c->use_vsock?"vsock":"unix"); return OK; }
+  Ans a=c->ask(V_OPEN); if(a.status<0){ LOG(6,"the other side refused a decoder"); delete c; return NoRes; } if(pthread_create(&c->th,0,[](void*p)->void*{ ((Comp*)p)->work(); return nullptr; },c)){ delete c; return NoRes; } *out=(Table*)c; LOG(4,"%{public}s opened (vsock)",name); return OK; }
 EXPORT u32 OMX_FreeHandle(void*h){ auto*c=(Comp*)(Table*)h; if(!ours(c))return BadParam; pthread_mutex_lock(&c->m); c->stop=true; c->wake(); pthread_mutex_unlock(&c->m); pthread_join(c->th,0); free(c->recv_scratch); c->recv_scratch=nullptr; c->recv_scratch_cap=0; c->k=nullptr; delete c; return OK; }

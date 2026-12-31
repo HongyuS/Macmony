@@ -1,6 +1,6 @@
-// What the app writes about Android's Wi-Fi connection and scan results (Net.java), as seen from inside HarmonyOS. Empty: Android is not on Wi-Fi.
+// Host Wi-Fi connection and scan results written to /dev/msh/wifi and
+// /dev/msh/wifi_scan by macmony_sysd. Empty when the host is not on Wi-Fi.
 #pragma once
-#include "wifi.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+enum { WIFI_MAX_APS = 64 };
 extern "C" int HiLogPrint(int type,int level,unsigned domain,const char*tag,const char*fmt,...);
 #define LOG(...) HiLogPrint(3,4,0xD001566,"msh.wifi",__VA_ARGS__)
 struct Air{ char ssid[33]; uint8_t bssid[6]; int rssi,freq,speed,sec,std; bool on; };
@@ -56,38 +57,4 @@ static inline int air_scan(Air*out,int cap){
     if(!e)break; l=e+1;
   }
   return count;
-}
-static inline int wifi_cmd(u32 op,int sec,const char*ssid,const char*bssid,const char*psk,int timeout_ms,int abort_fd=-1){
-  int s=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0); if(s<0)return WIFI_RES_FAIL;
-  sockaddr_un u; memset(&u,0,sizeof u); u.sun_family=AF_UNIX; strcpy(u.sun_path,MSHDISP);
-  int cr; do cr=connect(s,(sockaddr*)&u,offsetof(sockaddr_un,sun_path)+strlen(MSHDISP)+1); while(cr<0&&errno==EINTR);
-  if(cr<0){ close(s); return WIFI_RES_FAIL; }
-  DMsg m; memset(&m,0,D_HEAD); m.type=D_WIFI;
-  if(send(s,&m,D_HEAD,MSG_NOSIGNAL)!=(ssize_t)D_HEAD){ close(s); return WIFI_RES_FAIL; }
-  WifiCmd q; memset(&q,0,sizeof q); q.op=op; q.sec=sec;
-  if(ssid)strncpy(q.ssid,ssid,32);
-  if(bssid)strncpy(q.bssid,bssid,17);
-  if(psk)strncpy(q.psk,psk,64);
-  if(send(s,&q,sizeof q,MSG_NOSIGNAL)!=(ssize_t)sizeof q){ close(s); return WIFI_RES_FAIL; }
-  timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
-  int64_t end_ms=(int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000+timeout_ms;
-  for(;;){
-    clock_gettime(CLOCK_MONOTONIC,&ts);
-    int64_t now_ms=(int64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
-    int left=(int)(end_ms-now_ms);
-    if(left<=0){ close(s); return WIFI_RES_FAIL; }
-    pollfd pf[2]; nfds_t nf=1;
-    pf[0]={s,POLLIN,0};
-    if(abort_fd>=0){ pf[1]={abort_fd,POLLIN,0}; nf=2; }
-    int pr=poll(pf,nf,left);
-    if(pr<0){ if(errno==EINTR)continue; close(s); return WIFI_RES_FAIL; }
-    if(pr==0){ close(s); return WIFI_RES_FAIL; }
-    if(nf==2&&(pf[1].revents&POLLIN)){ close(s); return WIFI_RES_FAIL; }
-    if(pf[0].revents&(POLLIN|POLLHUP|POLLERR)){
-      int res=WIFI_RES_FAIL;
-      ssize_t n=recv(s,&res,sizeof res,0);
-      close(s);
-      return n==(ssize_t)sizeof res?res:WIFI_RES_FAIL;
-    }
-  }
 }

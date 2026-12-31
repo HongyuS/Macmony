@@ -1,4 +1,4 @@
-// libwifi_hal_hw.z.so, the Wi-Fi chip as HarmonyOS' chip service sees it: one chip with "wlan0" that hears exactly one network, the one Android is connected to.
+// libwifi_hal_hw.z.so: virtual Wi-Fi chip exposing "wlan0" backed by host network state in /dev/msh/wifi.
 #include "air.h"
 extern "C" void*_Znwm(size_t); extern "C" void _ZdlPv(void*);
 template<class T>struct Vec{ T*b,*e,*c; void set(const T*p,size_t n){ if(b)_ZdlPv(b); b=e=c=0; if(!n)return; b=(T*)_Znwm(n*sizeof(T)); memcpy((void*)b,p,n*sizeof(T)); e=c=b+n; } }; // std::vector as HarmonyOS' libc++ lays it out
@@ -22,14 +22,14 @@ static int restart(void*,void*){ return OK; }
 static uint32_t caps(const char*){ return 0x3; }
 static int country(void*,const char*){ return OK; }
 static int coex(bool&b){ b=false; return OK; }
-static void*heard(void*kind){ int k=(int)(long)kind; if(k==34){ if(wifi_cmd(WIFI_OP_SCAN,0,"","","",7000)<0)usleep(120000); } else usleep(120000); pthread_mutex_lock(&mu); auto f=hear.scan; pthread_mutex_unlock(&mu); if(f)f(k); return 0; }
+static void*heard(void*kind){ int k=(int)(long)kind; usleep(120000); pthread_mutex_lock(&mu); auto f=hear.scan; pthread_mutex_unlock(&mu); if(f)f(k); return 0; }
 static bool has_air(){ Air a[1]; return air_scan(a,1)>0; }
 static int look(long kind){ pthread_t t; if(pthread_create(&t,0,heard,(void*)kind))return -1; pthread_detach(t); return OK; } static int scan(void*,const void*){ return look(34); } static int watch(void*,const void*){ return has_air()?look(77):OK; } // nl80211's numbers: new results of a scan, of the scan that goes on by itself while the screen is off
 static int fine(void*){ return OK; }
 /// A network's beacon: its name, its kind of lock and which Wi-Fi generation it speaks, in the form of the 802.11 standard.
 static size_t beacon(const Air&a,uint8_t*o){ uint8_t*w=o; auto el=[&](uint8_t id,const uint8_t*p,size_t n){ *w++=id; *w++=(uint8_t)n; memcpy(w,p,n); w+=n; }; auto zero=[&](uint8_t id,size_t n,int ext=-1){ uint8_t z[64]={}; if(ext>=0)z[0]=(uint8_t)ext; el(id,z,n); };
   el(0,(const uint8_t*)a.ssid,strlen(a.ssid)); static const uint8_t r[]={0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c}; el(1,r,8); if(a.freq<2500){ uint8_t c=(uint8_t)((a.freq-2407)/5); el(3,&c,1); }
-  int akm=a.sec==2?2:a.sec==4?8:a.sec==3||a.sec==5||a.sec==9?1:a.sec==6?18:0; // open, WEP, PSK, EAP, SAE, WPA3 enterprise, OWE as Android numbers them
+  int akm=a.sec==2?2:a.sec==4?8:a.sec==3||a.sec==5||a.sec==9?1:a.sec==6?18:0; // open, WEP, PSK, EAP, SAE, WPA3 enterprise, OWE security enum values
   if(akm){ uint8_t s[]={1,0, 0,0x0f,0xac,4, 1,0, 0,0x0f,0xac,4, 1,0, 0,0x0f,0xac,(uint8_t)akm, (uint8_t)(akm==8||akm==18||a.sec==5?0xc0:0),0}; el(48,s,sizeof s); }
   if(a.std>=4&&a.freq<5945){ zero(45,26); zero(61,22); } if(a.std>=5&&a.freq>5000&&a.freq<5945){ zero(191,12); zero(192,5); } if(a.std>=6){ zero(255,22,35); zero(255,7,36); } if(a.std>=7){ zero(255,16,108); zero(255,6,106); } return w-o; }
 static int results(void*,Vec<Result>&v){ Air aps[WIFI_MAX_APS]; int count=air_scan(aps,WIFI_MAX_APS); if(count<=0){ if(v.b)v.e=v.b; v.set(0,0); return OK; } Result rs[WIFI_MAX_APS]; timespec t; clock_gettime(CLOCK_BOOTTIME,&t); uint64_t tsf=(uint64_t)t.tv_sec*1000000+t.tv_nsec/1000;

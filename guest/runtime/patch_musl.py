@@ -125,7 +125,7 @@ def patch_musl(data: bytes, entry: int, ours: set[int]) -> tuple[bytes, bytes, i
             site = p_va + 4 * i
             st = end + a
 
-            # Clone(220) special-case matching Firmware.kt::library()
+            # Clone(220) special-case: strip CLONE_NEW* namespace flags on unprivileged clone
             if nr == 220 and i >= 5 and struct.unpack_from("<I", buf, p_off + 4 * (i - 5))[0] == 0xD3407C40:
                 emit(
                     0x52800000 | 16,

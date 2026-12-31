@@ -8,8 +8,8 @@
 //   - Close sends MCAM_STOP + MCAM_CLOSE and closes the socket (LED guaranteed OFF).
 // Only the published HarmonyOS camera HDI interface (drivers_interface/camera, Apache 2.0) is used.
 #include "link.h"
-#include "cam.h"
 #include "vsock_cam.h"
+struct CamInfo { int id,front,turn,flash,evmin,evmax,w,h; float evstep,zmin,zmax,focal; int nsize,size[24][2],nshot,shot[12][2]; };
 #include <linux/vm_sockets.h>
 #include <math.h>
 #include <pthread.h>

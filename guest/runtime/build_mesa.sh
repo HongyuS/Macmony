@@ -94,8 +94,7 @@ EOF
             -Dbuildtype=release \
             -Db_ndebug=true \
             -Dplatforms= \
-            -Dvulkan-drivers=freedreno \
-            -Dfreedreno-kmds=kgsl \
+            -Dvulkan-drivers= \
             -Dgallium-drivers=zink \
             -Dopengl=false \
             -Dgles1=enabled \
