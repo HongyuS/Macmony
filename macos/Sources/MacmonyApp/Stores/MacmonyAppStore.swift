@@ -1676,7 +1676,7 @@ public final class MacmonyAppStore {
                 ? "macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_virtio.so"
                 : "macmony.vk_icd=/vendor/lib64/passthrough/libvulkan_lvp.so"
             let sharedRoCmd = (profile.sharedFolderExists && profile.sharedFolderReadOnly) ? " macmony.shared_ro=1" : ""
-            let cmdline = "console=hvc0 rdinit=/init macmony.root=/dev/vda virtio_snd.pcm_buffer_ms=320 macmony.display_size=\(bootW)x\(bootH) macmony.dpi=\(bootDPI)\(sharedRoCmd) \(vkCmd)"
+            let cmdline = "console=hvc0 rdinit=/init macmony.root=/dev/vda macmony.auto_trim=1 virtio_snd.pcm_buffer_ms=320 macmony.display_size=\(bootW)x\(bootH) macmony.dpi=\(bootDPI)\(sharedRoCmd) \(vkCmd)"
 
             let sideloadDirURL: URL?
             if profile.enableSideload && !profile.sideloadDirPath.isEmpty {
@@ -1960,7 +1960,7 @@ public final class MacmonyAppStore {
         lastStatusMessage = L10n.tr("store.status.shuttingDown")
         attachedMetalView?.releaseAllPressedKeys()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            instance.stopGracefully(graceSeconds: 8.0)
+            instance.stopGracefully(graceSeconds: 10.0)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.runState == .stopping {
