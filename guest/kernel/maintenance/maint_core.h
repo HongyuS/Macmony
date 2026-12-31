@@ -289,4 +289,7 @@ bool run_upgrade_runtime(const std::filesystem::path& mnt_dir,
                          std::string& runtime_version_out,
                          std::string& err);
 
+bool run_rebuild_base(const std::filesystem::path& mnt_dir,
+                      std::string& err);
+
 }  // namespace macmony::maint

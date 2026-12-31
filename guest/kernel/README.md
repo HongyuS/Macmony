@@ -50,7 +50,7 @@ When `macmony.root=<block-dev>` (and/or `macmony.boot=<path>`) is specified on `
 - Brings up `lo` and `eth0` (DHCP via `udhcpc` configuring IPv4, default route, `/etc/resolv.conf`, and propagating DNS + network metadata to `/mnt/rootfs`).
 - Optionally mounts a Virtio-FS tag at `/mnt/host` when `macmony.virtiofs=<tag>` is passed, and automatically mounts the `sideload` Virtio-FS share at `/mnt/sideload` (overridable via `macmony.sideload_tag=<tag>`, disabled via `macmony.sideload=0`) and the `shared` Virtio-FS host folder at `/mnt/shared` (overridable via `macmony.shared_tag=<tag>`, forced read-only via `macmony.shared_ro=1`, disabled via `macmony.shared=0`, reporting `mode=ro|rw`) when attached.
 - Waits up to `macmony.rootwait=N` seconds (default `10`) for `macmony.root`, mounts it read-write (`ext4`, `noatime,commit=60,user_xattr` with default journaling barriers preserved) at `/mnt/rootfs`, and prepares `/sys/fs/cgroup/bg-throttle` (`cpu.weight=10`) for throttling background daemons.
-- Runs `/mnt/rootfs/macmony-boot.sh` (or custom `macmony.boot=<path>`) attached to `/dev/hvc0`, logs `MACMONY_BOOT_EXIT=<code>`, unmounts cleanly, logs `MACMONY_INIT_POWEROFF`, and calls `poweroff -f`.
+- Runs `/mnt/rootfs/macmony-boot.sh` (or custom `macmony.boot=<path>`) attached to `/dev/hvc0`, logs `MACMONY_BOOT_EXIT=<code>`, issues best-effort `/bin/fstrim -v /mnt/rootfs` on clean exit (`BOOT_RC=0`, controlled via `macmony.auto_trim=1|0`, default `1`) to punch unused APFS sparse holes, unmounts cleanly, logs `MACMONY_INIT_POWEROFF`, and calls `poweroff -f`.
 
 ## Recommended Kernel Command Lines
 
