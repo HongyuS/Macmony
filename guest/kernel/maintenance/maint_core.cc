@@ -2807,35 +2807,46 @@ bool amend_init_msh_cfg(const std::optional<std::string>& theirs_text,
                 }
             }
         }
-        JsonValue::Array updated;
-        if (const auto* ours_svcs = doc.find("services"); ours_svcs && ours_svcs->is_array()) {
-            for (auto s : ours_svcs->as_array()) {
-                if (s.is_object()) {
-                    const auto* name = s.find("name");
-                    const auto* path = s.find("path");
-                    if (name && name->is_string() && path && path->is_array() && !path->as_array().empty()) {
-                        const auto& p0 = path->as_array()[0];
-                        static constexpr std::string_view kSuffix = "/hdf_devhost";
-                        auto it = fw_by_name.find(name->as_string());
-                        if (it != fw_by_name.end() && p0.is_string() &&
-                            p0.as_string().size() >= kSuffix.size() &&
-                            p0.as_string().compare(p0.as_string().size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-                            if (const auto* fw_path = it->second.find("path")) {
-                                s.set("path", *fw_path);
+        if (!fw_by_name.empty()) {
+            JsonValue::Array updated;
+            if (const auto* ours_svcs = doc.find("services"); ours_svcs && ours_svcs->is_array()) {
+                for (auto s : ours_svcs->as_array()) {
+                    bool omit = false;
+                    if (s.is_object()) {
+                        const auto* name = s.find("name");
+                        const auto* path = s.find("path");
+                        if (path && path->is_array() && !path->as_array().empty()) {
+                            const auto& p0 = path->as_array()[0];
+                            static constexpr std::string_view kSuffix = "/hdf_devhost";
+                            bool is_devhost =
+                                p0.is_string() &&
+                                p0.as_string().size() >= kSuffix.size() &&
+                                p0.as_string().compare(p0.as_string().size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+                            if (is_devhost) {
+                                auto it = (name && name->is_string()) ? fw_by_name.find(name->as_string()) : fw_by_name.end();
+                                if (it == fw_by_name.end()) {
+                                    // Omit hdf_devhost services absent from this firmware so stale
+                                    // host IDs never collide with another firmware host.
+                                    omit = true;
+                                } else if (const auto* fw_path = it->second.find("path"); fw_path && fw_path->is_array()) {
+                                    s.set("path", *fw_path);
+                                }
                             }
                         }
                     }
+                    if (!omit) {
+                        updated.push_back(std::move(s));
+                    }
                 }
-                updated.push_back(std::move(s));
             }
-        }
-        for (const char* extra_host : {"usb_host", "codec_host"}) {
-            auto it = fw_by_name.find(extra_host);
-            if (it != fw_by_name.end() && !has_service(updated, extra_host)) {
-                updated.push_back(it->second);
+            for (const char* extra_host : {"usb_host", "codec_host"}) {
+                auto it = fw_by_name.find(extra_host);
+                if (it != fw_by_name.end() && !has_service(updated, extra_host)) {
+                    updated.push_back(it->second);
+                }
             }
+            doc.set("services", JsonValue(std::move(updated)));
         }
-        doc.set("services", JsonValue(std::move(updated)));
     }
 
     if (!doc.find("services") || !doc.find("services")->is_array()) {
@@ -3199,6 +3210,8 @@ bool stage_rootfs(const fs::path& mnt_dir,
              "sys_prod/etc/graphic/hgm_policy_config.xml",
              "system/etc/storage_daemon/disk_config",
              "system/etc/disk_manager/disk_config",
+             "system/etc/drm/drm_plugin_lazyloding.cfg",
+             "vendor/lib64/hw/vendorGnssAdapter.so",
          }) {
         if (!backup_orig(rel)) return false;
     }
@@ -3248,6 +3261,14 @@ bool stage_rootfs(const fs::path& mnt_dir,
         "{\"key\":\"recover_key\",\"action\":\"delete\"},"
         "{\"key\":\"recovery_key_cloud\",\"action\":\"delete\"}]\n";
     if (!write_file_text(root / "sys_prod" / "etc" / "oobe" / "oobe_page.json", kOobePage, 0644, err)) return false;
+
+    // Disable DRM lazy-load service lookup so browser copy-protection checks do not stall waiting for absent DRM drivers.
+    static constexpr std::string_view kDrmLazyLoadCfg =
+        "{\"plugin_services\":{\"lazy_load_service\":[]}}\n";
+    if (!write_file_text(root / "system" / "etc" / "drm" / "drm_plugin_lazyloding.cfg",
+                         kDrmLazyLoadCfg, 0644, err)) {
+        return false;
+    }
 
     if (fs::is_regular_file(root / "sys_prod" / "etc" / "xml" / "compose_package_content.xml", ec)) {
         if (!backup_orig("sys_prod/etc/xml/compose_package_content.xml")) return false;
@@ -3618,6 +3639,8 @@ bool stage_rootfs(const fs::path& mnt_dir,
                              root / "vendor" / "lib64", err)) {
         return false;
     }
+    // Remove legacy top-level vendorGnssAdapter.so from older staged images (now installed under hw/).
+    ::unlink((root / "vendor" / "lib64" / "vendorGnssAdapter.so").c_str());
 
     fs::path lum_src = payload_dir / "drivers" / "system" / "lib64" / "libluminance_ext.z.so";
     if (fs::is_regular_file(lum_src, ec)) {

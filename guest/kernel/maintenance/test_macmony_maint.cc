@@ -717,21 +717,63 @@ void test_xml_and_json_amenders() {
     CHECK(hgm_out.find("<Scene name=\"WINDOW_DRAG\" strategy=\"12\" priority=\"1\"/>") != std::string::npos);
     CHECK(hgm_out.find("<Scene name=\"HWVIDEOPLAYER_VIDEO_FULL_SCREEN\" strategy=\"13\" priority=\"1\"/>") != std::string::npos);
 
-    // 4. init.msh.cfg merge
-    std::string theirs = R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","42","-n","composer_host"]},{"name":"usb_host","path":["/vendor/bin/hdf_devhost","-i","99","-n","usb_host"]}]})";
-    std::string ours = R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]},{"name":"param:bootevent.boot.completed=true","cmds":["start msh_awake"]}],"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]}]})";
+    // 4. init.msh.cfg merge (including location_host sync and omission when absent)
+    std::string theirs = R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","42","-n","composer_host"]},{"name":"location_host","path":["/vendor/bin/hdf_devhost","-i","19","-n","location_host"]},{"name":"usb_host","path":["/vendor/bin/hdf_devhost","-i","99","-n","usb_host"]}]})";
+    std::string ours = R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]},{"name":"param:bootevent.boot.completed=true","cmds":["start msh_awake"]}],"services":[{"name":"msh_zone","path":["/vendor/bin/msh_zone","/dev/msh/zone"]},{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]},{"name":"location_host","path":["/vendor/bin/hdf_devhost","-i","18","-n","location_host"],"uid":"location_host","gid":["location_host","system","gps"],"secon":"u:r:location_host:s0"}]})";
     std::string init_out;
     CHECK(amend_init_msh_cfg(theirs, ours, {{"MACMONY_VK_ICD", "auto"}, {"MACMONY_DISP_TRANSPORT", "vsock"}}, init_out, err));
     CHECK(parse_json(init_out, doc, err));
     const auto& svcs = doc.find("services")->as_array();
     std::map<std::string, const JsonValue*> by_name;
     for (const auto& s : svcs) by_name[s.find("name")->as_string()] = &s;
+    CHECK(by_name.count("msh_zone") == 1);
     CHECK(by_name["composer_host"]->find("path")->as_array()[2].as_string() == "42");
+    CHECK(by_name.count("location_host") == 1);
+    CHECK(by_name["location_host"]->find("path")->as_array()[2].as_string() == "19");
     CHECK(by_name.count("usb_host") == 1);
     CHECK(by_name.count("codec_host") == 1);
     CHECK(by_name.count("macmony_clipd") == 1);
     CHECK(by_name.count("macmony_pointerd") == 1);
     CHECK(by_name.count("macmony_sysd") == 1);
+
+    // 4b. When firmware hdf_devhost.cfg omits location_host, it must be omitted cleanly.
+    std::string theirs_no_loc = R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","42","-n","composer_host"]}]})";
+    std::string init_no_loc;
+    CHECK(amend_init_msh_cfg(theirs_no_loc, ours, {}, init_no_loc, err));
+    JsonValue doc_no_loc;
+    CHECK(parse_json(init_no_loc, doc_no_loc, err));
+    std::map<std::string, const JsonValue*> by_name_no_loc;
+    for (const auto& s : doc_no_loc.find("services")->as_array()) by_name_no_loc[s.find("name")->as_string()] = &s;
+    CHECK(by_name_no_loc.count("msh_zone") == 1);
+    CHECK(by_name_no_loc["composer_host"]->find("path")->as_array()[2].as_string() == "42");
+    CHECK(by_name_no_loc.count("location_host") == 0);
+
+    // Cross-check C++ vs patch_musl.py byte-for-byte on real overlay/vendor_etc/init.msh.cfg
+    // both with and without location_host in firmware hdf_devhost.cfg.
+    const char* py_script_init = std::getenv("TEST_PATCH_MUSL_PY");
+    const char* real_init_cfg_path = std::getenv("TEST_REAL_INIT_CFG");
+    if (py_script_init && *py_script_init && real_init_cfg_path && *real_init_cfg_path &&
+        fs::is_regular_file(real_init_cfg_path)) {
+        TempDirGuard init_tmp("maint-init-parity");
+        std::string real_ours = read_text(real_init_cfg_path);
+        for (const auto& [tag, fw_json] : std::vector<std::pair<std::string, std::string>>{
+                 {"with_loc", theirs},
+                 {"without_loc", theirs_no_loc},
+             }) {
+            fs::path fw_file = init_tmp.path / (tag + "_fw.cfg");
+            fs::path py_out = init_tmp.path / (tag + "_py.cfg");
+            write_text(fw_file, fw_json);
+            std::string cpp_out;
+            CHECK(amend_init_msh_cfg(fw_json, real_ours, {{"MACMONY_VK_ICD", "auto"}}, cpp_out, err));
+            std::string cmd = "python3 '" + std::string(py_script_init) + "' amend-init-cfg"
+                              " --theirs '" + fw_file.string() + "'"
+                              " --ours '" + std::string(real_init_cfg_path) + "'"
+                              " --output '" + py_out.string() + "'"
+                              " --export MACMONY_VK_ICD=auto";
+            CHECK(std::system(cmd.c_str()) == 0);
+            CHECK(read_text(py_out) == cpp_out);
+        }
+    }
 
     // 5. compose_package_content / display_manager_config / disk_config
     CHECK(amend_compose_package_content("<a>yes</a><b>yes</b>") == "<a>no</a><b>no</b>");
@@ -832,8 +874,13 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     write_text(root / "vendor/etc/audio/audio_policy_config.xml",
                "<adapter name=\"primary\" supportPipes=\"p,f\"><pipe name=\"p\"></pipe><pipe name=\"f\">FLAG_FAST</pipe></adapter>");
     write_text(root / "chip_prod/etc/init/hdf_devhost.cfg",
-               R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","99","-n","composer_host"]}]})");
+               R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","99","-n","composer_host"]},{"name":"location_host","path":["/vendor/bin/hdf_devhost","-i","19","-n","location_host"]}]})");
     write_text(root / "system/etc/storage_daemon/disk_config", "sysPattern /a label disk flag 0\n");
+    write_text(root / "system/etc/drm/drm_plugin_lazyloding.cfg",
+               R"({"plugin_services":{"lazy_load_service":["com.wiseplay.drm:wiseplay_service"]}})" "\n");
+    write_text(root / "vendor/lib64/hw/vendorGnssAdapter.so", "PRISTINE_GNSS");
+    // Simulate stale legacy top-level GNSS adapter from an older staged image.
+    write_text(root / "vendor/lib64/vendorGnssAdapter.so", "STALE_LEGACY_GNSS");
     fs::create_directories(root / "cust/hw/cn");
 
     // Minimal payload directory
@@ -845,7 +892,7 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     write_text(payload / "runtime/calls.h", "#define CALLS(X) X(56)\n");
     write_text(payload / "overlay/vendor_etc/fstab.msh", "/dev/msh/misc /misc none none nofail\n");
     write_text(payload / "overlay/vendor_etc/init.msh.cfg",
-               R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]},{"name":"param:bootevent.boot.completed=true","cmds":["start msh_awake"]}],"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]}]})");
+               R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]},{"name":"param:bootevent.boot.completed=true","cmds":["start msh_awake"]}],"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]},{"name":"location_host","path":["/vendor/bin/hdf_devhost","-i","18","-n","location_host"],"uid":"location_host","gid":["location_host","system","gps"],"secon":"u:r:location_host:s0"}]})");
     write_text(payload / "overlay/masked", "/system/etc/init/teecd.cfg\n/system/lib64/remove_me.so\n");
     write_text(payload / "overlay/empty.cfg", "{\"jobs\":[],\"services\":[]}\n");
     write_text(payload / "overlay/multimodalinput/ptr.json", "{}\n");
@@ -853,6 +900,7 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
         write_text(payload / "drivers/bin" / b, "BIN");
     }
     write_text(payload / "drivers/vendor/lib64/passthrough/vulkan.msh.so", "VK");
+    write_text(payload / "drivers/vendor/lib64/hw/vendorGnssAdapter.so", "STAGED_GNSS_V1");
     write_text(payload / "chip/out/libpin_auth_interface_service_3.0.z.so", "PIN");
     write_text(payload / "chip/out/libuser_auth_interface_service_4.1.z.so", "UA");
     write_text(payload / "chip/out/libhuks_ca_hdi.z.so", "HUKS");
@@ -872,6 +920,28 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     CHECK(fs::is_directory(root / "vendor/etc/init.hw"));
     CHECK(fs::is_symlink(root / "vendor/lib64/chipsetsdk/libEGL_impl.so"));
     CHECK(read_text(root / "sys_prod/etc/window/resources/display_manager_config.xml") == "<Configs><dpi>0</dpi></Configs>");
+    // Verify DRM lazy-load config backup & empty override (0644)
+    CHECK(read_text(mnt / "original/system/etc/drm/drm_plugin_lazyloding.cfg").find("wiseplay_service") != std::string::npos);
+    CHECK(read_text(root / "system/etc/drm/drm_plugin_lazyloding.cfg") ==
+          "{\"plugin_services\":{\"lazy_load_service\":[]}}\n");
+    struct stat drm_st {};
+    CHECK(::stat((root / "system/etc/drm/drm_plugin_lazyloding.cfg").c_str(), &drm_st) == 0);
+    CHECK((drm_st.st_mode & 0777) == 0644);
+    // Verify vendorGnssAdapter.so backup, hw/ install, and stale top-level cleanup
+    CHECK(read_text(mnt / "original/vendor/lib64/hw/vendorGnssAdapter.so") == "PRISTINE_GNSS");
+    CHECK(read_text(root / "vendor/lib64/hw/vendorGnssAdapter.so") == "STAGED_GNSS_V1");
+    CHECK(!fs::exists(root / "vendor/lib64/vendorGnssAdapter.so"));
+    // Verify location_host synced to firmware ID 19
+    JsonValue staged_init;
+    CHECK(parse_json(read_text(root / "vendor/etc/init.msh.cfg"), staged_init, err));
+    bool saw_loc_19 = false;
+    for (const auto& s : staged_init.find("services")->as_array()) {
+        if (s.find("name")->as_string() == "location_host" &&
+            s.find("path")->as_array()[2].as_string() == "19") {
+            saw_loc_19 = true;
+        }
+    }
+    CHECK(saw_loc_19);
     struct stat ev4 {};
     CHECK(::stat((root / "dev/input/event4").c_str(), &ev4) == 0);
     CHECK(S_ISFIFO(ev4.st_mode));
@@ -883,9 +953,11 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     struct stat data_before {};
     CHECK(::stat((root / "data").c_str(), &data_before) == 0);
 
-    // 2. Upgrade in place with updated payload
+    // 2. Upgrade in place with updated payload (also verify stale legacy GNSS cleanup during upgrade)
+    write_text(root / "vendor/lib64/vendorGnssAdapter.so", "STALE_AGAIN");
     write_text(payload / "msh", "MSH_V2");
     write_text(payload / "macmony-boot.sh", "#!/bin/sh\necho v2\n");
+    write_text(payload / "drivers/vendor/lib64/hw/vendorGnssAdapter.so", "STAGED_GNSS_V2");
     StageOptions up_opts;
     up_opts.runtime_version = "aaaabbbbccccdddd";
     up_opts.upgrade_in_place = true;
@@ -899,6 +971,9 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     CHECK(read_text(root / "dev/msh/zone") == "Asia/Shanghai\n");
     CHECK(read_text(mnt / "msh") == "MSH_V2");
     CHECK(read_text(mnt / ".macmony-runtime-version") == "aaaabbbbccccdddd\n");
+    CHECK(read_text(mnt / "original/vendor/lib64/hw/vendorGnssAdapter.so") == "PRISTINE_GNSS");
+    CHECK(read_text(root / "vendor/lib64/hw/vendorGnssAdapter.so") == "STAGED_GNSS_V2");
+    CHECK(!fs::exists(root / "vendor/lib64/vendorGnssAdapter.so"));
 }
 
 void test_zstd_payload_extract_and_sha_check() {
