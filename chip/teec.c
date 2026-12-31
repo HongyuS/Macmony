@@ -1,5 +1,6 @@
-// libteec.so: the door to the security chip's programs. There is no such chip here, so every program gets the answer it got before ("nobody there"), except one:
-// HarmonyOS' developer mode (dsmm_service, Settings > Developer options). It asks the chip to remember the switch; the machine's own store does it (phone: the file the system reads at its start, Mac: the terminal msh.clock).
+// libteec.so: minimal TEE client shim. Most services receive NOBODY (no hardware TEE),
+// except HarmonyOS developer mode (dsmm_service, Settings > Developer options), which persists
+// the toggle to the VM's msh.clock console or /proc/dsmm/developer.
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>

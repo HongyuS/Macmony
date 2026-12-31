@@ -1,4 +1,4 @@
-// Takes the files out of an image of a file system, as HarmonyOS' firmware has them: EROFS (lz4, blocks of 4 KB) and ext4 (extents). For Droidmony (Firmware.kt); with a main() for the computer.
+// Extracts files from HarmonyOS firmware filesystem images: EROFS (lz4, 4 KB blocks) and ext4 (extents), with a standalone CLI main() for Macmony firmware provisioning.
 // Every number comes out of a file the user brought: each is checked against the size of the image before it is used, and names can not lead out of the target folder.
 #include <errno.h>
 #include <fcntl.h>
@@ -17,9 +17,9 @@ struct Image{ int fd; u64 n; bool ext; u32 bs; u64 meta; u32 per,isz,dsz,first; 
 struct Job{ Image im; const char*skip; bool (*tell)(void*,u64 bytes,const char*name); void*arg; char err[200]; u64 bytes; u64 files; int rootlen;
   struct Seen{ u64 nid; char*path; }*seen; int nseen,cseen; };
 #define BAD(...) do{ if(!j.err[0])snprintf(j.err,sizeof j.err,__VA_ARGS__); return false; }while(0)
-// An image lies in the container as a file, and some are many gigabytes: held whole (mapped), its pages counted
-// against the app, and on a phone that has just enough memory Android ended it while it unpacked one. Only two small
-// windows are read at a time, with pread; a walk of the tree alternates between its tables and its files, so there are two.
+// Firmware partition images can be multiple gigabytes: mapping an entire image into memory would inflate
+// resident memory inside the maintenance microVM. Only two small 64 KiB windows are cached via pread—one
+// for metadata tables and one for file payloads as tree traversal alternates between them.
 static const u32 WINSZ=1u<<16;
 /** `len` bytes of the image at `at`, in one of the windows; null when they cannot be read. */
 static const u8* ip(Image&i,u64 at,u32 len){ if(at>i.n||i.n-at<len||len>WINSZ){ errno=EIO; return nullptr; }
@@ -110,13 +110,4 @@ static void unpack(int fd,const char*from,const char*as,const char*out,const cha
 #endif
   free(i.win[0]); free(i.win[1]); strcpy(err,j.err); *bytes=j.bytes; for(int k=0;k<j.nseen;k++)free(j.seen[k].path); free(j.seen); delete jp; }
 
-#ifdef MAIN
 int main(int c,char**v){ char skip[2000]={},err[200]={}; int n=0; for(int k=5;k<c;k++)n+=snprintf(skip+n,sizeof skip-n-1,"%s",v[k])+1; int fd=open(v[1],O_RDONLY); u64 b=0; unpack(fd,v[2],v[3],v[4],skip,[](void*,u64,const char*){ return true; },nullptr,err,&b); printf("%llu bytes %s\n",(unsigned long long)b,err); return err[0]!=0; }
-#else
-#include <jni.h>
-void*operator new(size_t n){ void*p=malloc(n); if(!p)abort(); return p; } void operator delete(void*p) noexcept { free(p); } void operator delete(void*p,size_t) noexcept { free(p); } // without the C++ library
-struct Ear{ JNIEnv*e; jobject o; jmethodID m; u64 last; };
-extern "C" __attribute__((visibility("default"))) jstring Java_moe_n4tsu_ash_Image_unpack(JNIEnv*e,jclass,jint fd,jstring from,jstring as,jstring out,jstring skip,jobject ear){ char p[4][400]={}; jstring s[4]={from,as,out,skip}; char err[200]={}; for(int k=0;k<4;k++){ if(e->GetStringUTFLength(s[k])>390)return e->NewStringUTF("too long"); e->GetStringUTFRegion(s[k],0,e->GetStringLength(s[k]),p[k]); } for(char*q=p[3];*q;q++)if(*q=='\n')*q=0; // one path a line
-  Ear a{e,ear,e->GetMethodID(e->GetObjectClass(ear),"at","(JLjava/lang/String;)Z"),0}; u64 b=0;
-  unpack(fd,p[0],p[1],p[2],p[3],[](void*x,u64 bytes,const char*name){ Ear&a=*(Ear*)x; if(bytes-a.last<8<<20)return true; a.last=bytes; jstring n=a.e->NewStringUTF(name); bool r=a.e->CallBooleanMethod(a.o,a.m,(jlong)bytes,n); a.e->DeleteLocalRef(n); return r&&!a.e->ExceptionCheck(); },&a,err,&b); if(e->ExceptionCheck())return nullptr; return e->NewStringUTF(err); }
-#endif
