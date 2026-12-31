@@ -102,6 +102,69 @@ class PatchMuslTests(unittest.TestCase):
         self.assertIn("export MACMONY_VK_ICD /vendor/lib64/passthrough/libvulkan_lvp.so", out["jobs"][0]["cmds"])
         self.assertIn("export MACMONY_DISP_TRANSPORT vsock", out["jobs"][0]["cmds"])
 
+    def test_amend_init_msh_cfg_syncs_location_host_from_firmware(self) -> None:
+        theirs = json.dumps({
+            "services": [
+                {"name": "composer_host", "path": ["/vendor/bin/hdf_devhost", "-i", "9", "-n", "composer_host"]},
+                {"name": "location_host", "path": ["/vendor/bin/hdf_devhost", "-i", "19", "-n", "location_host"]},
+                {"name": "dcamera_host", "path": ["/vendor/bin/hdf_devhost", "-i", "22", "-n", "dcamera_host"]},
+            ]
+        })
+        ours = json.dumps({
+            "jobs": [{"name": "pre-init", "cmds": ["export PATH /bin"]}],
+            "services": [
+                {"name": "msh_zone", "path": ["/vendor/bin/msh_zone", "/dev/msh/zone"]},
+                {"name": "composer_host", "path": ["/vendor/bin/hdf_devhost", "-i", "8", "-n", "composer_host"]},
+                {"name": "dcamera_host", "path": ["/vendor/bin/hdf_devhost", "-i", "19", "-n", "dcamera_host"]},
+                {
+                    "name": "location_host",
+                    "path": ["/vendor/bin/hdf_devhost", "-i", "18", "-n", "location_host"],
+                    "uid": "location_host",
+                    "gid": ["location_host", "system", "gps"],
+                    "secon": "u:r:location_host:s0",
+                },
+            ],
+        })
+        out = json.loads(pm.amend_init_msh_cfg(theirs, ours))
+        by_name = {s["name"]: s for s in out["services"]}
+        self.assertIn("msh_zone", by_name)
+        self.assertEqual(by_name["composer_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "9", "-n", "composer_host"])
+        self.assertEqual(by_name["location_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "19", "-n", "location_host"])
+        self.assertEqual(by_name["location_host"]["gid"], ["location_host", "system", "gps"])
+        self.assertEqual(by_name["dcamera_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "22", "-n", "dcamera_host"])
+
+    def test_amend_init_msh_cfg_omits_location_host_when_absent_in_firmware(self) -> None:
+        theirs = json.dumps({
+            "services": [
+                {"name": "composer_host", "path": ["/vendor/bin/hdf_devhost", "-i", "9", "-n", "composer_host"]},
+            ]
+        })
+        ours = json.dumps({
+            "jobs": [{"name": "pre-init", "cmds": ["export PATH /bin"]}],
+            "services": [
+                {"name": "msh_zone", "path": ["/vendor/bin/msh_zone", "/dev/msh/zone"]},
+                {"name": "composer_host", "path": ["/vendor/bin/hdf_devhost", "-i", "8", "-n", "composer_host"]},
+                {
+                    "name": "location_host",
+                    "path": ["/vendor/bin/hdf_devhost", "-i", "18", "-n", "location_host"],
+                    "uid": "location_host",
+                    "gid": ["location_host", "system", "gps"],
+                    "secon": "u:r:location_host:s0",
+                },
+            ],
+        })
+        out = json.loads(pm.amend_init_msh_cfg(theirs, ours))
+        by_name = {s["name"]: s for s in out["services"]}
+        self.assertIn("msh_zone", by_name)
+        self.assertEqual(by_name["composer_host"]["path"][2], "9")
+        self.assertNotIn("location_host", by_name)
+
+        # Without firmware hdf_devhost.cfg, base location_host entry is preserved.
+        out_no_fw = json.loads(pm.amend_init_msh_cfg(None, ours))
+        by_name_no_fw = {s["name"]: s for s in out_no_fw["services"]}
+        self.assertIn("location_host", by_name_no_fw)
+        self.assertEqual(by_name_no_fw["location_host"]["path"][2], "18")
+
     def test_amend_resource_schedule_strips_bare_devhost(self) -> None:
         raw = json.dumps({
             "services": [

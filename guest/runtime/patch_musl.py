@@ -211,20 +211,35 @@ def amend_init_msh_cfg(
         fw_by_name = {
             s["name"]: s
             for s in fw_doc.get("services", [])
-            if isinstance(s, dict) and "name" in s
+            if isinstance(s, dict) and isinstance(s.get("name"), str)
         }
-        updated = []
-        for s in doc.get("services", []):
-            path = s.get("path")
-            fw = fw_by_name.get(s.get("name"))
-            if fw and isinstance(path, list) and path and str(path[0]).endswith("/hdf_devhost"):
-                s = dict(s)
-                s["path"] = fw["path"]
-            updated.append(s)
-        for extra_host in ("usb_host", "codec_host"):
-            if extra_host in fw_by_name and not any(s.get("name") == extra_host for s in updated):
-                updated.append(fw_by_name[extra_host])
-        doc["services"] = updated
+        if fw_by_name:
+            updated = []
+            for s in doc.get("services", []):
+                path = s.get("path") if isinstance(s, dict) else None
+                is_devhost = (
+                    isinstance(path, list)
+                    and len(path) > 0
+                    and isinstance(path[0], str)
+                    and path[0].endswith("/hdf_devhost")
+                )
+                if is_devhost:
+                    name = s.get("name")
+                    fw = fw_by_name.get(name) if isinstance(name, str) else None
+                    if not fw:
+                        # Omit hdf_devhost services absent from this firmware so stale
+                        # host IDs never collide with another firmware host.
+                        continue
+                    s = dict(s)
+                    if isinstance(fw.get("path"), list):
+                        s["path"] = fw["path"]
+                updated.append(s)
+            for extra_host in ("usb_host", "codec_host"):
+                if extra_host in fw_by_name and not any(
+                    isinstance(s, dict) and s.get("name") == extra_host for s in updated
+                ):
+                    updated.append(fw_by_name[extra_host])
+            doc["services"] = updated
     if not any(isinstance(s, dict) and s.get("name") == "codec_host" for s in doc.get("services", [])):
         doc.setdefault("services", []).append(
             {

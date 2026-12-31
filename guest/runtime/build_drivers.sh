@@ -15,7 +15,7 @@ O="$OUT/drivers/vendor/lib64"
 SYS="$OUT/drivers/system/lib64"
 B="$OUT/drivers/bin"
 T="$OUT/obj/drivers"
-mkdir -p "$O/passthrough/indirect" "$SYS" "$B" "$T"
+mkdir -p "$O/passthrough/indirect" "$O/hw" "$SYS" "$B" "$T"
 
 H="-target aarch64-linux-musl -nostdinc -isystem $S/cl -isystem $S/include"
 X="-target aarch64-linux-musl -nostdinc -nostdinc++ -isystem $S/cl -isystem $S/include"
@@ -88,7 +88,7 @@ $L -soname libdistributed_camera_host_config.z.so --no-undefined "$T/camera.o" \
 
 $F -c "$REPO/drivers/gnss/vendor_gnss.cc" -o "$T/vendor_gnss.o"
 $L -soname vendorGnssAdapter.so --no-undefined "$T/vendor_gnss.o" \
-    "$T/libhilog.so" "$S/lib/libc.so" -o "$O/vendorGnssAdapter.so"
+    "$T/libhilog.so" "$S/lib/libc.so" -o "$O/hw/vendorGnssAdapter.so"
 
 printf '.text\n.globl _start\n_start: mov x29,#0\nmov x30,#0\nldr x1,[sp]\nadd x2,sp,#8\nadrp x0,main\nadd x0,x0,:lo12:main\nmov x3,#0\nmov x4,#0\nmov x5,#0\nbl __libc_start_main\n' > "$T/start.s"
 clang -target aarch64-linux-musl -c "$T/start.s" -o "$T/start.o"
