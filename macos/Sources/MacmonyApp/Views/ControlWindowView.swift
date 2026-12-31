@@ -68,7 +68,17 @@ struct ControlWindowView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarSpacer(.flexible)
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if store.profile.isReadyToBoot {
+                    Button {
+                        openWindow(id: "app-center")
+                    } label: {
+                        Label(L10n.tr("control.toolbar.appCenter"), systemImage: "square.grid.2x2")
+                    }
+                    .badge(store.appCenterToolbarBadgeCount)
+                    .help(L10n.tr("control.toolbar.appCenter.help"))
+                }
+
                 SettingsLink {
                     Label(L10n.tr("control.toolbar.settings"), systemImage: "gearshape")
                 }
@@ -135,7 +145,7 @@ struct ControlWindowView: View {
             }
             .padding(.top, 12)
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 10)
 
             if let busyMsg = activeMaintenanceMessage {
                 HStack(spacing: 8) {
@@ -147,8 +157,30 @@ struct ControlWindowView: View {
                 }
                 .padding(.bottom, 34)
             } else {
+                let showQueuedCaption = store.runState == .stopped
+                    && !store.isUpgradingRuntime
+                    && store.profile.isReadyToBoot
+                    && store.preloadQueuedCount > 0
+
+                if showQueuedCaption {
+                    Button {
+                        openWindow(id: "app-center")
+                    } label: {
+                        Label(
+                            L10n.fmt("control.preload.queuedSummary", store.preloadQueuedCount),
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 8)
+                }
+
                 actionControls
-                    .padding(.bottom, 30)
+                    .padding(.bottom, showQueuedCaption ? 22 : 30)
             }
         }
         .padding(.horizontal, 26)

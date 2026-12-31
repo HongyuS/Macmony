@@ -147,15 +147,14 @@ struct DisplayWindowView: View {
             ToolbarSpacer(.fixed)
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if store.profile.enableSideload {
-                    Button {
-                        store.chooseHAPPackageToSideload()
-                    } label: {
-                        Label(L10n.tr("display.toolbar.installApp"), systemImage: "shippingbox")
-                    }
-                    .help(L10n.tr("display.toolbar.installApp.help"))
-                    .disabled(store.runState != .running || !store.hasRenderedFirstFrame)
+                Button {
+                    openWindow(id: "app-center")
+                } label: {
+                    Label(L10n.tr("display.toolbar.appCenter"), systemImage: "square.grid.2x2")
                 }
+                .badge(store.appCenterToolbarBadgeCount)
+                .help(L10n.tr("display.toolbar.appCenter.help"))
+                .disabled(!store.profile.isReadyToBoot)
 
                 Button {
                     showingStatusPopover.toggle()

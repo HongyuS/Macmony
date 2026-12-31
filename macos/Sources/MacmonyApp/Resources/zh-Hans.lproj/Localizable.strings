@@ -4,6 +4,7 @@
 "window.control.title" = "Macmony";
 "window.display.title" = "MateBook Pro";
 "window.setup.title" = "配置 Macmony";
+"window.appCenter.title" = "应用中心";
 
 /* Common Actions */
 "common.cancel" = "取消";
@@ -19,7 +20,8 @@
 "menu.vm.pause" = "暂停";
 "menu.vm.resume" = "继续";
 "menu.vm.stop" = "停止";
-"menu.vm.installApp" = "安装应用…";
+"menu.vm.appCenter" = "应用中心…";
+"menu.vm.installApp" = "安装本地安装包…";
 "menu.vm.openSharedFolder" = "打开共享文件夹";
 "menu.help.exportDiagnostics" = "导出诊断报告…";
 "menu.help.showBootLog" = "在访达中显示启动日志";
@@ -67,8 +69,11 @@
 "control.action.stop" = "停止";
 "control.action.start" = "启动";
 "control.action.setup" = "开始配置…";
+"control.toolbar.appCenter" = "应用中心";
+"control.toolbar.appCenter.help" = "打开应用中心 (⌘⇧A)";
 "control.toolbar.settings" = "设置";
 "control.toolbar.settings.help" = "打开设置 (⌘,)";
+"control.preload.queuedSummary" = "%d 款应用将在下次启动后自动安装";
 
 /* Setup Window (2-Stage) */
 "setup.welcome.title" = "欢迎使用 Macmony";
@@ -96,6 +101,7 @@
 "setup.action.startInstall" = "开始安装";
 "setup.action.back" = "返回";
 "setup.action.startHarmonyOS" = "启动 MateBook Pro";
+"setup.action.browseApps" = "浏览预装应用…";
 "setup.action.finishLater" = "稍后启动";
 "setup.progress.downloading" = "正在下载官方固件…";
 "setup.progress.verifying" = "正在校验固件包…";
@@ -117,8 +123,8 @@
 "display.toolbar.pause" = "暂停";
 "display.toolbar.resume" = "继续";
 "display.toolbar.stop" = "停止";
-"display.toolbar.installApp" = "安装应用";
-"display.toolbar.installApp.help" = "安装 .hap、.hsp 或 .app 安装包";
+"display.toolbar.appCenter" = "应用中心";
+"display.toolbar.appCenter.help" = "打开应用中心 (⌘⇧A)";
 "display.toolbar.status" = "状态";
 "display.toolbar.status.help" = "实时状态与性能概览";
 "display.toolbar.settings" = "设置";
@@ -260,6 +266,9 @@
 "settings.devices.clipboard.caption" = "在 Mac 与 MateBook Pro 间双向同步文字、图片与输入法";
 "settings.devices.sideload" = "应用安装";
 "settings.devices.sideload.caption" = "支持拖放或双击安装官方 .hap、.hsp 与 .app 应用包";
+"settings.devices.appCenter.title" = "应用中心";
+"settings.devices.appCenter.subtitle" = "浏览并按需安装华为官方原版鸿蒙 PC 应用";
+"settings.devices.appCenter.open" = "打开应用中心…";
 "settings.devices.section.usb" = "USB 外设";
 "settings.devices.usb.autoAttach" = "自动连接分配的 USB 外设";
 "settings.devices.usb.connectedBadge" = "已连接";
@@ -447,3 +456,162 @@
 "sideload.staged.title" = "已暂存 %@";
 "sideload.staged.detail" = "请启动 MateBook Pro 以完成安装。";
 "sideload.stagingFailed.title" = "安装包暂存失败";
+
+/* App Center */
+"appCenter.sidebar.explore" = "探索";
+"appCenter.sidebar.library" = "管理";
+"appCenter.sidebar.localArchiveChip" = "%@ · %d 款本地";
+"appCenter.sidebar.detachLocalArchive.help" = "移除本地预装包关联";
+"appCenter.section.featured" = "精选";
+"appCenter.section.pcNative" = "PC 原生";
+"appCenter.section.universal" = "通用应用";
+"appCenter.section.installed" = "已安装与更新";
+"appCenter.section.pcNative.subtitle" = "来自华为 MateBook Pro 的原生桌面端鸿蒙应用。";
+"appCenter.section.universal.subtitle" = "声明支持 2in1 桌面形态的华为官方跨端通用鸿蒙应用。";
+"appCenter.status.desktopReady" = "桌面已就绪";
+"appCenter.status.inOOBE" = "正在引导设置";
+"appCenter.status.starting" = "正在启动…";
+"appCenter.status.stopped" = "已停止";
+"appCenter.status.paused" = "已暂停";
+
+"appCenter.search.prompt" = "搜索应用名称或包名";
+"appCenter.search.resultsTitle" = "搜索结果（%d）";
+"appCenter.search.empty" = "未找到匹配的鸿蒙应用。";
+"appCenter.search.emptyDetail" = "请尝试输入中文名称、英文别名或应用包名（Bundle ID）。";
+"appCenter.catalog.empty" = "暂无兼容的鸿蒙应用。";
+"appCenter.sort.label" = "排序";
+"appCenter.sort.recommended" = "推荐";
+"appCenter.sort.sizeAscending" = "大小：从小到大";
+"appCenter.sort.sizeDescending" = "大小：从大到小";
+"appCenter.sort.name" = "名称";
+"appCenter.batch.selectMultiple" = "批量选择";
+"appCenter.batch.done" = "完成";
+"appCenter.batch.selectAll" = "全选";
+"appCenter.batch.clearSelection" = "取消全选";
+"appCenter.batch.selectedCount" = "已选 %d 款";
+
+"appCenter.toolbar.refresh" = "刷新";
+"appCenter.toolbar.refresh.help" = "刷新应用目录与已安装状态";
+"appCenter.toolbar.queue" = "下载队列";
+"appCenter.toolbar.queue.help" = "查看下载与安装队列";
+"appCenter.toolbar.installLocal" = "安装本地 .hap…";
+"appCenter.toolbar.installLocal.help" = "安装本地 .hap、.hsp 或 .app 安装包 (⌘⇧I)";
+"appCenter.toolbar.more" = "更多操作";
+"appCenter.menu.importPreloadZip" = "导入本地预装固件包 (.zip)…";
+"appCenter.menu.selectMultiple" = "批量选择应用";
+"appCenter.menu.clearCacheWithSize" = "清理本地缓存安装包（%@）";
+"appCenter.menu.catalogInfo" = "目录信息";
+"appCenter.catalogInfo.updated" = "目录日期：%@";
+"appCenter.catalogInfo.source.bundled" = "来源：内置目录";
+"appCenter.catalogInfo.source.cached" = "来源：本地缓存";
+"appCenter.catalogInfo.source.synced" = "来源：在线同步";
+
+"appCenter.pill.pcNative" = "PC 原生";
+"appCenter.pill.universal" = "通用";
+"appCenter.pill.localArchive" = "本地镜像";
+
+"appCenter.hero.kicker" = "MATEBOOK PRO 精选套件";
+"appCenter.hero.title" = "华为官方原版应用，按需即装";
+"appCenter.hero.subtitle" = "保留华为官方原版签名与 SHA-256 逐文件校验，按需增量下载，无需拉取数 GB 完整预装包。";
+"appCenter.hero.installEssentials" = "一键获取办公精选（%d 款）";
+"appCenter.hero.downloadEssentials" = "预下载办公精选（%d 款）";
+"appCenter.hero.allEssentialsInstalled" = "办公精选已全部安装";
+"appCenter.hero.essentialsQueued" = "办公精选已加入队列";
+"appCenter.featured.pcSpotlight" = "PC 原生精选";
+"appCenter.featured.universalSpotlight" = "热门通用应用";
+"appCenter.featured.seeAll" = "查看全部";
+
+"appCenter.action.get" = "获取";
+"appCenter.action.download" = "预下载";
+"appCenter.action.update" = "更新";
+"appCenter.action.open" = "打开";
+"appCenter.action.retry" = "重试";
+"appCenter.action.cancel" = "取消";
+"appCenter.action.remove" = "移除";
+"appCenter.action.details" = "查看详情…";
+"appCenter.action.uninstall" = "卸载";
+"appCenter.action.installSelected" = "安装已选 %d 款（%@）";
+"appCenter.action.downloadSelected" = "预下载已选 %d 款（%@）";
+"appCenter.action.updateAll" = "全部更新（%d）";
+"appCenter.action.copyBundleID" = "复制包名";
+"appCenter.action.copied" = "已复制";
+
+"appCenter.state.queued" = "排队中";
+"appCenter.state.downloading" = "下载中";
+"appCenter.state.verifying" = "校验中";
+"appCenter.state.cached" = "已缓存";
+"appCenter.state.waitingForOOBE" = "待进桌面";
+"appCenter.state.installing" = "安装中";
+"appCenter.state.installed" = "已安装";
+"appCenter.state.failed" = "失败";
+
+"appCenter.banner.oobe.title" = "鸿蒙初始设置尚未完成";
+"appCenter.banner.oobe.body" = "现在即可挑选并下载应用，系统将先在 Mac 上完成校验缓存；待您走完鸿蒙开机引导进入桌面后自动静默安装，避免系统弹窗遮挡引导界面。";
+"appCenter.banner.oobe.action" = "显示桌面窗口";
+"appCenter.banner.booting.title" = "正在启动 MateBook Pro…";
+"appCenter.banner.booting.body" = "现在即可开始下载，待鸿蒙系统启动就绪后将自动安装。";
+"appCenter.banner.stopped.title" = "MateBook Pro 尚未运行";
+"appCenter.banner.stopped.body" = "现在即可预下载并校验应用；下次启动 MateBook Pro 进入桌面后将自动完成安装，无需等待网络传输。";
+"appCenter.banner.stopped.action" = "启动 MateBook Pro";
+"appCenter.banner.sideloadDisabled.title" = "应用安装功能已关闭";
+"appCenter.banner.sideloadDisabled.body" = "请在「设置 → 设备与共享」中开启「应用安装」功能，并重启 MateBook Pro 后使用。";
+"appCenter.banner.sideloadDisabled.action" = "打开设置…";
+
+"appCenter.installed.section.updates" = "可用更新";
+"appCenter.installed.section.queue" = "下载与待安装队列";
+"appCenter.installed.section.installed" = "已安装应用";
+"appCenter.installed.cachedCaption" = "当前显示上次运行 MateBook Pro 时同步的安装状态。";
+"appCenter.installed.emptyTitle" = "尚未安装应用";
+"appCenter.installed.emptyDetail" = "前往「精选」、「PC 原生」或「通用应用」挑选并安装华为官方鸿蒙应用。";
+"appCenter.installed.versionTransition" = "%@ → %@";
+
+"appCenter.inspector.version" = "版本";
+"appCenter.inspector.downloadSize" = "下载大小";
+"appCenter.inspector.localArchiveZeroNetwork" = "本地镜像（零网络流量）";
+"appCenter.inspector.installedFootprint" = "解压体积";
+"appCenter.inspector.modules" = "模块包";
+"appCenter.inspector.modulesSummary" = "%d 个文件（%d 个 .hap，%d 个 .hsp）";
+"appCenter.inspector.modulesHapOnly" = "%d 个 .hap 文件";
+"appCenter.inspector.compatibility" = "系统要求";
+"appCenter.inspector.compatibilityValue" = "HarmonyOS API %d+ · 2in1 桌面";
+"appCenter.inspector.signature" = "签名校验";
+"appCenter.inspector.signatureValue" = "华为官方原版签名 · SHA-256 已校验";
+"appCenter.inspector.bundleID" = "应用包名";
+"appCenter.inspector.sourceArchive" = "来源预装包";
+"appCenter.inspector.waitingOOBENote" = "已在 Mac 上完成下载与校验，待鸿蒙系统完成引导进入桌面后将自动静默安装。";
+"appCenter.inspector.readyForBootNote" = "已在 Mac 上完成下载与校验，下次启动 MateBook Pro 进入桌面后将自动安装。";
+"appCenter.inspector.uninstallDialog.title" = "卸载「%@」？";
+"appCenter.inspector.uninstallDialog.message" = "此操作将从 MateBook Pro 中移除「%@」及其本地应用数据。";
+"appCenter.inspector.uninstallDialog.confirm" = "卸载";
+
+"appCenter.queue.title" = "下载与安装队列";
+"appCenter.queue.empty" = "当前没有正在下载或排队中的应用。";
+"appCenter.queue.pauseAll" = "全部暂停";
+"appCenter.queue.resumeAll" = "继续队列";
+"appCenter.queue.retryAll" = "全部重试";
+"appCenter.queue.clearFailed" = "清除失败项";
+"appCenter.queue.paused" = "队列已暂停";
+"appCenter.queue.downloadingLabel" = "正在下载 %@";
+"appCenter.queue.verifyingLabel" = "正在校验 %@";
+"appCenter.queue.installingLabel" = "正在安装 %@";
+"appCenter.queue.waitingOOBESummary" = "%d 款应用等待进入桌面后自动安装";
+"appCenter.queue.readyForBootSummary" = "%d 款应用已缓存，下次启动自动安装";
+"appCenter.queue.failedSummary" = "%d 款应用安装失败";
+"appCenter.queue.showQueue" = "队列";
+
+"appCenter.card.wpsPCSubtitle" = "桌面办公套件";
+"appCenter.card.wpsUniversalSubtitle" = "移动通用版";
+"appCenter.card.douyinPCSubtitle" = "电脑桌面客户端";
+"appCenter.card.douyinUniversalSubtitle" = "多端通用版";
+
+"appCenter.panel.localZip.title" = "导入本地鸿蒙预装固件包";
+"appCenter.panel.localZip.message" = "选择华为官方 update_full_preload_*.zip 预装固件包，即可零流量本地提取安装匹配应用。";
+"appCenter.localZip.matchedBanner" = "已关联本地预装包（%@），%d 款兼容应用可直接本地提取安装。";
+"appCenter.localZip.unmatchedError" = "该 .zip 文件未匹配任何受支持的华为官方预装固件包。";
+"appCenter.notice.cacheCleared" = "已清理本地缓存预装安装包。";
+"appCenter.notice.uninstalled" = "已卸载 %@。";
+"appCenter.error.launchFailed" = "无法打开 %@：%@";
+"appCenter.error.uninstallFailed" = "卸载 %@ 失败：%@";
+"appCenter.oobeManualWarning.title" = "鸿蒙初始引导尚未完成";
+"appCenter.oobeManualWarning.message" = "在进入鸿蒙桌面前安装应用可能会导致系统在引导界面上方弹出“添加至桌面”提示框。仍要立即安装吗？";
+"appCenter.oobeManualWarning.installNow" = "仍然安装";

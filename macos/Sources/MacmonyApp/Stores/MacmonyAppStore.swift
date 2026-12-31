@@ -24,6 +24,27 @@ public enum LaunchWindowTarget: Equatable, Sendable {
     case display
 }
 
+/// Matched local official `update_full_preload_*.zip` archive attached for zero-network app extraction.
+public struct PreloadLocalArchiveMatch: Identifiable, Equatable, Sendable {
+    public var id: Int { packageIndex }
+    public let packageIndex: Int
+    public let url: URL
+    public let archiveFilename: String
+    public let matchedAppCount: Int
+
+    public init(
+        packageIndex: Int,
+        url: URL,
+        archiveFilename: String,
+        matchedAppCount: Int
+    ) {
+        self.packageIndex = packageIndex
+        self.url = url
+        self.archiveFilename = archiveFilename
+        self.matchedAppCount = matchedAppCount
+    }
+}
+
 /// Main-actor observable store driving the `MacmonyApp` VM lifecycle, calm first-run setup,
 /// automatic runtime upgrades, transactional firmware updates, opaque data directory migration,
 /// disk space reclamation (TRIM), full-bleed display presentation, low-latency evdev input
@@ -78,9 +99,13 @@ public final class MacmonyAppStore {
             if !runState.isActive {
                 currentResolution = "\(profile.effectiveBootWidth) × \(profile.effectiveBootHeight)"
             }
-            if oldValue.rootfsDiskPath != profile.rootfsDiskPath || oldValue.dataDirectoryPath != profile.dataDirectoryPath {
+            if oldValue.rootfsDiskPath != profile.rootfsDiskPath
+                || oldValue.dataDirectoryPath != profile.dataDirectoryPath
+                || oldValue.sideloadDirPath != profile.sideloadDirPath
+            {
                 refreshDiskUsage()
                 refreshInstalledFirmware()
+                reloadPreloadManagerIfNeeded()
             }
         }
     }
@@ -179,6 +204,24 @@ public final class MacmonyAppStore {
     public var usbBusyAccessoryIDs: Set<UInt64> = []
     public var usbPassthroughError: String?
 
+    // Curated MateBook Pro PC essentials preset
+    public static let pcEssentialsBundleIDs: [String] = [
+        "cn.wps.office.hap",
+        "com.dingtalk.hmos.pc",
+        "com.foxit.foxitpdfeditor",
+        "com.haozip2345.app",
+    ]
+
+    // Standalone App Center & preload install queue state
+    public private(set) var preloadManager: PreloadInstallManager
+    public var isRefreshingAppCenter: Bool = false
+    public var appCenterNotice: String?
+    public var appCenterError: String?
+    public var appCenterCatalogSource: PreloadCatalogRefreshResult.Source = .bundled
+    public private(set) var attachedLocalPreloadArchives: [PreloadLocalArchiveMatch] = []
+    public private(set) var cachedPreloadBytes: Int64 = 0
+    public private(set) var busyAppCenterBundles: Set<String> = []
+
     /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
     public var onInstallDroppedHAP: ((URL) -> Void)?
 
@@ -186,6 +229,7 @@ public final class MacmonyAppStore {
     public var onRequestOpenDisplayWindow: (() -> Void)?
     public var onRequestOpenControlWindow: (() -> Void)?
     public var onRequestOpenSetupWindow: (() -> Void)?
+    public var onRequestOpenAppCenterWindow: (() -> Void)?
     public var onRequestDismissControlWindow: (() -> Void)?
     public var onRequestDismissSetupWindow: (() -> Void)?
 
@@ -218,10 +262,17 @@ public final class MacmonyAppStore {
     @ObservationIgnored private let performanceSamplerQueue = DispatchQueue(label: "org.macmony.app.perf-sampler", qos: .utility)
     @ObservationIgnored private var isStatusPopoverVisible: Bool = false
     @ObservationIgnored private var telemetryTickCounter: Int = 0
+    @ObservationIgnored private var attachedLocalPreloadURLs: [URL] = []
+    @ObservationIgnored private var hasPerformedInitialAppCenterRefresh: Bool = false
+    @ObservationIgnored private var appCenterRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var cachedPreloadBytesTask: Task<Void, Never>?
     private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
     public init(profile: ContainerProfile = .resolvedDefault()) {
         self.profile = profile
+        let createdPreload = Self.makePreloadManager(for: profile, firmwareVersion: nil)
+        self.preloadManager = createdPreload.manager
+        self.appCenterCatalogSource = createdPreload.source
         if !profile.isReadyToBoot {
             self.initialLaunchTarget = .setup
             self.isAutoStartingOnLaunch = false
@@ -303,6 +354,7 @@ public final class MacmonyAppStore {
         }
         refreshDiskUsage()
         refreshInstalledFirmware()
+        refreshCachedPreloadBytes()
     }
 
     // MARK: - Scene Routing & Launch Helpers
@@ -363,9 +415,11 @@ public final class MacmonyAppStore {
     public func refreshInstalledFirmware() {
         guard profile.rootfsExists else {
             installedFirmware = nil
+            preloadManager.updateFirmwareVersion(nil)
             return
         }
         installedFirmware = OOBEBridge.installedFirmware(for: profile.containerDirectoryURL)
+        preloadManager.updateFirmwareVersion(installedFirmware?.version)
     }
 
     public var installedFirmwareShortLabel: String {
@@ -1318,6 +1372,8 @@ public final class MacmonyAppStore {
         guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let saveURL = profile.saveStatePath.isEmpty ? nil : URL(fileURLWithPath: profile.saveStatePath)
+        let wasPreloadPaused = preloadManager.isPaused
+        preloadManager.pause()
         diskOperationInProgress = true
         diskOperationError = nil
         diskOperationErrorIsFilesystemCheck = false
@@ -1330,6 +1386,15 @@ public final class MacmonyAppStore {
                 let updated = try DiskImageManager.resetToFactoryBase(diskURL: diskURL, saveStateURL: saveURL)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.appCenterRefreshTask?.cancel()
+                    self.appCenterRefreshTask = nil
+                    self.cachedPreloadBytesTask?.cancel()
+                    self.cachedPreloadBytesTask = nil
+                    self.isRefreshingAppCenter = false
+                    self.preloadManager.clearForFactoryReset()
+                    self.appCenterNotice = nil
+                    self.appCenterError = nil
+                    self.refreshCachedPreloadBytes()
                     self.diskUsage = updated
                     self.diskOperationInProgress = false
                     self.diskOperationStatus = ""
@@ -1339,6 +1404,9 @@ public final class MacmonyAppStore {
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if !wasPreloadPaused {
+                        self.preloadManager.resume()
+                    }
                     self.diskOperationInProgress = false
                     self.diskOperationStatus = ""
                     self.diskOperationError = OOBEBridge.localizedDiskError(error)
@@ -1355,6 +1423,16 @@ public final class MacmonyAppStore {
         let containerDir = profile.containerDirectoryURL
         let rootfsURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let baseURL = DiskImageManager.factoryBaseURL(for: rootfsURL)
+
+        appCenterRefreshTask?.cancel()
+        appCenterRefreshTask = nil
+        cachedPreloadBytesTask?.cancel()
+        cachedPreloadBytesTask = nil
+        isRefreshingAppCenter = false
+        preloadManager.clearForFactoryReset()
+        appCenterNotice = nil
+        appCenterError = nil
+        refreshCachedPreloadBytes()
 
         diskOperationError = nil
         diskOperationErrorIsFilesystemCheck = false
@@ -1518,8 +1596,583 @@ public final class MacmonyAppStore {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK, !panel.urls.isEmpty {
-            _ = handleDroppedFileURLs(panel.urls)
+            _ = installLocalPackages(panel.urls)
         }
+    }
+
+    // MARK: - Standalone App Center & Preload Queue
+
+    public var guestBootCompleted: Bool {
+        runState == .running && preloadManager.isVMConnected && preloadManager.bootCompleted
+    }
+
+    public var guestBMSReady: Bool {
+        runState == .running && preloadManager.isVMConnected && preloadManager.bmsReady
+    }
+
+    public var guestOOBECompleted: Bool {
+        runState == .running
+            && preloadManager.isVMConnected
+            && preloadManager.bootCompleted
+            && (preloadManager.oobeCompleted ?? true)
+    }
+
+    public var isGuestInOOBE: Bool {
+        runState == .running && preloadManager.isWaitingForGuestOOBE
+    }
+
+    public var isGuestDesktopReady: Bool {
+        runState == .running && preloadManager.canInstallNow
+    }
+
+    public var guestAPIVersion: Int? {
+        preloadManager.guestAPIVersion
+    }
+
+    public var preloadQueuedCount: Int {
+        preloadManager.queuedBundles.count
+    }
+
+    public var preloadReadyForBootCount: Int {
+        preloadManager.readyForBootCount
+    }
+
+    public var hasActiveOrWaitingPreloadItems: Bool {
+        preloadManager.isWorking || !preloadManager.queuedBundles.isEmpty
+    }
+
+    public var appCenterToolbarBadgeCount: Int {
+        preloadManager.queuedBundles.count + preloadManager.updateAvailableCount
+    }
+
+    public var canOpenInstalledApps: Bool {
+        runState == .running && sideloadConnected && guestOOBECompleted
+    }
+
+    public var canUninstallInstalledApps: Bool {
+        runState == .running && sideloadConnected && guestBootCompleted
+    }
+
+    public var canInstallLocalPackagesNow: Bool {
+        profile.enableSideload && runState == .running
+    }
+
+    public func openAppCenter() {
+        onRequestOpenAppCenterWindow?()
+    }
+
+    public func handleAppCenterWindowAppeared() {
+        refreshCachedPreloadBytes()
+        if !preloadManager.isPaused,
+           !preloadManager.isWorking,
+           preloadManager.queuedBundles.contains(where: { preloadManager.state(for: $0) == .pendingDownload })
+        {
+            preloadManager.resume()
+        }
+        if !hasPerformedInitialAppCenterRefresh {
+            hasPerformedInitialAppCenterRefresh = true
+            appCenterRefreshTask?.cancel()
+            appCenterRefreshTask = Task { @MainActor [weak self] in
+                await self?.refreshAppCenterInternal(userInitiated: false)
+            }
+        } else if guestBootCompleted {
+            Task { @MainActor [weak self] in
+                await self?.preloadManager.refreshInstalledVersions()
+                self?.refreshCachedPreloadBytes()
+            }
+        }
+    }
+
+    public func focusDisplayWindow() {
+        guard runState.isActive || isUpgradingRuntime else { return }
+        onRequestOpenDisplayWindow?()
+    }
+
+    public func startVMAndShowDisplay() {
+        if runState.isActive || isUpgradingRuntime {
+            onRequestOpenDisplayWindow?()
+            return
+        }
+        guard !isAnyMaintenanceBusy && profile.isReadyToBoot else { return }
+        startVM()
+        if runState.isActive || isUpgradingRuntime {
+            beginWindowTransition()
+            onRequestOpenDisplayWindow?()
+            onRequestDismissControlWindow?()
+        }
+    }
+
+    public func refreshAppCenter() async {
+        hasPerformedInitialAppCenterRefresh = true
+        await refreshAppCenterInternal(userInitiated: true)
+    }
+
+    private func refreshAppCenterInternal(userInitiated: Bool) async {
+        guard !isRefreshingAppCenter else { return }
+        let targetManager = preloadManager
+        isRefreshingAppCenter = true
+        if userInitiated {
+            appCenterError = nil
+        }
+        defer {
+            if self.preloadManager === targetManager {
+                isRefreshingAppCenter = false
+                refreshCachedPreloadBytes()
+            }
+        }
+
+        let result = await targetManager.refreshCatalog()
+        guard !Task.isCancelled, self.preloadManager === targetManager else { return }
+
+        if let result {
+            appCenterCatalogSource = result.source
+            reapplyAttachedLocalPreloadArchives()
+            if userInitiated, let err = result.errorDescription, !err.isEmpty {
+                appCenterError = err
+            }
+        } else if userInitiated, let err = targetManager.lastCatalogRefreshError, !err.isEmpty {
+            appCenterError = err
+        }
+
+        if runState == .running && profile.enableSideload {
+            if !targetManager.isVMConnected {
+                attachActiveSideloadSessionToPreloadManager()
+            }
+            if let status = await targetManager.pollGuestStatusNow() {
+                guard !Task.isCancelled, self.preloadManager === targetManager else { return }
+                if status.isBootReady {
+                    await targetManager.refreshInstalledVersions()
+                }
+            } else if guestBootCompleted {
+                guard !Task.isCancelled, self.preloadManager === targetManager else { return }
+                await targetManager.refreshInstalledVersions()
+            }
+        }
+    }
+
+    public func installPreloadApp(_ bundle: String) {
+        appCenterError = nil
+        preloadManager.enqueue(bundle: bundle)
+    }
+
+    public func installPreloadApps(_ bundles: [String]) {
+        guard !bundles.isEmpty else { return }
+        appCenterError = nil
+        preloadManager.enqueue(bundles: bundles)
+    }
+
+    public func pausePreloadQueue() {
+        preloadManager.pause()
+    }
+
+    public func resumePreloadQueue() {
+        preloadManager.resume()
+    }
+
+    public func cancelPreloadApp(_ bundle: String) {
+        preloadManager.cancel(bundle: bundle)
+        refreshCachedPreloadBytes()
+    }
+
+    public func retryPreloadApp(_ bundle: String) {
+        appCenterError = nil
+        preloadManager.retry(bundle: bundle)
+    }
+
+    public func retryAllFailedPreloadApps() {
+        appCenterError = nil
+        preloadManager.retryAllFailed()
+    }
+
+    public func clearFailedPreloadApps() {
+        let failed = preloadManager.failedBundles
+        for bundle in failed {
+            preloadManager.cancel(bundle: bundle)
+        }
+        refreshCachedPreloadBytes()
+    }
+
+    public func clearCachedPreloadDownloads() {
+        let cachedBundles = preloadManager.queuedBundles.filter { bundle in
+            switch preloadManager.state(for: bundle) {
+            case .readyForBoot, .waitingForOOBE:
+                return true
+            default:
+                return false
+            }
+        }
+        for bundle in cachedBundles {
+            preloadManager.cancel(bundle: bundle)
+        }
+
+        let fm = FileManager.default
+        let cacheRoot = preloadManager.packageCacheRootURL
+        let activeBundle = preloadManager.activeBundle
+        let isWorking = preloadManager.isWorking
+        if let children = try? fm.contentsOfDirectory(
+            at: cacheRoot,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) {
+            for child in children {
+                let name = child.lastPathComponent
+                if name == ".parts" {
+                    if !isWorking {
+                        try? fm.removeItem(at: child)
+                    }
+                    continue
+                }
+                if let activeBundle, name == activeBundle {
+                    continue
+                }
+                try? fm.removeItem(at: child)
+            }
+        }
+
+        refreshCachedPreloadBytes()
+        appCenterError = nil
+        appCenterNotice = L10n.tr("appCenter.notice.cacheCleared")
+    }
+
+    public func hasLocalPreloadArchive(for app: PreloadAppDescriptor) -> Bool {
+        preloadManager.localPackageURLs[app.packageIndex] != nil
+    }
+
+    public func localPreloadArchiveURL(for app: PreloadAppDescriptor) -> URL? {
+        preloadManager.localPackageURLs[app.packageIndex]
+    }
+
+    public func chooseLocalPreloadArchive() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("appCenter.panel.localZip.title")
+        panel.message = L10n.tr("appCenter.panel.localZip.message")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        for url in panel.urls {
+            _ = attachLocalPreloadArchive(url: url)
+        }
+    }
+
+    @discardableResult
+    public func attachLocalPreloadArchive(url: URL) -> Bool {
+        let standardized = url.standardizedFileURL
+        guard let packageIndex = PreloadCatalog.matchLocalPackage(at: standardized, in: preloadManager.catalogDocument) else {
+            appCenterError = L10n.tr("appCenter.localZip.unmatchedError")
+            return false
+        }
+
+        let currentMap = preloadManager.localPackageURLs
+        let existingURLForSamePackage = currentMap[packageIndex]?.standardizedFileURL
+        attachedLocalPreloadURLs.removeAll {
+            $0.standardizedFileURL == standardized
+                || (existingURLForSamePackage != nil && $0.standardizedFileURL == existingURLForSamePackage)
+        }
+        attachedLocalPreloadURLs.append(standardized)
+        reapplyAttachedLocalPreloadArchives()
+
+        let matchedCount = preloadManager.availableApps.filter { $0.packageIndex == packageIndex }.count
+        appCenterError = nil
+        appCenterNotice = L10n.fmt(
+            "appCenter.localZip.matchedBanner",
+            standardized.lastPathComponent,
+            matchedCount
+        )
+        return true
+    }
+
+    public func detachLocalPreloadArchive(url: URL) {
+        let standardized = url.standardizedFileURL
+        attachedLocalPreloadURLs.removeAll { $0.standardizedFileURL == standardized }
+        reapplyAttachedLocalPreloadArchives()
+        if attachedLocalPreloadArchives.isEmpty {
+            appCenterNotice = nil
+        }
+    }
+
+    @discardableResult
+    public func installLocalPackages(_ urls: [URL]) -> Bool {
+        handleDroppedFileURLs(urls, mirrorToAppCenter: true)
+    }
+
+    @discardableResult
+    public func handleAppCenterDroppedURLs(_ urls: [URL]) -> Bool {
+        guard !urls.isEmpty else { return false }
+        let zipURLs = urls.filter { $0.pathExtension.lowercased() == "zip" }
+        let packageURLs = urls.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "hap" || ext == "hsp" || ext == "app"
+        }
+
+        var handled = false
+        if !zipURLs.isEmpty {
+            for zipURL in zipURLs {
+                if attachLocalPreloadArchive(url: zipURL) {
+                    handled = true
+                }
+            }
+        }
+        if !packageURLs.isEmpty {
+            if handleDroppedFileURLs(packageURLs, mirrorToAppCenter: true) {
+                handled = true
+            }
+        }
+        if zipURLs.isEmpty && packageURLs.isEmpty {
+            appCenterError = L10n.tr("sideload.unsupported.detail")
+            return false
+        }
+        return handled
+    }
+
+    public func openInstalledApp(_ bundle: String) {
+        guard canOpenInstalledApps,
+              let session = vm?.activeSideloadSession,
+              !busyAppCenterBundles.contains(bundle)
+        else {
+            return
+        }
+        let targetManager = preloadManager
+        let displayName = targetManager.descriptor(for: bundle)?.displayName(for: Self.activeAppCenterLocale) ?? bundle
+        appCenterError = nil
+        busyAppCenterBundles.insert(bundle)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.busyAppCenterBundles.remove(bundle) }
+            let result: Result<SideloadLaunchResult, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try session.launch(bundleName: bundle, abilityName: nil, timeoutSeconds: 30.0) }
+            }.value
+            guard self.preloadManager === targetManager else { return }
+            switch result {
+            case .success(let launchResult) where launchResult.ok:
+                self.focusDisplayWindow()
+            case .success(let launchResult):
+                let detail = launchResult.error.isEmpty ? launchResult.aaOutput : launchResult.error
+                self.appCenterError = L10n.fmt("appCenter.error.launchFailed", displayName, detail)
+            case .failure(let error):
+                self.appCenterError = L10n.fmt("appCenter.error.launchFailed", displayName, error.localizedDescription)
+            }
+        }
+    }
+
+    public func uninstallInstalledApp(_ bundle: String) {
+        guard canUninstallInstalledApps,
+              let session = vm?.activeSideloadSession,
+              !busyAppCenterBundles.contains(bundle)
+        else {
+            return
+        }
+        let targetManager = preloadManager
+        let displayName = targetManager.descriptor(for: bundle)?.displayName(for: Self.activeAppCenterLocale) ?? bundle
+        appCenterError = nil
+        appCenterNotice = nil
+        busyAppCenterBundles.insert(bundle)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.busyAppCenterBundles.remove(bundle) }
+            let result: Result<SideloadUninstallResult, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try session.uninstall(bundleName: bundle, timeoutSeconds: 60.0) }
+            }.value
+            guard self.preloadManager === targetManager else { return }
+            switch result {
+            case .success(let uninstallResult) where uninstallResult.ok:
+                await targetManager.refreshInstalledVersions()
+                guard self.preloadManager === targetManager else { return }
+                self.appCenterNotice = L10n.fmt("appCenter.notice.uninstalled", displayName)
+            case .success(let uninstallResult):
+                let detail = uninstallResult.error.isEmpty ? uninstallResult.bmOutput : uninstallResult.error
+                self.appCenterError = L10n.fmt("appCenter.error.uninstallFailed", displayName, detail)
+            case .failure(let error):
+                self.appCenterError = L10n.fmt("appCenter.error.uninstallFailed", displayName, error.localizedDescription)
+            }
+        }
+    }
+
+    public func refreshCachedPreloadBytes() {
+        let targetManager = preloadManager
+        let cacheRoot = targetManager.packageCacheRootURL
+        cachedPreloadBytesTask?.cancel()
+        cachedPreloadBytesTask = Task { @MainActor [weak self] in
+            let bytes = await Task.detached(priority: .utility) {
+                Self.directorySizeBytes(at: cacheRoot)
+            }.value
+            guard !Task.isCancelled, let self, self.preloadManager === targetManager else { return }
+            if self.cachedPreloadBytes != bytes {
+                self.cachedPreloadBytes = bytes
+            }
+        }
+    }
+
+    private func reloadPreloadManagerIfNeeded() {
+        let targetContainer = profile.containerDirectoryURL.standardizedFileURL
+        let targetSideload = Self.resolvedSideloadDirectoryURL(for: profile).standardizedFileURL
+        guard preloadManager.containerDirectory.standardizedFileURL != targetContainer
+            || preloadManager.sideloadDirectory.standardizedFileURL != targetSideload
+        else {
+            preloadManager.updateFirmwareVersion(installedFirmware?.version)
+            return
+        }
+
+        appCenterRefreshTask?.cancel()
+        appCenterRefreshTask = nil
+        cachedPreloadBytesTask?.cancel()
+        cachedPreloadBytesTask = nil
+        isRefreshingAppCenter = false
+
+        preloadManager.detachSession()
+        preloadManager.pause()
+
+        let created = Self.makePreloadManager(for: profile, firmwareVersion: installedFirmware?.version)
+        preloadManager = created.manager
+        appCenterCatalogSource = created.source
+        hasPerformedInitialAppCenterRefresh = false
+        appCenterNotice = nil
+        appCenterError = nil
+        busyAppCenterBundles.removeAll()
+
+        reapplyAttachedLocalPreloadArchives()
+        refreshCachedPreloadBytes()
+
+        if runState.isActive && profile.enableSideload {
+            attachActiveSideloadSessionToPreloadManager()
+        }
+    }
+
+    private static var activeAppCenterLocale: Locale {
+        let preferred = Bundle.preferredLocalizations(
+            from: ["en", "zh-Hans"],
+            forPreferences: Locale.preferredLanguages
+        )
+        return Locale(identifier: preferred.first ?? "en")
+    }
+
+    private func reapplyAttachedLocalPreloadArchives() {
+        let matched = preloadManager.setLocalPackageURLs(attachedLocalPreloadURLs)
+        var items: [PreloadLocalArchiveMatch] = []
+        items.reserveCapacity(matched.count)
+        for index in matched.keys.sorted() {
+            guard let url = matched[index] else { continue }
+            let count = preloadManager.availableApps.filter { $0.packageIndex == index }.count
+            items.append(
+                PreloadLocalArchiveMatch(
+                    packageIndex: index,
+                    url: url,
+                    archiveFilename: url.lastPathComponent,
+                    matchedAppCount: count
+                )
+            )
+        }
+        attachedLocalPreloadArchives = items
+    }
+
+    private func attachActiveSideloadSessionToPreloadManager() {
+        guard (runState == .running || runState == .paused),
+              profile.enableSideload,
+              let session = vm?.activeSideloadSession,
+              let coordinator = sideloadCoordinator
+        else {
+            return
+        }
+        sideloadConnected = true
+        preloadManager.attachSideloadSession(coordinator: coordinator, session: session)
+    }
+
+    private func handleSideloadClientDisconnected() {
+        if let replacement = vm?.activeSideloadSession,
+           replacement.isReady,
+           let coordinator = sideloadCoordinator,
+           runState.isActive
+        {
+            sideloadConnected = true
+            preloadManager.attachSideloadSession(coordinator: coordinator, session: replacement)
+        } else {
+            sideloadConnected = false
+            preloadManager.detachSession()
+        }
+    }
+
+    private func confirmManualSideloadDuringOOBEIfNeeded() -> Bool {
+        guard isGuestInOOBE else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L10n.tr("appCenter.oobeManualWarning.title")
+        alert.informativeText = L10n.tr("appCenter.oobeManualWarning.message")
+        alert.addButton(withTitle: L10n.tr("appCenter.oobeManualWarning.installNow"))
+        let cancelButton = alert.addButton(withTitle: L10n.tr("common.cancel"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        if let appIcon = NSApplication.shared.applicationIconImage, appIcon.isValid {
+            alert.icon = appIcon
+        }
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private static func resolvedSideloadDirectoryURL(for profile: ContainerProfile) -> URL {
+        if !profile.sideloadDirPath.isEmpty {
+            return URL(fileURLWithPath: profile.sideloadDirPath)
+        }
+        return profile.containerDirectoryURL.appendingPathComponent("sideload", isDirectory: true)
+    }
+
+    private static func makePreloadManager(
+        for profile: ContainerProfile,
+        firmwareVersion: String?
+    ) -> (manager: PreloadInstallManager, source: PreloadCatalogRefreshResult.Source) {
+        let containerDir = profile.containerDirectoryURL
+        let sideloadDir = resolvedSideloadDirectoryURL(for: profile)
+        let cacheDir = containerDir
+
+        if let loaded = try? PreloadCatalog.loadNewestAvailable(cacheDir: cacheDir),
+           let manager = try? PreloadInstallManager(
+               containerDirectory: containerDir,
+               sideloadDirectory: sideloadDir,
+               catalogCacheDirectory: cacheDir,
+               firmwareVersion: firmwareVersion,
+               catalogDocument: loaded.document
+           )
+        {
+            return (manager, loaded.source)
+        }
+
+        let emptyDoc = PreloadCatalogDocument(
+            format: PreloadCatalog.supportedFormatVersion,
+            made: 0,
+            packages: [],
+            apps: []
+        )
+        let fallback = try! PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogCacheDirectory: cacheDir,
+            firmwareVersion: firmwareVersion,
+            catalogDocument: emptyDoc
+        )
+        return (fallback, .bundled)
+    }
+
+    private nonisolated static func directorySizeBytes(at rootURL: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootURL.path) else { return 0 }
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize
+            else {
+                continue
+            }
+            total += Int64(size)
+        }
+        return total
     }
 
     // MARK: - VM Lifecycle
@@ -1876,10 +2529,23 @@ public final class MacmonyAppStore {
             }
             if profile.enableSideload {
                 instance.onSideloadClientConnected = { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.sideloadConnected = true }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.sideloadConnected = true
+                        if self.vm?.activeSideloadSession?.isReady == true {
+                            self.attachActiveSideloadSessionToPreloadManager()
+                        }
+                    }
+                }
+                instance.onSideloadClientReady = { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.attachActiveSideloadSessionToPreloadManager()
+                    }
                 }
                 instance.onSideloadClientDisconnected = { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.sideloadConnected = false }
+                    Task { @MainActor [weak self] in
+                        self?.handleSideloadClientDisconnected()
+                    }
                 }
             }
             instance.onSystemSyncClientConnected = { [weak self] _ in
@@ -2000,35 +2666,70 @@ public final class MacmonyAppStore {
     }
 
     public func handleDroppedFileURLs(_ urls: [URL]) -> Bool {
+        handleDroppedFileURLs(urls, mirrorToAppCenter: false)
+    }
+
+    private func publishSideloadBanner(_ banner: SideloadBanner, mirrorToAppCenter: Bool) {
+        sideloadBanner = banner
+        guard mirrorToAppCenter else { return }
+        let combined: String
+        if banner.detail.isEmpty {
+            combined = banner.title
+        } else {
+            combined = "\(banner.title) — \(banner.detail)"
+        }
+        if banner.isError {
+            appCenterNotice = nil
+            appCenterError = combined
+        } else {
+            appCenterError = nil
+            appCenterNotice = combined
+        }
+    }
+
+    private func handleDroppedFileURLs(_ urls: [URL], mirrorToAppCenter: Bool) -> Bool {
         let supported = urls.filter { url in
             let ext = url.pathExtension.lowercased()
             return ext == "hap" || ext == "hsp" || ext == "app"
         }
         guard let first = supported.first else {
-            sideloadBanner = SideloadBanner(
-                title: L10n.tr("sideload.unsupported.title"),
-                detail: L10n.tr("sideload.unsupported.detail"),
-                isError: true
+            publishSideloadBanner(
+                SideloadBanner(
+                    title: L10n.tr("sideload.unsupported.title"),
+                    detail: L10n.tr("sideload.unsupported.detail"),
+                    isError: true
+                ),
+                mirrorToAppCenter: mirrorToAppCenter
             )
             return false
         }
         guard profile.enableSideload else {
-            sideloadBanner = SideloadBanner(
-                title: L10n.tr("sideload.disabled.title"),
-                detail: L10n.tr("sideload.disabled.detail"),
-                isError: true
+            publishSideloadBanner(
+                SideloadBanner(
+                    title: L10n.tr("sideload.disabled.title"),
+                    detail: L10n.tr("sideload.disabled.detail"),
+                    isError: true
+                ),
+                mirrorToAppCenter: mirrorToAppCenter
             )
             return false
         }
         if let handler = onInstallDroppedHAP {
             handler(first)
         } else if runState == .running, let session = vm?.activeSideloadSession, let coordinator = sideloadCoordinator {
-            sideloadBanner = SideloadBanner(
-                title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
-                detail: L10n.tr("sideload.installing.preparing")
-            )
+            let needsOOBEConfirmation = isGuestInOOBE
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if needsOOBEConfirmation && !self.confirmManualSideloadDuringOOBEIfNeeded() {
+                    return
+                }
+                self.publishSideloadBanner(
+                    SideloadBanner(
+                        title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
+                        detail: L10n.tr("sideload.installing.preparing")
+                    ),
+                    mirrorToAppCenter: mirrorToAppCenter
+                )
                 do {
                     let result = try await coordinator.installPackagesAsync(
                         urls: supported,
@@ -2036,31 +2737,44 @@ public final class MacmonyAppStore {
                         autoLaunch: true
                     ) { [weak self] progress in
                         Task { @MainActor [weak self] in
-                            self?.sideloadBanner = SideloadBanner(
-                                title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
-                                detail: progress.detail
+                            self?.publishSideloadBanner(
+                                SideloadBanner(
+                                    title: L10n.fmt("sideload.installing.title", first.lastPathComponent),
+                                    detail: progress.detail
+                                ),
+                                mirrorToAppCenter: mirrorToAppCenter
                             )
                         }
                     }
                     if result.ok {
-                        self.sideloadBanner = SideloadBanner(
-                            title: L10n.fmt("sideload.installed.title", result.bundleName),
-                            detail: result.launched
-                                ? L10n.fmt("sideload.installed.launched", result.abilityName)
-                                : L10n.tr("sideload.installed.verified")
+                        self.publishSideloadBanner(
+                            SideloadBanner(
+                                title: L10n.fmt("sideload.installed.title", result.bundleName),
+                                detail: result.launched
+                                    ? L10n.fmt("sideload.installed.launched", result.abilityName)
+                                    : L10n.tr("sideload.installed.verified")
+                            ),
+                            mirrorToAppCenter: mirrorToAppCenter
                         )
+                        await self.preloadManager.refreshInstalledVersions()
                     } else {
-                        self.sideloadBanner = SideloadBanner(
-                            title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
-                            detail: result.error.isEmpty ? result.bmOutput : result.error,
-                            isError: true
+                        self.publishSideloadBanner(
+                            SideloadBanner(
+                                title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
+                                detail: result.error.isEmpty ? result.bmOutput : result.error,
+                                isError: true
+                            ),
+                            mirrorToAppCenter: mirrorToAppCenter
                         )
                     }
                 } catch {
-                    self.sideloadBanner = SideloadBanner(
-                        title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
-                        detail: error.localizedDescription,
-                        isError: true
+                    self.publishSideloadBanner(
+                        SideloadBanner(
+                            title: L10n.fmt("sideload.failed.title", first.lastPathComponent),
+                            detail: error.localizedDescription,
+                            isError: true
+                        ),
+                        mirrorToAppCenter: mirrorToAppCenter
                     )
                 }
             }
@@ -2081,15 +2795,21 @@ public final class MacmonyAppStore {
                     }
                     try FileManager.default.copyItem(at: pkgURL, to: dest)
                 }
-                sideloadBanner = SideloadBanner(
-                    title: L10n.fmt("sideload.staged.title", first.lastPathComponent),
-                    detail: L10n.tr("sideload.staged.detail")
+                publishSideloadBanner(
+                    SideloadBanner(
+                        title: L10n.fmt("sideload.staged.title", first.lastPathComponent),
+                        detail: L10n.tr("sideload.staged.detail")
+                    ),
+                    mirrorToAppCenter: mirrorToAppCenter
                 )
             } catch {
-                sideloadBanner = SideloadBanner(
-                    title: L10n.tr("sideload.stagingFailed.title"),
-                    detail: error.localizedDescription,
-                    isError: true
+                publishSideloadBanner(
+                    SideloadBanner(
+                        title: L10n.tr("sideload.stagingFailed.title"),
+                        detail: error.localizedDescription,
+                        isError: true
+                    ),
+                    mirrorToAppCenter: mirrorToAppCenter
                 )
             }
         }
@@ -2274,6 +2994,8 @@ public final class MacmonyAppStore {
     }
 
     private func cleanupResources(restartPreviewNetwork: Bool = true) {
+        preloadManager.detachSession()
+        busyAppCenterBundles.removeAll()
         bootPhaseSubscription?.invalidate()
         bootPhaseSubscription = nil
         telemetryTimer?.invalidate()

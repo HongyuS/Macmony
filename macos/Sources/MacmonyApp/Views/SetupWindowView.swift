@@ -571,13 +571,25 @@ struct SetupWindowView: View {
                 .controlSize(.large)
                 .disabled(!store.profile.isReadyToBoot)
 
-                Button(L10n.tr("setup.action.finishLater")) {
-                    store.beginWindowTransition()
-                    openWindow(id: "control")
-                    dismissWindow(id: "setup")
+                HStack(spacing: 16) {
+                    Button(L10n.tr("setup.action.browseApps")) {
+                        store.beginWindowTransition()
+                        openWindow(id: "control")
+                        openWindow(id: "app-center")
+                        dismissWindow(id: "setup")
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .disabled(!store.profile.isReadyToBoot)
+
+                    Button(L10n.tr("setup.action.finishLater")) {
+                        store.beginWindowTransition()
+                        openWindow(id: "control")
+                        dismissWindow(id: "setup")
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
                 }
-                .buttonStyle(.link)
-                .font(.callout)
             }
             .padding(.top, 4)
 
