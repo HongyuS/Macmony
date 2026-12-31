@@ -160,13 +160,7 @@ struct AppCenterQueuePopoverView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    if let app {
-                        AppCenterGlyphTile(app: app, size: 32)
-                    } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.secondary.opacity(0.2))
-                            .frame(width: 32, height: 32)
-                    }
+                    AppCenterAppIconView(bundleName: bundle, size: 32, store: store)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(displayName)

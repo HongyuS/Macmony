@@ -1,7 +1,7 @@
 import MacmonyVMM
 import SwiftUI
 
-/// Crafted macOS App Store card for a single HarmonyOS catalog app with clean-room squircle glyph,
+/// Crafted macOS App Store card for a single HarmonyOS catalog app with async online icon,
 /// PC Native / Universal pill, disambiguated subtitle, local-archive indicator, and live action control.
 struct AppStoreCardView: View {
     let app: PreloadAppDescriptor
@@ -71,7 +71,7 @@ struct AppStoreCardView: View {
                             .accessibilityHidden(true)
                     }
 
-                    AppCenterGlyphTile(app: app, size: 44)
+                    AppCenterAppIconView(app: app, size: 44, store: store)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(displayName)

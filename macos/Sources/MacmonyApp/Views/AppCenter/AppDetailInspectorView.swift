@@ -83,7 +83,7 @@ struct AppDetailInspectorView: View {
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
-                AppCenterGlyphTile(app: app, size: 64)
+                AppCenterAppIconView(app: app, size: 64, store: store)
 
                 Spacer()
 

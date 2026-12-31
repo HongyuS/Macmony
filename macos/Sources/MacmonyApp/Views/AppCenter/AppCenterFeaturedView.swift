@@ -159,7 +159,7 @@ struct AppCenterFeaturedView: View {
                 Button {
                     onInspect(app)
                 } label: {
-                    AppCenterGlyphTile(app: app, size: 30)
+                    AppCenterAppIconView(app: app, size: 30, store: store)
                 }
                 .buttonStyle(.plain)
                 .help(AppCenterCatalogCuration.displayName(for: app))

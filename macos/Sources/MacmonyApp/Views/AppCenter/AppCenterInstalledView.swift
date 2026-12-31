@@ -127,7 +127,7 @@ struct AppCenterInstalledView: View {
                 onInspect(app)
             } label: {
                 HStack(spacing: 12) {
-                    AppCenterGlyphTile(app: app, size: 40)
+                    AppCenterAppIconView(app: app, size: 40, store: store)
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -242,7 +242,7 @@ struct AppCenterInstalledView: View {
                 onInspect(app)
             } label: {
                 HStack(spacing: 12) {
-                    AppCenterGlyphTile(app: app, size: 40)
+                    AppCenterAppIconView(app: app, size: 40, store: store)
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
@@ -444,7 +444,7 @@ struct AppCenterInstalledView: View {
                 onInspect(app)
             } label: {
                 HStack(spacing: 12) {
-                    AppCenterGlyphTile(app: app, size: 40)
+                    AppCenterAppIconView(app: app, size: 40, store: store)
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {

@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreLocation
 import Foundation
+import ImageIO
 import MacmonyDisplay
 import MacmonyGPU
 import MacmonySideload
@@ -221,6 +222,7 @@ public final class MacmonyAppStore {
     public private(set) var attachedLocalPreloadArchives: [PreloadLocalArchiveMatch] = []
     public private(set) var cachedPreloadBytes: Int64 = 0
     public private(set) var busyAppCenterBundles: Set<String> = []
+    public private(set) var appCenterIconRefreshID: Int = 0
 
     /// Pluggable `.hap` drop handler (overrides default `SideloadCoordinator` flow if set).
     public var onInstallDroppedHAP: ((URL) -> Void)?
@@ -266,6 +268,14 @@ public final class MacmonyAppStore {
     @ObservationIgnored private var hasPerformedInitialAppCenterRefresh: Bool = false
     @ObservationIgnored private var appCenterRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var cachedPreloadBytesTask: Task<Void, Never>?
+    @ObservationIgnored private let appCenterIconClient: AppGalleryIconClient
+    @ObservationIgnored private let appCenterIconMemoryCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    @ObservationIgnored private var inFlightAppCenterIconLoads: [String: Task<NSImage?, Never>] = [:]
     private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
     public init(profile: ContainerProfile = .resolvedDefault()) {
@@ -273,6 +283,11 @@ public final class MacmonyAppStore {
         let createdPreload = Self.makePreloadManager(for: profile, firmwareVersion: nil)
         self.preloadManager = createdPreload.manager
         self.appCenterCatalogSource = createdPreload.source
+        let iconCacheDir = AppGalleryIconClient.defaultCacheDirectory()
+            ?? profile.resolvedDataDirectoryURL
+                .appendingPathComponent("cache", isDirectory: true)
+                .appendingPathComponent("app-gallery-icons", isDirectory: true)
+        self.appCenterIconClient = AppGalleryIconClient(cacheDirectory: iconCacheDir)
         if !profile.isReadyToBoot {
             self.initialLaunchTarget = .setup
             self.isAutoStartingOnLaunch = false
@@ -1704,7 +1719,89 @@ public final class MacmonyAppStore {
 
     public func refreshAppCenter() async {
         hasPerformedInitialAppCenterRefresh = true
+        await appCenterIconClient.clearNegativeCache()
+        appCenterIconRefreshID &+= 1
         await refreshAppCenterInternal(userInitiated: true)
+    }
+
+    /// Synchronously returns an already-decoded App Center app icon from the non-observable
+    /// memory cache without triggering whole-grid SwiftUI invalidations.
+    public func cachedAppCenterIcon(for bundleName: String) -> NSImage? {
+        appCenterIconMemoryCache.object(forKey: bundleName as NSString)
+    }
+
+    /// Asynchronously fetches (via `AppGalleryIconClient`) and decodes (off-main-thread via `ImageIO`
+    /// downsampled to 256 px max) the official AppGallery icon for `bundleName`.
+    ///
+    /// Coalesces concurrent requests per bundle and self-heals corrupt disk cache entries without
+    /// ever blocking the main thread or causing whole-grid re-renders.
+    public func loadAppCenterIcon(for bundleName: String) async -> NSImage? {
+        if let cached = cachedAppCenterIcon(for: bundleName) {
+            return cached
+        }
+        if let existing = inFlightAppCenterIconLoads[bundleName] {
+            return await existing.value
+        }
+
+        let client = appCenterIconClient
+        let task = Task<NSImage?, Never> { @MainActor [weak self] in
+            let cgImage: CGImage? = await Task.detached(priority: .utility) {
+                guard let payload = await client.fetchIconData(for: bundleName) else {
+                    return nil
+                }
+                if let decoded = Self.decodeIconCGImage(from: payload.data, maxPixelSize: 256) {
+                    return decoded
+                }
+                if payload.fromDiskCache {
+                    // Evict corrupt disk cache file and attempt one fresh remote fetch.
+                    await client.invalidateCachedIcon(for: bundleName)
+                    if let fresh = await client.fetchIconData(for: bundleName),
+                       let decodedFresh = Self.decodeIconCGImage(from: fresh.data, maxPixelSize: 256)
+                    {
+                        return decodedFresh
+                    }
+                }
+                await client.recordDecodeFailure(for: bundleName)
+                return nil
+            }.value
+
+            guard let self else { return nil }
+            self.inFlightAppCenterIconLoads.removeValue(forKey: bundleName)
+            guard let cgImage else { return nil }
+
+            let image = NSImage(
+                cgImage: cgImage,
+                size: NSSize(width: cgImage.width, height: cgImage.height)
+            )
+            let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+            self.appCenterIconMemoryCache.setObject(image, forKey: bundleName as NSString, cost: cost)
+            return image
+        }
+
+        inFlightAppCenterIconLoads[bundleName] = task
+        return await task.value
+    }
+
+    private nonisolated static func decodeIconCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+              cgImage.width > 0,
+              cgImage.height > 0
+        else {
+            return nil
+        }
+        return cgImage
     }
 
     private func refreshAppCenterInternal(userInitiated: Bool) async {
