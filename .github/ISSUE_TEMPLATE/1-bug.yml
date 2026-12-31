@@ -1,82 +1,85 @@
-name: Something does not work / 不具合 / 问题
-description: A fault in Droidmony, or in HarmonyOS running in it. / DroidmonyやHarmonyOSが正しく動かない / Droidmony或HarmonyOS工作不正常
+name: Bug report / 问题反馈
+description: Report a bug in Macmony or in HarmonyOS PC running inside it. / 反馈 Macmony 或其中运行的 HarmonyOS PC 问题
 labels: [bug, needs triage]
 body:
   - type: markdown
     attributes:
       value: |
-        English, Japanese or Chinese. One fault per issue, please. / 日本語でも英語でも書けます。1つのissueには、不具合を1つだけ書いてください。 / 可以使用中文。每个issue只写一个问题。
+        English and Simplified Chinese are both welcome. Please report one issue per ticket.
+        欢迎使用中文或英文反馈，每个 Issue 请只描述一个问题。
   - type: checkboxes
     id: before
     attributes:
-      label: Before you send it / 送る前に / 提交之前
+      label: Before submitting / 提交之前
       options:
-        - label: I looked for the same fault in the [list of what is not supported yet](https://github.com/NarYuki/Droidmony#not-supported-yet) and in the [issues](https://github.com/NarYuki/Droidmony/issues?q=is%3Aissue). / [未対応の機能](https://github.com/NarYuki/Droidmony/blob/main/README.ja.md#未対応これから)と[ほかのissue](https://github.com/NarYuki/Droidmony/issues?q=is%3Aissue)に、同じ不具合がないことを確認しました。 / 我已确认[尚未支持的功能](https://github.com/NarYuki/Droidmony/blob/main/README.zh.md#尚未支持)和其他issue中没有相同的问题。
+        - label: I checked [Known Limitations](https://github.com/HongyuS/Macmony#known-limitations) ([当前局限](https://github.com/HongyuS/Macmony/blob/main/README.zh.md#当前局限)) and existing [issues](https://github.com/HongyuS/Macmony/issues?q=is%3Aissue) for duplicates. / 我已确认[当前局限](https://github.com/HongyuS/Macmony/blob/main/README.zh.md#当前局限)和现有 Issue 中没有相同问题。
           required: true
-        - label: It happens with the newest Droidmony. / 最新のDroidmonyで起きることを確認しました。 / 我已确认在最新版Droidmony中会出现。
+        - label: I reproduced this on the latest version of Macmony. / 我已在最新版 Macmony 上复现此问题。
           required: true
   - type: dropdown
     id: where
     attributes:
-      label: Where / 起きる場面 / 出现在哪里
+      label: Area / 出现场景
       options:
-        - Making or upgrading a container / コンテナの作成・更新 / 创建和更新容器
-        - Start, sleep, power off / 起動・スリープ・電源オフ / 启动、休眠、关机
-        - Screen, flicker, speed / 表示・ちらつき・速度 / 显示、闪烁、速度
-        - Sound, microphone, camera / 音・マイク・カメラ / 声音、麦克风、相机
-        - Network, SIM, battery, time / 通信・SIM・電池・時刻 / 网络、SIM卡、电池、时间
-        - Touch, keyboard, menu / タッチ・キーボード・メニュー / 触摸、键盘、菜单
-        - Apps, HAP packages, HUAWEI ID / アプリ・HAP・HUAWEI ID / 应用、HAP、HUAWEI ID
-        - Droidmony's own pages / Droidmonyの画面 / Droidmony的界面
-        - Something else / その他 / 其他
+        - First-run setup, firmware install, or disk storage / 首次安装、固件部署或磁盘存储
+        - Boot, pause/resume, or shutdown / 启动、暂停恢复或关机
+        - Display, GPU, Metal, HDR, or 120 Hz / 显示、GPU、Metal、HDR 或 120 Hz
+        - Audio, microphone, or camera / 音频、麦克风或摄像头
+        - Network, battery, timezone, USB, or shared folder / 网络、电池、时区、USB 或共享文件夹
+        - Mouse, trackpad, keyboard, IME, or clipboard / 鼠标、触控板、键盘、输入法或剪贴板
+        - Apps, HAP/HSP sideloading, or HUAWEI ID / 应用、HAP/HSP 侧载或 HUAWEI ID
+        - Macmony app UI or Settings / Macmony 应用界面或设置
+        - Something else / 其他
     validations: { required: true }
   - type: textarea
     id: what
     attributes:
-      label: What happens / 何が起きるか / 发生了什么
-      description: And what you expected instead. / 本来どうなるはずだったかも書いてください。 / 也请写明本来应该是怎样的。
+      label: What happened / 发生了什么
+      description: Describe the observed behavior and what you expected instead. / 请说明实际现象以及您预期的正常行为。
     validations: { required: true }
   - type: textarea
     id: steps
     attributes:
-      label: How to make it happen / 再現手順 / 重现步骤
+      label: Steps to reproduce / 复现步骤
       value: "1. \n2. \n3. "
     validations: { required: true }
   - type: dropdown
     id: often
     attributes:
-      label: How often / 起きる頻度 / 出现频率
-      options: [Always / 毎回 / 每次, Now and then / ときどき / 有时, Only once so far / 1回だけ / 只有一次]
+      label: Frequency / 出现频率
+      options:
+        - Always / 每次必现
+        - Sometimes / 偶发
+        - Only once so far / 仅出现过一次
     validations: { required: true }
   - type: input
-    id: phone
+    id: mac
     attributes:
-      label: Phone and chip / スマホの機種とSoC / 手机型号和芯片
-      placeholder: Galaxy S26, Snapdragon 8 Elite Gen 5
+      label: Mac model and Apple Silicon chip / Mac 机型与 Apple Silicon 芯片
+      placeholder: MacBook Pro 16-inch, M4 Max
     validations: { required: true }
   - type: input
-    id: android
+    id: macos
     attributes:
-      label: Android and its version / Androidのバージョン / Android版本
-      placeholder: Android 17 (One UI 9)
+      label: macOS version / macOS 版本
+      placeholder: macOS 27.0
     validations: { required: true }
   - type: input
     id: version
     attributes:
-      label: Droidmony's version / Droidmonyのバージョン / Droidmony版本
-      placeholder: 0.1.0
+      label: Macmony version / Macmony 版本
+      placeholder: 0.3.0
     validations: { required: true }
   - type: input
     id: firmware
     attributes:
-      label: Firmware in the container / コンテナのファームウェア / 容器的固件
-      placeholder: Pura 70 Pro+ 7.0.0.107
+      label: HarmonyOS PC firmware / HarmonyOS PC 固件版本
+      placeholder: MateBook Pro (HAD-W24) 7.0.0.105 SP10
     validations: { required: true }
   - type: textarea
     id: logs
     attributes:
-      label: Logs, pictures / ログと画像 / 日志和图片
+      label: Diagnostics, logs, and screenshots / 诊断报告、日志与截图
       description: |
-        In Droidmony: the container › Logs › ⋮ › Save all logs. Drop the zip here. It may contain the name of your network, the container's serial number or names of your files: look through it first.
-        Droidmonyで、コンテナ › ログ › ⋮ ›「すべてのログを保存」を選び、できたzipをここに貼り付けてください。ネットワーク名、コンテナのシリアル番号、ファイル名などが含まれる場合があります。送る前に中を確認してください。
-        在Droidmony中选择：容器 › 日志 › ⋮ ›“保存所有日志”，然后把生成的zip拖到这里。其中可能包含网络名称、容器的序列号或文件名，提交前请先检查内容。
+        In Macmony, choose **Help › Export Diagnostics…** (or click **Export Diagnostics** on the error screen) and drag the generated `.zip` here. Diagnostics scrub common personal paths and identifiers, but please review the archive before uploading.
+        在 Macmony 中选择 **帮助 › 导出诊断报告…**（或在错误界面点击“导出诊断报告”），将生成的 `.zip` 拖入此处。诊断包会自动脱敏常见本机路径与标识，但上传前仍建议检查内容。

@@ -188,7 +188,7 @@ struct MacmonyDispFrameHeader {
     uint32_t width;
     uint32_t height;
     uint32_t stride;
-    uint32_t ohos_format; // protocol/disp.h: 12=RGBA8888, 11=RGBX8888, 20=BGRA8888, 3=RGB565
+    uint32_t ohos_format; // OHOS pixel format: 12=RGBA8888, 11=RGBX8888, 20=BGRA8888, 3=RGB565
     uint32_t flags;
     uint32_t pixel_bytes; // == stride * height
     uint32_t reserved[2];

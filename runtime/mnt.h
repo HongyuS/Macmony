@@ -1,5 +1,5 @@
 // The mounts that everybody sees. storage_daemon puts a user's files together from about 25 of them ("/storage/media/100/local" is really "/data/service/el2/100/hmdfs/account"),
-// among them HarmonyOS' own file systems hmdfs (the files of all devices of an account in one tree) and sharefs (the same files with other rights). An app of Android can mount nothing,
+// among them HarmonyOS' own file systems hmdfs (the files of all devices of an account in one tree) and sharefs (the same files with other rights). Processes do not invoke real kernel mounts,
 // so the table lies in the shared memory and every path passes through it, after the table of the process (see "mounts" in sys.cc). The latest entry above a path counts.
 // Included by sys.cc and, for the test, by tests/mounts.cc
 #pragma once

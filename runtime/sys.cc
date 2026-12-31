@@ -1,8 +1,8 @@
-// The system calls that must not reach Android's kernel as they are: paths, identity, mounts, programs, signals.
+// Syscall virtualization for HarmonyOS inside the Linux microVM: paths, identity, mounts, programs, signals.
 #include "arena.h"
 #include "usb_util.h"
 // ---- paths ---- HarmonyOS' "/" is the folder ROOT. Its own absolute links were made relative when it was unpacked, so the kernel follows them.
-static const char*const realdev[]={"null","zero","full","random","urandom","tty","ptmx","fd","stdin","stdout","stderr","fuse","kgsl-3d0","mali0","dma_heap","dma_heap/system","dma_heap/system-uncached","udmabuf",0};
+static const char*const realdev[]={"null","zero","full","random","urandom","tty","ptmx","fd","stdin","stdout","stderr","fuse","dma_heap","dma_heap/system","dma_heap/system-uncached","udmabuf",0};
 // the kernel may know ROOT by another name (an app's /data/user/0/X is /data/data/X): its answers have that one
 static char kroot[256]; static int kl;
 // A device can use the system files of another one: its root then has links to folders there, and root/../base is a link to that other root. The kernel follows the links by itself;
@@ -13,12 +13,12 @@ static void kroot_get(){ i64 f=sc(N_openat,-100,(u64)root,010000000|02000000,0);
 struct Path{ char b[560]; const char*p; };
 static bool digit(char c){ return c>='0'&&c<='9'; }
 static char*num(char*w,u64 v){ char t[24]; int k=0; do t[k++]='0'+v%10; while(v/=10); while(k)*w++=t[--k]; return w; }
-// a process of ours: it runs this runtime. HarmonyOS' init and its services may signal nobody else on the phone.
+// a process of ours: it runs this runtime. HarmonyOS' init and its services may signal nobody outside the container.
 static bool ours(i64 pid){ char b[40],l[256]; static char me[256]; static i64 ml; if(!ml)ml=sc(N_readlinkat,-100,(u64)"/proc/self/exe",(u64)me,255); memcpy(b,"/proc/",6); char*w=num(b+6,pid); memcpy(w,"/exe",5); i64 n=sc(N_readlinkat,-100,(u64)b,(u64)l,255); return n==ml&&n>0&&!memcmp(l,me,n); }
 static i64 real_pid(i64 p){ return p==1&&arena_have()&&A->init_pid?A->init_pid:p; } static i64 seen_pid(i64 p){ return p>1&&arena_have()&&p==A->init_pid?1:p; }
 static bool may_kill(i64 p){ if(p>0)return ours(p); if(p==-1)return false; i64 g=p?-p:sc(155,0); return ours(g); }
 static bool dotdot(const char*p){ for(;*p;p++)if(p[0]=='/'&&((p[1]=='.'&&((p[2]=='.'&&(p[3]=='/'||!p[3]))||p[2]=='/'||!p[2]))||p[1]=='/'))return true; return false; }
-// ---- mounts ---- HarmonyOS gives every app a file tree of its own: a new root with about 130 bind mounts. An app of Android may not mount, so each process has a table
+// ---- mounts ---- HarmonyOS gives every app a file tree of its own: a new root with about 130 bind mounts. Each process tracks its own virtual mount table
 // of them: a path belongs to the latest mount above it, everything else lies in the new root. Children inherit the table (ordinary memory), a new program gets it as a file.
 struct Mnt{ u32 t,s; u16 tl,sl; }; struct Ns{ u32 n,used; u32 rl; char r[256]; Mnt m[512]; char x[88<<10]; }; static Ns*ns;
 static bool under(const char*g,const char*t,int l){ return !memcmp(g,t,l)&&(!g[l]||g[l]=='/'); }
@@ -64,13 +64,13 @@ static i64 pivot(const char*nr){ char d[256],q[600]; if(!arena_have()||mypid()==
 static const char*name(long n){ switch(n){
 #define C(n,s) case n:return s;
 C(17,"getcwd")C(29,"ioctl")C(34,"mkdirat")C(35,"unlinkat")C(36,"symlinkat")C(38,"renameat")C(40,"mount")C(43,"statfs")C(48,"faccessat")C(49,"chdir")C(53,"fchmodat")C(54,"fchownat")C(56,"openat")C(78,"readlinkat")C(79,"newfstatat")C(80,"fstat")C(134,"sigaction")C(135,"sigprocmask")C(167,"prctl")C(174,"getuid")C(200,"bind")C(203,"connect")C(221,"execve")C(222,"mmap")C(291,"statx")C(439,"faccessat2") } return "call"; }
-// ---- identity ---- everything here belongs to one Android uid; HarmonyOS sees the uids it has set (inherited by fork, handed on by exec)
+// ---- identity ---- processes share a single Linux host uid; HarmonyOS sees its virtual uids (inherited by fork, handed on by exec)
 static u32 myuid=~0u;
 static u32 real_uid(){ if(myuid==~0u)myuid=(u32)sc(N_getuid); return myuid; }
 struct St{ u64 dev,ino; u32 mode,nlink,uid,gid; u64 rdev; };
 // a pipe with the sticky bit is an input device: the app writes the events into it (see dev.cc); its number is in the lowest bits
 static i64 own(i64 r,u64 st){ if(r==0&&st){ St*s=(St*)st; if((s->mode&0171000)==0011000){ s->rdev=13<<8|(64+(s->mode&7)); s->mode=020660; } if(s->uid==real_uid()){ s->uid=0; s->gid=0; } } return r; }
-// ---- sockets ---- Android lets an app make no socket files outside its own folder and names may be only 108 long: a path becomes a name
+// ---- sockets ---- Unix socket paths are mapped to abstract names (108-byte sun_path limit)
 // without a file ("abstract"), and an ordinary file stands where the socket would be, for chmod, access and unlink.
 struct Sun{ u16 fam; char p[108]; };
 static u64 inst(){ return arena_have()?A->magic:0; }
@@ -87,14 +87,14 @@ static i64 do_exec(const char*g,char**av,char**ev){ Path p; int e=tr(g,p); if(e)
   else { if(*(u32*)h!=0x464c457f)return -8; v[k++]=g; v[k++]=ac?av[0]:g; for(int j=1;j<ac;j++)v[k++]=av[j]; } v[k]=0;
   ctx_pending(); arena_exec(); return sc(N_execve,(u64)exe,(u64)v,(u64)ev); }
 static i64 setid_(long nr,u64*x){ auto one=[](u32&d,u64 v){ if((u32)v!=~0u)d=(u32)v; }; switch(nr){ case 146:ids.r=ids.e=ids.s=x[0]; break; case 144:ids.gr=ids.ge=ids.gs=x[0]; break; case 145:one(ids.r,x[0]);one(ids.e,x[1]);ids.s=ids.e; break; case 143:one(ids.gr,x[0]);one(ids.ge,x[1]);ids.gs=ids.ge; break; case 147:one(ids.r,x[0]);one(ids.e,x[1]);one(ids.s,x[2]); break; case 149:one(ids.gr,x[0]);one(ids.ge,x[1]);one(ids.gs,x[2]); break; } return 0; }
-// ---- who goes first ---- Nice values are all Android leaves an app; the groups by which Huawei's kernel holds back what is not seen do nothing here. init gives -20 to a dozen services and to appspawn, and every app
+// ---- who goes first ---- Scheduling priority maps to Linux nice values; HarmonyOS cgroup/QOS hints are tracked in shared memory. init gives -20 to a dozen services and to appspawn, and every app
 // would inherit it: advertising and push would go before the home screen, which asks for -10 to -15 itself, before the pictures (-8) and the sound.
 static bool runs(const char*w){ extern const char*prog; int n=strlen(prog),l=strlen(w); return n>=l&&eq(prog+n-l,w); }
 static i64 rank(u64 which,u64 who,i32 v){ if(v<-15&&!runs("/hdf_devhost"))v=ids.e>=10000?-10:-5; return sc(140,which,who,(u64)(i64)v); } // a driver's threads ask for themselves, and briefly
 static i64 real_time(u64 tid,u32 how,i64 r){ how&=0xff; if(r==-EPERM&&(how==1||how==2)&&runs("/hdf_devhost"))sc(140,0,tid,(u64)(i64)-15); return r==-EPERM||r==-13?0:r; }
 static i64 setid(long nr,u64*x){ const bool was=ids.e>=10000; i64 r=setid_(nr,x); if(!was&&ids.e>=10000&&sc(141,0,0)>20)sc(140,0,0,0); task_note(); return r; } // an app begins like any other
 struct Ucred{ u32 pid,uid,gid; }; static void fix_cred(Ucred*c){ if(Task*t=task_find(c->pid)){ c->uid=t->uid; c->gid=t->gid; } c->pid=(u32)seen_pid(c->pid); }
-// HarmonyOS' labels on files (SELinux): Android's own label must stay, so theirs are kept beside it under another name; nothing enforces them. nr: set 5 6 7, get 8 9 10
+// HarmonyOS' SELinux file labels are stored under user.msh.selinux xattrs; nothing enforces them. nr: set 5 6 7, get 8 9 10
 static i64 label(long nr,u64 f,u64*x){ const char*n=(const char*)x[1]; bool se=eq(n,"security.selinux"),done=eq(n,"security.sehash"); static const char un[]="user.msh.selinux",no[]="u:object_r:unlabeled:s0"; if(done)return sc(nr,f,(u64)"user.msh.sehash",x[2],x[3],x[4]); /* on a folder: labelled by these rules already. Without it init labels all of /data anew at each start, 20 s of matching patterns */ if(nr<8){ if(se&&x[3]<200)sc(nr,f,(u64)un,x[2],x[3],0); return 0; }
   if(!se)return sc(nr,f,(u64)n,x[2],x[3]); i64 r=sc(nr,f,(u64)un,x[2],x[3]); if(r>0||r==-34)return r; if(r==-ENOENT||r==-EBADF)return r; if(!x[3])return sizeof no; if(x[3]<sizeof no)return -34; memcpy((void*)x[2],no,sizeof no); return sizeof no; }
 // control groups: a new directory of the kernel's memory groups is born with its files, and can be removed with them inside. Ours are plain files: the settings are kept, nothing acts on them
@@ -113,7 +113,7 @@ static bool profile_path(const char*g){ return pre(g,"/data/service/el1/public/p
 static bool fd_is_profile(u64 fd,const char*rel=0){ char l[48],g[512]; memcpy(l,"/proc/self/fd/",14); *num(l+14,fd)=0; i64 n=sc(N_readlinkat,-100,(u64)l,(u64)g,500); if(n<=0)return false; g[n]=0; n=back(g,n); g[n]=0; if(rel&&rel[0]){ if(g[n-1]!='/')g[n++]='/'; int rl=strlen(rel); if(n+rl>=512)return false; memcpy(g+n,rel,rl+1); } return profile_path(g); }
 static bool is_profile_target(i64 dirfd,const char*p,const char*orig){ if(pre(p,root))return profile_path(p+rootlen); return dirfd>=0&&orig&&orig[0]!='/'&&fd_is_profile((u64)dirfd,orig); }
 // HarmonyOS sets 0655 (missing owner +x) on /data/service/el1/public/profiles and its bundle subdirs;
-// real root ignores that via CAP_DAC_OVERRIDE, whereas Droidmony runs as one unprivileged Android uid.
+// real root ignores that via CAP_DAC_OVERRIDE, whereas msh runs processes under one unprivileged uid.
 static u64 profile_mode(i64 dirfd,const char*p,const char*orig,u64 m,bool must_be_dir){
   if((m&0700)==0700||!is_profile_target(dirfd,p,orig))return m;
   if(must_be_dir){ u8 sb[128]; if(sc(79,dirfd,(u64)p,(u64)sb,0x100)||(((St*)sb)->mode&0170000)!=0040000)return m; }
@@ -127,10 +127,10 @@ static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   case 27:{ P(1); return sc(27,x[0],(u64)p1.p,x[2]); }
   case 33:{ P(1); i64 r=sc(33,x[0],(u64)p1.p,x[2],x[3]); const u64 k=(x[2]>>12)&15; if((r!=-13&&r!=-1)||(k!=1&&k!=12))return r; i64 f=sc(N_openat,x[0],(u64)p1.p,0301|02000000,0600); if(f>=0)sc(N_close,f); return f<0?f:0; }
   case 53:{ Path p1; if(int e=tr((const char*)x[1],p1,true))return e; u64 m=profile_mode((i64)x[0],p1.p,(const char*)x[1],x[2],true); return sc(53,x[0],(u64)p1.p,m); } case 34: case 35:{ P(1); u64 m=nr==34?profile_mode((i64)x[0],p1.p,(const char*)x[1],x[2],false):x[2]; i64 r=sc(nr,x[0],(u64)p1.p,m); return pre(p1.p,root)&&pre(p1.p+rootlen,"/dev/")?group(nr,p1.p,m,r):r; } case 48:{ P(1); return sc(48,x[0],(u64)p1.p,x[2]); }
-  // Android refuses faccessat2 to apps; without it HarmonyOS' C library says EINVAL to AT_SYMLINK_NOFOLLOW, and the installer then leaves the old files of an app in place
+  // Emulate faccessat2 AT_SYMLINK_NOFOLLOW so HarmonyOS' musl does not get EINVAL and the installer can remove old app files
   case 439:{ P(1); i64 r=sc(nr,x[0],(u64)p1.p,x[2],x[3]); if(r!=-ENOSYS||(x[2]&~7ul)||(x[3]&~0x1300ul))return r; if(x[3]&0x1000&&p1.p&&!p1.p[0])return r;
     if(x[3]&0x100){ u8 sb[128]; if(i64 e=sc(79,x[0],(u64)p1.p,(u64)sb,0x100))return e; if(!x[2]||(((St*)sb)->mode&0170000)==0120000)return 0; } return sc(48,x[0],(u64)p1.p,x[2]); }
-  case 85:{ u64 c=x[0]; if(c==8||c>11)c=0; else if(c==9)c=7; if(x[0]>9)say("msh: clock %d\n",x[0]); return sc(85,c,x[1]); } // clocks that wake the phone from sleep: Android gives them only to the system, so they run without waking
+  case 85:{ u64 c=x[0]; if(c==8||c>11)c=0; else if(c==9)c=7; if(x[0]>9)say("msh: clock %d\n",x[0]); return sc(85,c,x[1]); } // map wake-alarm clocks to non-waking monotonic/boottime equivalents
   case 88: case 291:{ P(1); i64 r=sc(nr,x[0],(u64)p1.p,x[2],x[3],x[4]); if(nr==291&&!r)((u64*)x[4])[7]|=0x100000; return r; } // the file system says it can seal files (see dev_ioctl)
   case 54:{ P(1); return sc(N_faccessat,x[0],(u64)p1.p,0); } case 55: return 0; case 52:{ u64 m=x[1]; if((m&0700)!=0700){ u8 sb[128]; if(!sc(N_fstat,x[0],(u64)sb)&&(((St*)sb)->mode&0170000)==0040000&&fd_is_profile(x[0]))m|=0700; } return sc(52,x[0],m); }
   case 36:{ P(0); P(2); return sc(36,(u64)p0.p,x[1],(u64)p2.p); }
@@ -177,7 +177,7 @@ static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   case 134:{ if(x[0]==31){ if(x[2])memset((void*)x[2],0,32); return 0; } if(!x[1])return sc(134,x[0],0,x[2],x[3]); u64 a[4]; memcpy(a,(void*)x[1],32); a[3]&=~(1ul<<30); return sc(134,x[0],(u64)a,x[2],x[3]); }
   case 135:{ if(!x[1])return sc(135,x[0],0,x[2],x[3]); u64 m=*(u64*)x[1]; if(x[0]!=1)m&=~(1ul<<30); return sc(135,x[0],(u64)&m,x[2],x[3]); }
   case 90:{ if(x[1]){ u32*d=(u32*)x[1]; bool r=ids.e==0; for(int i=0;i<2;i++){ d[i*3]=r?~0u:0; d[i*3+1]=r?~0u:0; d[i*3+2]=0; } } else *(u32*)x[0]=0x20080522; return 0; } case 91: return 0;
-  case 170: return x[0]?-EPERM:0; // the zone the kernel is told is for nobody here, but HarmonyOS takes its own only if that worked; the clock itself is Android's
+  case 170: return x[0]?-EPERM:0; // timezone is managed via HarmonyOS time service; guest clock follows host wall time
   case 140:{ i64 r=rank(x[0],x[1],(i32)x[2]); return r==-EPERM||r==-13?0:r; } case 119: return real_time(x[0],(u32)x[1],sc(119,x[0],x[1],x[2])); case 103: case 118:{ i64 r=sc(nr,x[0],x[1],x[2]); return r==-EPERM||r==-13?0:r; } case 142: say("msh: %d asks for a restart (%x)\n",(u64)mypid(),x[2]); if(arena_have()&&A->init_pid){ if(A->init_pid==mypid())sc(N_exit_group,(u32)x[2]==0x4321fedc?43:42); sc(129,A->init_pid,9); } return 0; // the end of init is the app's sign to start again
   case 143: case 144: case 145: case 146: case 147: case 149: return setid(nr,x); case 151:{ u32 o=ids.e; if((u32)x[0]!=~0u)ids.e=x[0]; return o; } case 152:{ u32 o=ids.ge; if((u32)x[0]!=~0u)ids.ge=x[0]; return o; }
   case 148: *(u32*)x[0]=ids.r;*(u32*)x[1]=ids.e;*(u32*)x[2]=ids.s; return 0; case 150: *(u32*)x[0]=ids.gr;*(u32*)x[1]=ids.ge;*(u32*)x[2]=ids.gs; return 0;
@@ -194,7 +194,7 @@ static i64 go(u64*x){ long nr=x[8]; if(i64 r;from_cwd(x,r))return r; switch(nr){
   // A program's own seccomp filter is accepted but not installed: it would judge this runtime's calls instead of the program's. Asking without a filter must fail like
   // Linux does (EFAULT = "available"); ArkWeb's page process ends itself at once when the sandbox looks unavailable.
   case 167:{ int o=(int)x[0]; if(o==15&&x[1]&&(pre((const char*)x[1],"storage_manager")||pre((const char*)x[1],"storage_space_m")))is_storage_mgr=true; if(o==22)return x[1]==2&&!x[2]?-14:0; if(o==38)return 0; if(o==23||o==24||o==47||o==28||o==8||o==35)return o==23?1:0; if(o==27)return 0; return sc(167,x[0],x[1],x[2],x[3],x[4]); } case 277: return x[0]==1&&!x[2]?-14:0;
-  // Android does not let an app listen to the kernel's network news (netlink groups): the socket stays silent instead, questions asked on it are still answered
+  // Virtualized netlink route sockets stay silent for kernel multicast groups while answering HarmonyOS queries in net.cc
   case 200:{ i64 q; if(net_bind(x,false,q))return q; q=with_sun(nr,x,1,2); if(q==-13||q==-1){ int dom=0; u32 l=4; if(!sc(209,x[0],1,39,(u64)&dom,(u64)&l)&&dom==16)return 0; } return q; } case 203:{ i64 r; if(net_bind(x,true,r))return r; return with_sun(nr,x,1,2); } case 206:{ i64 r; if(net_send(x,r))return r; } return x[4]?with_sun(nr,x,4,5):sc(206,x[0],x[1],x[2],x[3],0,0);
   case 204: case 205:{ i64 r=sc(nr,x[0],x[1],x[2]); if(!r&&x[1]){ unsun(x[1],(u32*)x[2]); net_name(x[0],x[1],(u32*)x[2],nr==204); } return r; }
   case 211:{ i64 z; if(net_sendmsg(x,z))return z; u64 h[7]; memcpy(h,(void*)x[1],56); if(!h[0])return sc(211,x[0],x[1],x[2]); Sun o; char g[110]; u64 len=(u32)h[1]; h[0]=sun(h[0],len,o,g); h[1]=len; return sc(211,x[0],(u64)h,x[2]); }

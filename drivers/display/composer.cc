@@ -1,6 +1,6 @@
-// The display: replaces the vendor's libdisplay_composer_vdi_impl. One screen, whose frames go to Android as shared buffers, without a copy (native/screen.cc, protocol/disp.h).
-// A single full-screen layer is shown directly. Several (the user interface and videos below it) are put together by Android. What it cannot do
-// (rotated layers) goes back to render_service for GPU composition.
+// The display composer: replaces the vendor's libdisplay_composer_vdi_impl.
+// Streams frames, zero-copy virtio-gpu scanout resource IDs, HDR/EDR metadata,
+// hardware cursor updates, and dynamic resize events to the macOS host over AF_VSOCK.
 #include "link.h"
 #include "ohos.h"
 #include "vsock_disp.h"
@@ -12,11 +12,11 @@ struct Rect { int x,y,w,h; };
 struct Mode { int w,h; u32 rate; int id; }; struct ModeExt { int w,h; u32 rate; int id; u64 group; };
 struct Cap { u64 name[3]; int type; u32 phyw,phyh,layers,virt; bool wb; u32 nprop; Vec<u64> props; };
 struct Layer { bool used,wanted_client,told,premul; int type,info_type; Rect dst,crop; u32 z; int fence; int buf_fd; u64 buf_dev,buf_ino; NB nb; bool has; int last; u32 alpha,blend,color; int tr; float over; };
-enum { MAXL=12 }; struct Frame { NB nb; int fb_fd; int fence; u64 seq; u32 n; PL l[MAXL]; int fences[MAXL]; float over[MAXL]; int gamut; bool use_mhdr_gain; u32 log_w; u32 log_h; }; // over: disp.h
+struct Frame { NB nb; int fb_fd; int fence; u64 seq; float over; int gamut; bool use_mhdr_gain; u32 log_w; u32 log_h; };
 typedef void(*vblank_t)(u32,u64,void*); typedef void(*hot_t)(u32,bool,void*); typedef void(*mode_t_)(u32,u64,void*);
 static int SW=3120,SH=2080,HZ=60,DPI=264; static int BOOT_SW=0,BOOT_SH=0,BOOT_DPI=220,PHY_W=0,PHY_H=0; static u32 active_mode=0; static pthread_mutex_t M=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t CV=PTHREAD_COND_INITIALIZER; static bool started;
 static hot_t hot_cb; static void*hot_ud; static u32 resize_gen; static u32 resize_applied_gen;
-static bool use_vsock; static int vsock_fd=-1; static pthread_mutex_t vsock_tx_lock=PTHREAD_MUTEX_INITIALIZER; static u64 vsock_done_seq;
+static int vsock_fd=-1; static pthread_mutex_t vsock_tx_lock=PTHREAD_MUTEX_INITIALIZER; static u64 vsock_submits; static u64 vsock_done_seq;
 static pthread_mutex_t vsync_mu=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t vsync_cv=PTHREAD_COND_INITIALIZER; static u64 vsync_pending_ts; static bool vsync_pending;
 static pthread_mutex_t cursor_mu=PTHREAD_MUTEX_INITIALIZER;
 static int cursor_map_fd=-1; static void*cursor_map_ptr=nullptr; static size_t cursor_map_size=0;
@@ -81,7 +81,7 @@ static void disp_prof_maybe_log(u64 t_now){
   disp_prof_rtt.reset(); disp_prof_send.reset(); disp_prof_fence.reset();
   disp_prof_frames=0; disp_prof_fence_fds=0; disp_prof_win_ns=t_now;
 }
-static Layer L[65]; static NB fb; static int fbfd=-1,fbfence=-1; static bool hasfb,fb_fresh,use_layer; static u32 shown,active_cursor,nstack,stack[MAXL]; static u32 power=0,light=255; static int active_gamut=4; static float display_over=0.0f; static float backlight_over=0.0f; static Frame Qf[16]; static u32 qh,qt; static vblank_t vb; static void*vbd; static bool vson; static u32 vseq; static u64 frames;
+static Layer L[65]; static NB fb; static int fbfd=-1,fbfence=-1; static bool hasfb,fb_fresh,use_layer; static u32 shown,active_cursor; static u32 power=0,light=255; static int active_gamut=4; static float display_over=0.0f; static float backlight_over=0.0f; static Frame Qf[16]; static u32 qh,qt; static vblank_t vb; static void*vbd; static bool vson; static u32 vseq; static u64 frames;
 static bool cursor_sent_visible=false; static int cursor_sent_x=0, cursor_sent_y=0;
 static u32 cursor_sent_w=0, cursor_sent_h=0, cursor_sent_stride=0, cursor_sent_fmt=0; static u64 cursor_sent_hash=0;
 static u32 last_zc_res_id=0, last_zc_w=0, last_zc_h=0, last_zc_fmt=0, last_zc_cs=0, last_zc_edr=0, last_zc_log_w=0, last_zc_log_h=0;
@@ -153,23 +153,7 @@ static void apply_host_caps_locked(const MacmonyDispCapabilities& caps) {
     }
   }
 }
-// The service copies every fence it gets from here into its answer and leaves the original open: two a frame, so after 16384 frames the process had no
-// file numbers left, no frame could be committed and the screen flickered between old buffers. So the fences are closed here, 16 frames after they were
-// handed out, and only if the number still is that very fence (the kernel names it "...-SEQ").
-struct SyncInfo { char name[32]; int status; u32 flags,n,pad; u64 p; }; static struct Given { int fd; u64 seq,at; } given[256]; static u32 gh,gt;
-// This kernel's name is longer than the field, so the number is cut off, and a finished fence has another name altogether: by the name nothing was ever closed, and after
-// some minutes of use the file numbers ran out.
-// So every fence gets a mark of its own when it is handed out: the signal number of its open file (F_SETSIG), which nothing uses.
-static int mark(u64 seq){ return 33+(int)(seq%30); }
-static bool is_fence(int fd,u64 seq,int*status){ SyncInfo i; memset(&i,0,sizeof i); if(ioctl(fd,_IOWR('>',4,SyncInfo),&i)||fcntl(fd,11)!=mark(seq))return false; *status=i.status; return true; }
-static void reap(){ while(gt!=gh){ Given&g=given[gt&255]; int st=0; if(gh-gt<250&&g.at+16>frames)return; if(is_fence(g.fd,g.seq,&st)){ if(!st&&gh-gt<250)return; close(g.fd); } gt++; } }
-static int hand(u64 seq){ reap();
-  int fd=seq_fd(seq); if(fd<0)return fd;
-  fcntl(fd,10,mark(seq));
-  given[gh++&255]={fd,seq,frames}; return fd; } // M is held
-// The Android app shows the buffers themselves; the fences of the drawings go with them, nobody waits here. Its answers: a beat for every refresh and the number of the latest frame on the screen.
 static u64 vsync_last;
-static void put(DMsg&m,const PL&p,int fence,int*fds,int&nf){ DLayer&d=m.l[m.n++]; memset(&d,0,sizeof d); d.ino=p.nb.off; memcpy(d.dst,p.dst,16); memcpy(d.crop,p.crop,16); d.alpha=(float)p.alpha/255; d.fmt=p.nb.fmt; d.flags=p.flags|(p.blend==0||p.nb.fmt==11||p.nb.fmt==3?2:0); d.color=p.color; d.fence=-1; if(fence>=0){ d.fence=nf; fds[nf++]=fence; } }
 static int vsock_connect_host(){
   int s=socket(AF_VSOCK,SOCK_STREAM|SOCK_CLOEXEC,0);
   if(s<0)return -1;
@@ -270,7 +254,7 @@ static bool vsock_send_packet(const MacmonyDispHeader&h,const void*p1,size_t n1,
   const bool edr_active = host_edr_active_locked();
   const float max_headroom = host_caps.current_edr_headroom;
   pthread_mutex_unlock(&M);
-  float eff_over = f.over[0];
+  float eff_over = f.over;
   if (f.use_mhdr_gain) {
     if (mhdr.magic == kMacmonyHdrMetaMagic && mdisp_is_finite_f32(mhdr.edr_gain) &&
         mhdr.edr_gain >= 0.99f && mhdr.edr_gain <= 16.0f) {
@@ -389,29 +373,28 @@ static bool vsock_send_packet(const MacmonyDispHeader&h,const void*p1,size_t n1,
     pthread_mutex_unlock(&M);
   }
 }
-static void*show(void*){ pthread_mutex_lock(&M); for(;;){ while(qh==qt)pthread_cond_wait(&CV,&M); Frame f=Qf[qt&15]; pthread_mutex_unlock(&M);
-  if(use_vsock){ vsock_show_frame(f); pthread_mutex_lock(&M); qt++; pthread_cond_broadcast(&CV); continue; }
-  DMsg m; memset(&m,0,D_HEAD); m.type=D_SHOW; m.seq=f.seq; int fds[D_MAXL+1],nf=0;
-  if(f.n)for(u32 i=0;i<f.n;i++){ put(m,f.l[i],f.fences[i],fds,nf); m.l[m.n-1].over=f.over[i]; } else { PL p; memset(&p,0,sizeof p); p.nb=f.nb; p.dst[2]=SW; p.dst[3]=SH; p.crop[2]=(int)f.nb.w; p.crop[3]=(int)f.nb.h; p.alpha=255; p.flags=2; put(m,p,f.fence,fds,nf); m.l[0].over=f.over[0]; }
-  if(!d_send(X.s,m,D_HEAD+m.n*sizeof(DLayer),fds,nf))seq_done(f.seq); for(int i=0;i<nf;i++)close(fds[i]); if(f.fb_fd>=0)close(f.fb_fd); pthread_mutex_lock(&M); qt++; pthread_cond_broadcast(&CV); } return nullptr; }
+static void*show(void*){
+  pthread_mutex_lock(&M);
+  for(;;){
+    while(qh==qt)pthread_cond_wait(&CV,&M);
+    Frame f=Qf[qt&15];
+    pthread_mutex_unlock(&M);
+    vsock_show_frame(f);
+    pthread_mutex_lock(&M);
+    qt++;
+    pthread_cond_broadcast(&CV);
+  }
+  return nullptr;
+}
 static void told(u64 t){
   pthread_mutex_lock(&M); vsync_last=now(); auto f=vson?vb:nullptr; auto d=vbd; u32 s=++vseq; pthread_mutex_unlock(&M); if(f)f(s,t,d);
 }
-// On Android displays, HarmonyOS switches between full rate and 60 Hz and rejects beats that do not match.
-static u32 android_mode; static int rates(){ return HZ>60&&HZ%60==0?2:1; } static int hz(u32 m){ return m?60:HZ; }
-static u32 want; // a second; 0: as they come
-static pthread_mutex_t BM=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t BV=PTHREAD_COND_INITIALIZER; static u64 real_at,real_len,sent,fill_from; static u32 fill_n,fill_len;
 static void tick(u64 t){
   if(__atomic_load_n(&hwc_cursor_stats_enabled,__ATOMIC_RELAXED)){
     __atomic_fetch_add(&hwc_cursor_vsync_count,1u,__ATOMIC_RELAXED);
   }
-  if(use_vsock){ told(t); return; }
-  vsync_last=now(); pthread_mutex_lock(&BM); const u64 d=t-real_at; real_at=t; if(d>4000000&&d<45000000)real_len=real_len?(real_len*3+d)/4:d; const u64 len=want?1000000000ull/want:0; bool go=true;
-  if(len&&real_len){ if(t-sent<len*3/4)go=false; const u32 n=(u32)((real_len+len/2)/len); if(n>1&&n<5&&real_len<18000000){ fill_from=t; fill_len=(u32)len; fill_n=n-1; pthread_cond_signal(&BV); } }
-  if(go)sent=t; pthread_mutex_unlock(&BM); if(go)told(t);
+  told(t);
 }
-static void*between(void*){ pthread_mutex_lock(&BM); for(;;){ while(!fill_n)pthread_cond_wait(&BV,&BM); const u64 from=fill_from,len=fill_len; const u32 n=fill_n; fill_n=0; for(u32 i=1;i<=n;i++){ const u64 at=from+len*i; pthread_mutex_unlock(&BM); const u64 x=now(); if(at>x)usleep((unsigned)((at-x)/1000)); pthread_mutex_lock(&BM); if(fill_n||real_at!=from||!want||1000000000ull/want!=len)break; sent=at; pthread_mutex_unlock(&BM); told(at); pthread_mutex_lock(&BM); } } return nullptr; }
-static int choose(u32 m){ if((int)m>=rates())return BAD; android_mode=m; pthread_mutex_lock(&BM); const u32 w=(u32)hz(m); if(w!=want)LOG(4,"HarmonyOS chooses %{public}u pictures a second",w); want=w; pthread_mutex_unlock(&BM); return OK; }
 static void update_touch_size(int w,int h){
   int fd=open("/sys/devices/virtual/input/input0/size",O_WRONLY|O_TRUNC|O_CLOEXEC);
   if(fd<0)return;
@@ -437,7 +420,6 @@ static u32 build_mode_list_locked(DisplayModeSpec* out, u32 cap) {
   int bh = BOOT_SH ? BOOT_SH : SH;
   u32 n = 0u;
   out[n++] = {bw, bh};
-  if (!use_vsock) return n;
   for (size_t i = 0; i < sizeof(kPresetModes) / sizeof(kPresetModes[0]) && n < cap; ++i) {
     int pw = kPresetModes[i].w, ph = kPresetModes[i].h;
     bool dup = false;
@@ -568,11 +550,11 @@ static void*resize_worker(void*){
     u32 mid=select_mode_for_size_locked(w,h,mw,mh);
     hot_t cb=hot_cb; void*ud=hot_ud;
     resize_applied_gen=target;
-    if(use_vsock&&vsock_done_seq<X.submits){
+    if(vsock_done_seq<vsock_submits){
       timespec ts={};
       clock_gettime(CLOCK_REALTIME,&ts);
       ts.tv_sec+=1;
-      while(vsock_done_seq<X.submits){
+      while(vsock_done_seq<vsock_submits){
         if(pthread_cond_timedwait(&CV,&M,&ts)==ETIMEDOUT)break;
       }
     }
@@ -669,14 +651,13 @@ static void*answers_vsock(void*){
   LOG(6,"vsock display host disconnected");
   for(;;){
     pthread_mutex_lock(&M);
-    vsock_done_seq=X.submits;
+    vsock_done_seq=vsock_submits;
     pthread_cond_broadcast(&CV);
     pthread_mutex_unlock(&M);
     usleep(100000);
   }
   return nullptr;
 }
-static void*answers(void*){ DMsg m; while(d_recv(X.s,m,nullptr)){ if(m.type==D_VSYNC)tick(m.seq); else if(m.type==D_DONE)seq_done(m.seq); } LOG(6,"the app is gone"); for(;;){ seq_done(X.submits); usleep(100000); } return nullptr; }
 static void*beat(void*){ for(;;){ usleep(50000); if(now()-vsync_last>200000000ull)tick(now()); } return nullptr; } // nothing on the screen: slowly on
 static bool start_vsock(){
   int s=vsock_connect_host();
@@ -686,7 +667,7 @@ static bool start_vsock(){
   if(!mdisp_send_all(s,&req,sizeof req)||!mdisp_recv_all(s,&rsp,sizeof rsp)||!mdisp_validate_header(rsp)||rsp.type!=MDISP_HELLO||rsp.payload_len!=sizeof(hello)||!mdisp_recv_all(s,&hello,sizeof hello)||!hello.width||!hello.height||!hello.hz){
     close(s); return false;
   }
-  vsock_fd=s; use_vsock=true;
+  vsock_fd=s;
   SW=(int)hello.width; SH=(int)hello.height; HZ=(int)hello.hz; DPI=hello.dpi?(int)hello.dpi:220;
   BOOT_SW=SW; BOOT_SH=SH; BOOT_DPI=DPI; PHY_W=SW; PHY_H=SH; active_mode=0;
   // Consume an immediate post-HELLO MDISP_DISPLAY_CAPS packet if already sent
@@ -720,18 +701,17 @@ static bool start_vsock(){
   LOG(4,"vsock display %{public}dx%{public}d at %{public}d Hz (%{public}d dpi, %{public}ux%{public}umm)",SW,SH,HZ,DPI,physical_mm(SW,DPI),physical_mm(SH,DPI));
   return true;
 }
-static int start(){ pthread_mutex_lock(&M);
-  const char*tr=getenv("MACMONY_DISP_TRANSPORT");
-  bool force_unix=tr&&!strcmp(tr,"unix");
-  bool force_vsock=(tr&&!strcmp(tr,"vsock"))||(getenv("MACMONY_DISP_VSOCK_PORT")!=nullptr);
+static int start(){
+  pthread_mutex_lock(&M);
   for(int i=0;!started&&i<50;i++){
-    if(!force_unix&&(force_vsock||access(MSHDISP,F_OK)!=0)){
-      if(start_vsock())break;
-      if(force_vsock){ usleep(100000); continue; }
-    }
-    if(!up()||!fences()){ usleep(100000); continue; }
-    DMsg m; memset(&m,0,D_HEAD); m.type=D_DISPLAY; if(!d_send(X.s,m,D_HEAD,nullptr,0)||!d_recv(X.s,m,nullptr)||m.type!=D_HELLO)break; SW=m.w; SH=m.h; HZ=m.hz; DPI=m.dpi; BOOT_SW=SW; BOOT_SH=SH; BOOT_DPI=DPI; PHY_W=SW; PHY_H=SH; publish_display_info(1u,SW,SH,DPI,SW,SH,DPI,SW,SH,0u); started=true; pthread_t t; pthread_create(&t,0,show,0); pthread_create(&t,0,answers,0); pthread_create(&t,0,beat,0); pthread_create(&t,0,between,0); LOG(4,"display %{public}dx%{public}d at %{public}d Hz",SW,SH,HZ);
-  } bool r=started; pthread_mutex_unlock(&M); if(!r)LOG(6,"no display: socket %{public}d, vsock %{public}d, fences %{public}u",X.s,vsock_fd,X.tl); return r?OK:FAIL; }
+    if(start_vsock())break;
+    usleep(100000);
+  }
+  bool r=started;
+  pthread_mutex_unlock(&M);
+  if(!r)LOG(6,"no display: vsock %{public}d",vsock_fd);
+  return r?OK:FAIL;
+}
 #define DEV if(dev)return BAD
 #define LAY(i) if(dev||!(i)||(i)>64||!L[i].used)return BAD; Layer&l=L[i]
 struct Guard { Guard(){ pthread_mutex_lock(&M); } ~Guard(){ pthread_mutex_unlock(&M); } };
@@ -742,31 +722,22 @@ EXPORT int SetDisplayVsyncEnabled(u32 dev,bool on){ DEV; Guard g; vson=on; pthre
 EXPORT int WaitForVBlank(u32 dev,u64*ns){ DEV; if(ns)*ns=now(); return OK; }
 EXPORT int InitDisplay(u32 dev){ DEV; return start(); } EXPORT int DeinitDisplay(u32 dev){ DEV; return OK; }
 EXPORT int GetDisplayCapability(u32 dev,Cap&c){ DEV; Guard g; c.type=1; c.phyw=physical_mm(SW,DPI); c.phyh=physical_mm(SH,DPI); c.layers=12; c.virt=0; c.wb=false; c.nprop=0; return OK; }
-EXPORT int GetDisplaySupportedModes(u32 dev,Vec<Mode>&v){ DEV; Guard g; if(!use_vsock){ const int n=rates(); v.resize(n); for(int i=0;i<n;i++)v.b[i]={SW,SH,(u32)hz(i),i}; return OK; } DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); v.resize(n); for(u32 i=0;i<n;++i)v.b[i]={modes[i].w,modes[i].h,(u32)HZ,(int)i}; return OK; }
-EXPORT int GetDisplaySupportedModesExt(u32 dev,Vec<ModeExt>&v){ DEV; Guard g; if(!use_vsock){ const int n=rates(); v.resize(n); for(int i=0;i<n;i++)v.b[i]={SW,SH,(u32)hz(i),i,0}; return OK; } DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); v.resize(n); for(u32 i=0;i<n;++i)v.b[i]={modes[i].w,modes[i].h,(u32)HZ,(int)i,0}; return OK; }
-EXPORT int GetDisplayMode(u32 dev,u32&m){ DEV; Guard g; m=use_vsock?active_mode:android_mode; return OK; }
-EXPORT int SetDisplayMode(u32 dev,u32 m){ DEV; Guard g; if(!use_vsock)return choose(m); DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); if(m>=n)return BAD; active_mode=m; PHY_W=modes[m].w; PHY_H=modes[m].h; LOG(5,"DISPLAY_MODE=%{public}u phy=%{public}dx%{public}d",m,PHY_W,PHY_H); return OK; }
-EXPORT int SetDisplayModeAsync(u32 dev,u32 m,mode_t_ cb,void*d){ DEV; { Guard g; if(!use_vsock){ if(choose(m))return BAD; } else { DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); if(m>=n)return BAD; active_mode=m; PHY_W=modes[m].w; PHY_H=modes[m].h; LOG(5,"DISPLAY_MODE_ASYNC=%{public}u phy=%{public}dx%{public}d",m,PHY_W,PHY_H); } } if(cb)cb(0,now(),d); return OK; }
-EXPORT int GetDisplayVBlankPeriod(u32 dev,u64&p){ DEV; Guard g; p=1000000000ull/(use_vsock?(u32)HZ:(u32)hz(android_mode)); return OK; }
+EXPORT int GetDisplaySupportedModes(u32 dev,Vec<Mode>&v){ DEV; Guard g; DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); v.resize(n); for(u32 i=0;i<n;++i)v.b[i]={modes[i].w,modes[i].h,(u32)HZ,(int)i}; return OK; }
+EXPORT int GetDisplaySupportedModesExt(u32 dev,Vec<ModeExt>&v){ DEV; Guard g; DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); v.resize(n); for(u32 i=0;i<n;++i)v.b[i]={modes[i].w,modes[i].h,(u32)HZ,(int)i,0}; return OK; }
+EXPORT int GetDisplayMode(u32 dev,u32&m){ DEV; Guard g; m=active_mode; return OK; }
+EXPORT int SetDisplayMode(u32 dev,u32 m){ DEV; Guard g; DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); if(m>=n)return BAD; active_mode=m; PHY_W=modes[m].w; PHY_H=modes[m].h; LOG(5,"DISPLAY_MODE=%{public}u phy=%{public}dx%{public}d",m,PHY_W,PHY_H); return OK; }
+EXPORT int SetDisplayModeAsync(u32 dev,u32 m,mode_t_ cb,void*d){ DEV; { Guard g; DisplayModeSpec modes[32]; u32 n=build_mode_list_locked(modes,32u); if(m>=n)return BAD; active_mode=m; PHY_W=modes[m].w; PHY_H=modes[m].h; LOG(5,"DISPLAY_MODE_ASYNC=%{public}u phy=%{public}dx%{public}d",m,PHY_W,PHY_H); } if(cb)cb(0,now(),d); return OK; }
+EXPORT int GetDisplayVBlankPeriod(u32 dev,u64&p){ DEV; Guard g; p=1000000000ull/(u32)HZ; return OK; }
 EXPORT int GetDisplayPowerStatus(u32 dev,u32&s){ DEV; s=power; return OK; } EXPORT int SetDisplayPowerStatus(u32 dev,u32 s){ DEV; power=s;
- if(use_vsock){
-  MacmonyDispPower pw={s};
-  MacmonyDispHeader hdr={kMacmonyDispMagic,kMacmonyDispVersion,MDISP_POWER,sizeof(pw),0u,0u};
-  vsock_send_packet(hdr,&pw,sizeof pw);
- } else {
-  DMsg m; memset(&m,0,D_HEAD); m.type=D_POWER; m.n=s; d_send(X.s,m,D_HEAD,nullptr,0); // the app then offers to wake it
- }
+ MacmonyDispPower pw={s};
+ MacmonyDispHeader hdr={kMacmonyDispMagic,kMacmonyDispVersion,MDISP_POWER,sizeof(pw),0u,0u};
+ vsock_send_packet(hdr,&pw,sizeof pw);
  return OK; }
  EXPORT int GetPanelPowerStatus(u32 dev,u32&s){ DEV; s=0; return OK; }
 EXPORT int GetDisplayBacklight(u32 dev,u32&v){ DEV; Guard g; v=light; return OK; }
 EXPORT int SetDisplayBacklight(u32 dev,u32 v){
   DEV; Guard g;
-  u32 prev_light=light;
   light=v;
-  if(!use_vsock){
-    if(v!=prev_light&&started){ DMsg m; memset(&m,0,D_HEAD); m.type=D_LIGHT; m.n=v; d_send(X.s,m,D_HEAD,nullptr,0); }
-    return OK;
-  }
   float h=mdisp_backlight_level_to_headroom(v);
   if(h>=1.0f){
     float o=(h>1.005f&&host_edr_active_locked())?h:0.0f;
@@ -785,7 +756,7 @@ EXPORT int GetDisplayProperty(u32 dev,u32 prop,u64&v){
   // HdiScreen::GetDisplayPropertyForHardCursor): advertise hardware cursor support
   // over AF_VSOCK so render_service delivers the pointer as a separate HWC layer
   // routed via MDISP_CURSOR without full-screen 2880x1800 GPU recomposites.
-  if(prop==2u&&use_vsock){
+  if(prop==2u){
     v=1ull;
     return OK;
   }
@@ -916,7 +887,7 @@ EXPORT int SetLayerBuffer(u32 dev,u32 i,const BufferHandle&h,int fence){
   if(l.buf_fd>=0){ close(l.buf_fd); l.buf_fd=-1; }
   l.buf_dev=0; l.buf_ino=0;
   l.has=nb_from(&h,&l.nb);
-  if(l.has&&use_vsock&&h.fd>=0){
+  if(l.has&&h.fd>=0){
     l.buf_fd=fcntl(h.fd,F_DUPFD_CLOEXEC,0);
     struct stat st={};
     if(l.buf_fd>=0&&fstat(l.buf_fd,&st)==0){ l.buf_dev=(u64)st.st_dev; l.buf_ino=(u64)st.st_ino; }
@@ -946,8 +917,7 @@ EXPORT int SetLayerPerFrameParameter(u32 dev,u32 i,const Str&key,const Vec<u8>&v
   l.over=o;
   return OK;
 }
-EXPORT int SetDisplayClientBuffer(u32 dev,const BufferHandle&h,int fence){ DEV; Guard g; if(fbfence>=0)close(fbfence); fbfence=fence; if(fbfd>=0){ close(fbfd); fbfd=-1; } hasfb=nb_from(&h,&fb); fb_fresh=hasfb; if(hasfb&&use_vsock&&h.fd>=0){ fbfd=fcntl(h.fd,F_DUPFD_CLOEXEC,0); mark_client_target(h.fd,fb.size); } return OK; }
-static bool shows(const NB&n){ return d_screen(n.fmt,n.usage); }
+EXPORT int SetDisplayClientBuffer(u32 dev,const BufferHandle&h,int fence){ DEV; Guard g; if(fbfence>=0)close(fbfence); fbfence=fence; if(fbfd>=0){ close(fbfd); fbfd=-1; } hasfb=nb_from(&h,&fb); fb_fresh=hasfb; if(hasfb&&h.fd>=0){ fbfd=fcntl(h.fd,F_DUPFD_CLOEXEC,0); mark_client_target(h.fd,fb.size); } return OK; }
 static bool full(const Layer&l){
   bool dst_ok=!l.dst.x&&!l.dst.y&&
               ((l.dst.w==SW&&l.dst.h==SH)||
@@ -1165,31 +1135,24 @@ static float read_buffer_mhdr_gain(int fd, u64 size) {
   }
   return 0.0f;
 }
-EXPORT int PrepareDisplayLayers(u32 dev,bool&flush){ DEV; Guard g; nstack=0; bool ok=false; shown=0; active_cursor=0;
-  if(use_vsock){
-    u32 active=0, only_id=0;
-    for(u32 i=1;i<=64;i++){
-      Layer&l=L[i];
-      if(!l.used||(l.type==DEVICE&&!l.has))continue;
-      if(is_cursor_layer(l)&&active_cursor==0){
-        active_cursor=i;
-        continue;
-      }
-      active++; only_id=i;
+EXPORT int PrepareDisplayLayers(u32 dev,bool&flush){ DEV; Guard g; bool ok=false; shown=0; active_cursor=0;
+  u32 active=0, only_id=0;
+  for(u32 i=1;i<=64;i++){
+    Layer&l=L[i];
+    if(!l.used||(l.type==DEVICE&&!l.has))continue;
+    if(is_cursor_layer(l)&&active_cursor==0){
+      active_cursor=i;
+      continue;
     }
-    if(active==1){
-      Layer&l=L[only_id];
-      bool direct_fmt=(l.nb.fmt==11||l.nb.fmt==12||l.nb.fmt==19||l.nb.fmt==20||l.nb.fmt==34||l.nb.fmt==39);
-      if(l.type==DEVICE&&l.has&&l.buf_fd>=0&&!l.tr&&l.alpha==255&&direct_fmt&&
-         l.nb.w==(u32)SW&&l.nb.h==(u32)SH&&full(l)){
-        ok=true; shown=only_id;
-      }
+    active++; only_id=i;
+  }
+  if(active==1){
+    Layer&l=L[only_id];
+    bool direct_fmt=(l.nb.fmt==11||l.nb.fmt==12||l.nb.fmt==19||l.nb.fmt==20||l.nb.fmt==34||l.nb.fmt==39);
+    if(l.type==DEVICE&&l.has&&l.buf_fd>=0&&!l.tr&&l.alpha==255&&direct_fmt&&
+       l.nb.w==(u32)SW&&l.nb.h==(u32)SH&&full(l)){
+      ok=true; shown=only_id;
     }
-  } else {
-    ok=true;
-    for(u32 i=1;i<=64&&ok;i++){ Layer&l=L[i]; if(!l.used||(l.type==DEVICE&&!l.has))continue; bool plain=l.type==7; if(l.type==CLIENT||l.type==5||l.type==6||l.tr>3||(!plain&&(!l.has||!shows(l.nb)))||nstack==MAXL){ ok=false; break; } u32 k=nstack++; while(k&&L[stack[k-1]].z>l.z){ stack[k]=stack[k-1]; k--; } stack[k]=i; }
-    if(!nstack)ok=false; if(!ok)nstack=0;
-    if(ok&&nstack==1){ Layer&l=L[stack[0]]; if(l.type!=7&&!l.tr&&full(l)&&l.alpha==255&&(l.nb.fmt<24||l.nb.fmt==34||l.nb.fmt==39)){ shown=stack[0]; nstack=0; } }
   }
   static u64 sig; u64 h=ok; for(u32 i=1;i<=64;i++)if(L[i].used){ Layer&l=L[i]; u64 dw=(i==active_cursor)?0ull:(u64)l.dst.w; u64 dh=(i==active_cursor)?0ull:(u64)l.dst.h; h=h*1000003+(u64)(l.type*64+l.info_type*16+l.has*32+l.tr)*131+l.nb.fmt+l.z*977+dw*7+dh; } if(h!=sig){ sig=h; static int said; if(said++<60)for(u32 i=1;i<=64;i++)if(L[i].used){ Layer&l=L[i]; u32 lp=0,lt=0,lh=0; if(l.buf_fd>=0&&l.nb.size>0){ void*mm=mmap(nullptr,8192,PROT_READ,MAP_SHARED,l.buf_fd,(off_t)((l.nb.size+4095ull)&~4095ull)); if(mm!=MAP_FAILED){ for(u32 k=0;k<15u;k++){ const u8*e=(const u8*)mm+4u+k*512u; u32 kk=0,kl=0; memcpy(&kk,e,4); memcpy(&kl,e+4,4); if(kk==2u&&kl>=16u){ memcpy(&lp,e+8,4); memcpy(&lt,e+12,4); } if(kk==4u&&kl>=4u){ memcpy(&lh,e+8,4); } } munmap(mm,8192); } } LOG(5,"%{public}s layer %{public}u z %{public}u type %{public}d/%{public}d fmt %{public}u buf %{public}ux%{public}u at %{public}d,%{public}d %{public}dx%{public}d crop %{public}dx%{public}d turn %{public}d alpha %{public}u blend %{public}u has %{public}d cs=%{public}u/%{public}u hdr=%{public}u",ok?"mac":"guest",i,l.z,l.type,l.info_type,l.nb.fmt,l.nb.w,l.nb.h,l.dst.x,l.dst.y,l.dst.w,l.dst.h,l.crop.w,l.crop.h,l.tr,l.alpha,l.blend,l.has,lp,lt,lh); } }
   use_layer=ok; fb_fresh=false;
@@ -1200,7 +1163,7 @@ EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M);
   CursorSnap csnap = {};
   csnap.fd = -1; csnap.fence = -1; csnap.owns_fd = true;
   bool emit_commit_cursor = false;
-  if (use_vsock) {
+  {
     bool direct_hwc = __atomic_load_n(&hwc_cursor_direct_active, __ATOMIC_ACQUIRE);
     if (active_cursor && is_cursor_layer(L[active_cursor])) {
       Layer& cl = L[active_cursor];
@@ -1230,24 +1193,23 @@ EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M);
     }
   }
   Frame f={}; f.fb_fd=-1; f.fence=-1; f.gamut=active_gamut;
-  if(use_layer&&nstack){ for(u32 i=0;i<nstack;i++){ Layer&l=L[stack[i]]; PL&p=f.l[f.n]; if(!l.used)continue; p.nb=l.nb; p.dst[0]=l.dst.x; p.dst[1]=l.dst.y; p.dst[2]=l.dst.w; p.dst[3]=l.dst.h; p.crop[0]=l.crop.x; p.crop[1]=l.crop.y; p.crop[2]=l.crop.w?l.crop.w:(int)l.nb.w; p.crop[3]=l.crop.h?l.crop.h:(int)l.nb.h; p.alpha=l.alpha; p.blend=l.blend; p.flags=(l.type==7)|((u32)l.tr&3)<<2; p.color=l.color; f.over[f.n]=l.over; f.fences[f.n++]=l.fence; l.fence=-1; } if(f.n)f.nb=f.l[0].nb; else { pthread_mutex_unlock(&M); if(emit_commit_cursor)vsock_emit_cursor(csnap); return OK; } }
-  else if(use_layer&&shown&&L[shown].used&&L[shown].has){
+  if(use_layer&&shown&&L[shown].used&&L[shown].has){
     f.nb=L[shown].nb;
     f.log_w=f.nb.w; f.log_h=f.nb.h;
-    if(use_vsock&&L[shown].buf_fd>=0){ f.fb_fd=fcntl(L[shown].buf_fd,F_DUPFD_CLOEXEC,0); mark_client_target(L[shown].buf_fd,L[shown].nb.size); }
+    if(L[shown].buf_fd>=0){ f.fb_fd=fcntl(L[shown].buf_fd,F_DUPFD_CLOEXEC,0); mark_client_target(L[shown].buf_fd,L[shown].nb.size); }
     // When L[shown].over > 1.0, render_service drew L[shown] UNDIMMED and asked
     // HWC to dim it by 1/over before boosting backlight -> net gain is 1.0x.
     // Otherwise use the exact per-buffer MHDR gain stamped by RSUniRenderThread.
     if(L[shown].over>1.001f){
       f.use_mhdr_gain=false;
-      f.over[0]=0.0f;
+      f.over=0.0f;
     } else {
       f.use_mhdr_gain=true;
-      f.over[0]=host_edr_active_locked()?display_over:0.0f;
+      f.over=host_edr_active_locked()?display_over:0.0f;
     }
     f.fence=L[shown].fence; L[shown].fence=-1;
   }
-  else if(hasfb&&(!use_vsock||fb_fresh)){
+  else if(hasfb&&fb_fresh){
     f.nb=fb; f.fb_fd=fbfd>=0?fcntl(fbfd,F_DUPFD_CLOEXEC,0):-1;
     // In ROG mode (SW x SH != PHY_W x PHY_H), render_service composites layers
     // stretched into the physical-mode client target fb (PHY_W x PHY_H).
@@ -1278,7 +1240,7 @@ EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M);
       }
     }
     f.use_mhdr_gain=false;
-    f.over[0]=host_edr_active_locked()?ov:0.0f;
+    f.over=host_edr_active_locked()?ov:0.0f;
     f.fence=fbfence; fbfence=-1;
   }
   else {
@@ -1297,9 +1259,9 @@ EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M);
     vsock_emit_cursor(csnap);
     pthread_mutex_lock(&M);
   }
-  while(qh-qt==16||(use_vsock&&X.submits-vsock_done_seq>=2))pthread_cond_wait(&CV,&M);
-  f.seq=++X.submits; Qf[qh++&15]=f; if(!frames++)LOG(5,"first frame %{public}ux%{public}u format %{public}u usage=0x%{public}llx",f.nb.w,f.nb.h,f.nb.fmt,(unsigned long long)f.nb.usage); pthread_cond_broadcast(&CV);
-  if(use_vsock){
+  while(qh-qt==16||(vsock_submits-vsock_done_seq>=2))pthread_cond_wait(&CV,&M);
+  f.seq=++vsock_submits; Qf[qh++&15]=f; if(!frames++)LOG(5,"first frame %{public}ux%{public}u format %{public}u usage=0x%{public}llx",f.nb.w,f.nb.h,f.nb.fmt,(unsigned long long)f.nb.usage); pthread_cond_broadcast(&CV);
+  {
     // Pipeline up to 1 frame in flight: wait until the previous frame (f.seq - 1)
     // has finished snapshotting on host Metal (MDISP_DONE) before Commit() returns.
     // Because HarmonyOS releases buffer N-1 (not active front buffer N) when
@@ -1316,13 +1278,13 @@ EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M);
       }
     }
   }
-  fence=use_vsock?-1:hand(f.seq); pthread_mutex_unlock(&M); return OK; }
+  fence=-1; pthread_mutex_unlock(&M); return OK; }
 // Direct hardware cursor fast path invoked by multimodalinput (ScreenPointer::Move
 // / SetInvisible) independent of render_service frame commits, delivering real-time
 // HarmonyOS pointer updates at up to host refresh rate with zero frame-queue wait.
 EXPORT int UpdateHardwareCursor(u32 dev, int x, int y, const BufferHandle* h) {
   DEV;
-  if (!use_vsock) return UNSUPPORTED;
+  if (!started) return UNSUPPORTED;
   if (!h || h->fd < 0) return BAD;
   NB nb = {};
   if (!nb_from(h, &nb)) return BAD;
@@ -1366,7 +1328,7 @@ EXPORT int UpdateHardwareCursor(u32 dev, int x, int y, const BufferHandle* h) {
 }
 EXPORT int EnableHardwareCursorStats(u32 dev, bool enable) {
   DEV;
-  if (!use_vsock) return UNSUPPORTED;
+  if (!started) return UNSUPPORTED;
   pthread_mutex_lock(&cursor_mu);
   __atomic_store_n(&hwc_cursor_stats_enabled, enable, __ATOMIC_RELEASE);
   if (enable) {
@@ -1378,12 +1340,12 @@ EXPORT int EnableHardwareCursorStats(u32 dev, bool enable) {
 }
 EXPORT int GetHardwareCursorStats(u32 dev, u32& frameCount, u32& vsyncCount) {
   DEV;
-  if (!use_vsock) return UNSUPPORTED;
+  if (!started) return UNSUPPORTED;
   frameCount = __atomic_load_n(&hwc_cursor_frame_count, __ATOMIC_ACQUIRE);
   vsyncCount = __atomic_load_n(&hwc_cursor_vsync_count, __ATOMIC_ACQUIRE);
   return OK;
 }
 // the buffer shown before is free once the frame of the latest commit is on the screen
-EXPORT int GetDisplayReleaseFence(u32 dev,Vec<u32>&ids,Vec<int>&fds){ DEV; pthread_mutex_lock(&M); u32 n=0,k[64]; for(u32 i=1;i<=64;i++)if(L[i].used&&L[i].has)k[n++]=i; u64 s=X.submits; ids.resize(n); fds.resize(n); for(u32 i=0;i<n;i++){ ids.b[i]=k[i]; fds.b[i]=use_vsock?-1:hand(s); } pthread_mutex_unlock(&M); return OK; }
+EXPORT int GetDisplayReleaseFence(u32 dev,Vec<u32>&ids,Vec<int>&fds){ DEV; pthread_mutex_lock(&M); u32 n=0,k[64]; for(u32 i=1;i<=64;i++)if(L[i].used&&L[i].has)k[n++]=i; ids.resize(n); fds.resize(n); for(u32 i=0;i<n;i++){ ids.b[i]=k[i]; fds.b[i]=-1; } pthread_mutex_unlock(&M); return OK; }
 #define NOPE(n) EXPORT int n(...){ return UNSUPPORTED; }
 NOPE(CreateVirtualDisplay) NOPE(DestroyVirtualDisplay) NOPE(SetVirtualDisplayBuffer) NOPE(FastPresent) NOPE(GetDisplayIdentificationData) NOPE(GetDisplayVCPFeature) NOPE(SetDisplayVCPFeature) NOPE(SetTunnelLayerBuffer) NOPE(SetTunnelLayerId) NOPE(SetTunnelLayerPosition) NOPE(SetTunnelLayerProperty) NOPE(CommitTunnelLayer) NOPE(SetDisplayOverlayResolution) NOPE(GetLayerColor) NOPE(GetLayerAlpha) NOPE(GetLayerSize) NOPE(GetLayerColorKey) NOPE(GetLayerPalette) NOPE(GetLayerCompression) NOPE(SetLayerReadback) NOPE(InvokeLayerCmd) NOPE(GetDumpInfo) NOPE(UpdateConfig)

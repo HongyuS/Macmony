@@ -1,6 +1,6 @@
 // Binder for HarmonyOS between ordinary processes: queues, objects and buffers live in the shared arena, threads sleep on futexes.
 // A message is copied once, by its sender, into the buffer the receiver has mapped. Open files travel over a socket. Written from the
-// public interface (linux/android/binder.h) and from msh's own kernel additions (kernel/ohos/apply.py: tokens of the caller).
+// public Linux binder ABI (uapi/linux/android/binder.h) and HarmonyOS caller-token extensions.
 #include "arena.h"
 i64 fwait(u32*w,u32 v,i64 ns){ u64 ts[2]={(u64)ns/1000000000,(u64)ns%1000000000}; return sc(N_futex,(u64)w,0,v,ns<0?0:(u64)ts); }
 void fwake(u32*w,int n){ sc(N_futex,(u64)w,1,n); }

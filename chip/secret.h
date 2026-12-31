@@ -1,4 +1,4 @@
-// The secrets of one container. Droidmony makes them on the phone (Chip.kt) and puts each service's part into /dev/msh_tee/<service>/.
+// Per-VM software security chip secrets provisioned under /dev/msh_tee/<service>/.
 #pragma once
 #include <fcntl.h>
 #include <stddef.h>

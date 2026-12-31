@@ -1,6 +1,6 @@
-// The network as HarmonyOS' services see it. An app may use sockets as it likes but may neither hear nor change how the phone is connected, so the
-// kernel's side of that talk (netlink, interface ioctls, DHCP) is played here: "wlan0" while Android is on Wi-Fi, "rmnet0" for mobile data (drivers/sim/ril.cc), a cable "eth0" for anything else, all with the address Android gave the phone.
-// Data goes straight through Android's own sockets.
+// The network as HarmonyOS' services see it. Processes use regular Linux microVM sockets for data, while
+// netlink, interface ioctls, and DHCP are emulated here: "wlan0" when the host is on Wi-Fi, "rmnet0" for virtual mobile data (drivers/sim/ril.cc), and "eth0" for wired/default links.
+// Data traffic goes straight through the Linux microVM network stack.
 #include "arena.h"
 #include "usb_util.h"
 extern char root[]; extern int rootlen;
@@ -12,7 +12,7 @@ struct Mac{ u8 b[6]; }; static Mac mac(int i){ return i==LO?Mac{}:Mac{{2,0x6d,0x
 static bool used;                                                           // this process has such a socket
 static Cfg cfg(){ Cfg c={}; char b[400]; memcpy(b,root,rootlen); memcpy(b+rootlen,"/../run/net",12); i64 f=sc(N_openat,-100,(u64)b,02000000); if(f<0)return c; i64 n=sc(N_read,f,(u64)b,200); sc(N_close,f); u32 v[5]={}; int k=0; bool in=false; for(i64 i=0;i<n&&k<5;i++){ if(b[i]>='0'&&b[i]<='9'){ v[k]=v[k]*10+(b[i]-'0'); in=true; } else if(in){ k++; in=false; } } c.ip=v[0]; c.prefix=v[1]; c.gw=v[2]; c.dns=v[3]; c.kind=v[4]; return c; }
 static bool has(u32&m,int i){ return __atomic_load_n(&m,__ATOMIC_ACQUIRE)>>i&1; } static bool turn(u32&m,int i,bool on){ u32 b=1u<<i,o=on?__atomic_fetch_or(&m,b,__ATOMIC_ACQ_REL):__atomic_fetch_and(&m,~b,__ATOMIC_ACQ_REL); return !!(o&b)!=on; }
-/// Is there a connection behind it: a cable while Android has something else than Wi-Fi, the radio once HarmonyOS has logged in (drivers/wifi/wpa.cc says so).
+/// Is there a connection behind it: a cable when the host is on wired/default networking, the radio once HarmonyOS has logged in (drivers/wifi/wpa.cc says so).
 static bool carrier(int i,const Cfg&c){ return i==LO||(i==ETH?c.kind==1:i==RMNET?c.kind!=0:has(A->net.link,i)); }
 static u32 mask(u32 p){ return p?__builtin_bswap32(~0u<<(32-(p>32?32:p))):0; }
 // ---- sockets ---- a datagram socket that sends to itself: its queue holds the answers. Its name says what it is: 0 "mshnl" protocol instance number
@@ -50,7 +50,7 @@ void uev_kernel(int kfd){
     if(msh_usb::uev_want(m,n))tell_all(15,m,(u32)n);
   }
 }
-/// HarmonyOS counts the traffic of each interface with a program in the kernel (bpf), which Android does not let an app have. Its table is played here, from what the app writes into /dev/msh/traffic:
+/// HarmonyOS counts per-interface traffic via a virtual BPF map backed by /dev/msh/traffic:
 /// a line per interface, its number and the packets and bytes that came and went. They are those of this app alone, so of all that runs in HarmonyOS. Other tables do not exist.
 i64 net_bpf(int cmd,u32*a,u64 size){ static u64 ino; if(!a||size<32)return -EINVAL; u64 st[16]; auto same=[&](u32 fd){ return ino&&!sc(N_fstat,fd,(u64)st)&&st[1]==ino; };
   if(cmd==7){ const char*p=*(const char**)a,*q=p; if(!p)return -EFAULT; while(*q)q++; static const char w[]="/iface_stats_map"; if(q-p<16||memcmp(q-16,w,16))return -ENOENT; char b[400]; memcpy(b,root,rootlen); memcpy(b+rootlen,"/dev/msh/traffic",17); i64 f=sc(N_openat,-100,(u64)b,02000000); if(f>=0&&!sc(N_fstat,(u64)f,(u64)st))ino=st[1]; return f; }
@@ -63,7 +63,7 @@ static void answer(int proto,const Nlh*h,u32 l,Msg&m){ Nlh q=*h; if(!q.pid)q.pid
   else if(t==26){ int i=c.kind==2?WLAN:c.kind==3?RMNET:ETH; if(((const u8*)h)[16]!=10&&c.ip&&has(A->net.addr,i))route(m,q,fl,i,c); else if(!dump){ err(m,q,-101); return; } }
   else if(!dump){ if(t==20||t==21){ int i=0; if(l>=24)memcpy(&i,(const u8*)h+20,4); if(i>=2&&i<=LAST&&((const u8*)h)[16]==2)addr_set(i,t==20); } if(h->flags&4)err(m,q,0); return; }
   if(dump){ int z=0; m.begin(3,2,q); m.raw(&z,4); m.end(); } else if(h->flags&4)err(m,q,0); }
-// ---- packets ---- the router's side of DHCP: whoever asks gets the address the phone already has; and the router's answer to "who are you" (ARP)
+// ---- packets ---- virtual router DHCP responses (returning the guest's assigned address) and ARP answers
 static u16 sum(const u8*p,int n){ u32 s=0; for(int i=0;i<n;i+=2)s+=p[i]|(u32)p[i+1]<<8; while(s>>16)s=(s&0xffff)+(s>>16); return (u16)~s; }
 static void packet(int proto,const u8*b,u64 n){ Cfg c=cfg(); if(proto==ARP){ if(n<28||b[7]!=1||memcmp(b+24,&c.gw,4))return; u8 a[28]; memcpy(a,b,28); a[7]=2; Mac g={{2,0x6d,0x73,0x68,0,0xfe}}; memcpy(a+8,g.b,6); memcpy(a+14,&c.gw,4); memcpy(a+18,b+8,6); memcpy(a+24,b+14,4); tell_all(ARP,a,28); return; }
   if(proto!=IP||n<28+241||b[9]!=17||b[22]||b[23]!=67)return; const u8*q=b+28; int type=0; for(u64 o=240;o+2<n-28&&q[o]!=255;){ if(!q[o]){ o++; continue; } if(q[o]==53)type=q[o+2]; o+=2+q[o+1]; } if(type!=1&&type!=3)return;

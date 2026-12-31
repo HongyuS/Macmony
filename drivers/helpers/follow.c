@@ -1,7 +1,5 @@
-// msh_follow: does in HarmonyOS what a person would do there after Android's connection has changed. A service of init.msh.cfg, because only those have the permissions.
-// Wi-Fi: Android has gone to a network HarmonyOS has never seen: it is made known and joined (drivers/wifi says yes to the one Android is on). Each change is acted on once, so what is switched off in HarmonyOS stays off.
-// SIM: mobile data belongs to the card that Android uses for it.
-// Brightness: the one of Android.
+// msh_follow: syncs HarmonyOS Wi-Fi, SIM data slot, and brightness with host state under /dev/msh/.
+// Runs as a service in init.msh.cfg so it has the required system permissions.
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <net/if.h>

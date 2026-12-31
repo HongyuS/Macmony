@@ -1,4 +1,4 @@
-// Inside HarmonyOS on the phone: the questions Chromium's sandbox asks before it starts (ArkWeb shows no page when the answers are wrong).
+// Inside HarmonyOS guest: seccomp probes run by Chromium's sandbox before startup (ArkWeb shows no page if wrong).
 #include <errno.h>
 #include <stdio.h>
 #include <sys/prctl.h>

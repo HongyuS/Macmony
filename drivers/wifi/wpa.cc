@@ -1,5 +1,5 @@
-// libwpa.z.so, the part of HarmonyOS that logs in to a Wi-Fi network (wpa_supplicant's place).
-// Reflects Android's current Wi-Fi state, returns system scan results from /dev/msh/wifi_scan, and optionally asks Android to switch networks via D_WIFI when Shizuku is ready.
+// libwpa.z.so: virtual wpa_supplicant shim for HarmonyOS.
+// Reflects host Wi-Fi state from /dev/msh/wifi and scan results from /dev/msh/wifi_scan.
 #include "air.h"
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -40,6 +40,7 @@ static int net_sec(const Net&x){
 }
 static const char*scan_flags(int s){ return s==0?"[ESS]":s==6?"[OWE-CCMP][ESS]":s==4?"[WPA2-SAE-CCMP][ESS]":(s==3||s==5||s==9)?"[WPA2-EAP-CCMP][ESS]":s==1?"[WEP][ESS]":"[WPA2-PSK-CCMP][ESS]"; }
 static void join(int id,bool allow_switch){
+  (void)allow_switch;
   Net target;
   pthread_mutex_lock(&mu);
   bool valid=id>=0&&id<64&&net[id].used;
@@ -51,20 +52,15 @@ static void join(int id,bool allow_switch){
   if(!(a.on&&!strcmp(a.ssid,target.ssid))){
     Air x={}; strcpy(x.ssid,target.ssid); parse_bssid(target.bssid,x.bssid);
     state(ASSOCIATING,id,x);
-    int r=allow_switch?wifi_cmd(WIFI_OP_CONNECT,net_sec(target),target.ssid,target.bssid,target.psk,12500,wake_fd):WIFI_RES_FAIL;
-    a=air();
-    if(r!=WIFI_RES_OK||!a.on||strcmp(a.ssid,target.ssid)){
-      struct{ uint8_t bssid[6]; int code,timeout; } e={}; memcpy(e.bssid,x.bssid,6); e.code=1; e.timeout=r==WIFI_RES_FAIL?1:0;
-      WpaEventReport(IF,REJECT,&e); state(OFF,id,x); return;
-    }
-    now=a;
+    struct{ uint8_t bssid[6]; int code,timeout; } e={}; memcpy(e.bssid,x.bssid,6); e.code=1; e.timeout=1;
+    WpaEventReport(IF,REJECT,&e); state(OFF,id,x); return;
   } else {
     now=a; state(ASSOCIATING,id,a);
   }
   usleep(20000); state(ASSOCIATED,id,a); state(HANDSHAKE,id,a); carrier(true); cur=id; left_cur=false; state(COMPLETED,id,a);
   struct{ uint8_t bssid[6]; int id; } e={}; memcpy(e.bssid,a.bssid,6); e.id=id; WpaEventReport(IF,CONNECT,&e);
 }
-/// Does what was asked for and follows Android: events are sent from here, never from inside a command.
+/// Follows host Wi-Fi state: events are sent from here, never from inside a command.
 static void*follow(void*){
   for(int k=0;!stop;k++){
     pollfd pfd={wake_fd,POLLIN,0};

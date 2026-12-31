@@ -1,5 +1,4 @@
-// Direct Linux kernel ALSA PCM backend for virtual sound devices (/dev/snd/pcmC0D0*)
-// with automatic fallback to the legacy Unix shared-ring PCM backend (protocol/pcm.h).
+// Direct Linux kernel ALSA PCM backend for virtual sound devices (/dev/snd/pcmC0D0*).
 // Zero external dependencies (no libasound); uses <sound/asound.h> ioctls directly.
 #pragma once
 
@@ -8,14 +7,7 @@
 #include <sound/asound.h>
 #include <sys/ioctl.h>
 
-// Include protocol/pcm.h in global scope while renaming its struct Pcm to UnixPcm
-// so drivers/audio/audio.cc can dispatch transparently between ALSA and Unix PCM
-// without modifying protocol/pcm.h.
-#define Pcm UnixPcm
-#include "pcm.h"
-#undef Pcm
-
-struct AlsaPcm {
+struct Pcm {
     int fd = -1;
     u32 rate = 0, ch = 0, fb = 0, period = 0;
     u32 hw_ch = 0, hw_fb = 0, hw_period = 0, hw_buffer = 0;
@@ -188,10 +180,10 @@ struct AlsaPcm {
         return is_capture ? "/dev/snd/pcmC0D0c" : "/dev/snd/pcmC0D0p";
     }
 
-    bool open_(const AudioSampleAttributesVdi& a, u32 kind = D_AUDIO) {
+    bool open_(const AudioSampleAttributesVdi& a, bool is_capture = false) {
         int b = bytes_of(a.format);
         if (!b || !a.channelCount || a.channelCount > 8 || a.sampleRate < 8000) return false;
-        capture = (kind == D_MIC);
+        capture = is_capture;
         const char* dev = default_dev(capture);
         int pfd = ::open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (pfd < 0) return false;
@@ -579,61 +571,4 @@ struct AlsaPcm {
     void prepare() {
         if (fd >= 0) ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
     }
-};
-
-struct Pcm {
-    int fd = -1;
-    u32 fb = 0;
-    bool use_alsa = false;
-    AlsaPcm alsa;
-    UnixPcm unix_p;
-
-    static bool prefer_alsa(u32 kind) {
-        const char* tr = getenv("MACMONY_AUDIO_TRANSPORT");
-        if (tr && !strcmp(tr, "unix")) return false;
-        if (tr && !strcmp(tr, "alsa")) return true;
-        return access(AlsaPcm::default_dev(kind == D_MIC), F_OK) == 0;
-    }
-
-    bool open_(const AudioSampleAttributesVdi& a, u32 kind = D_AUDIO) {
-        const char* tr = getenv("MACMONY_AUDIO_TRANSPORT");
-        bool force_alsa = tr && !strcmp(tr, "alsa");
-        if (prefer_alsa(kind)) {
-            if (alsa.open_(a, kind)) {
-                use_alsa = true;
-                fd = alsa.fd;
-                fb = alsa.fb;
-                return true;
-            }
-            if (force_alsa) return false;
-        }
-        if (unix_p.open_(a, kind)) {
-            use_alsa = false;
-            fd = unix_p.fd;
-            fb = unix_p.fb;
-            return true;
-        }
-        return false;
-    }
-
-    void shut() {
-        if (use_alsa) alsa.shut();
-        else unix_p.shut();
-        fd = -1;
-        use_alsa = false;
-    }
-
-    bool write(const u8* p, u32 frames) {
-        return use_alsa ? alsa.write(p, frames) : unix_p.write(p, frames);
-    }
-
-    bool read(u8* p, u32 frames) {
-        return use_alsa ? alsa.read(p, frames) : unix_p.read(p, frames);
-    }
-
-    u32 delay() { return use_alsa ? alsa.delay() : unix_p.delay(); }
-    u32 queued() { return use_alsa ? alsa.queued() : unix_p.queued(); }
-    void drain() { if (use_alsa) alsa.drain(); else unix_p.drain(); }
-    void drop() { if (use_alsa) alsa.drop(); else unix_p.drop(); }
-    void prepare() { if (use_alsa) alsa.prepare(); else unix_p.prepare(); }
 };

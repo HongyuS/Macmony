@@ -64,7 +64,7 @@ backup_orig "system/etc/disk_manager/disk_config"
 backup_orig "system/etc/drm/drm_plugin_lazyloding.cfg"
 backup_orig "vendor/lib64/hw/vendorGnssAdapter.so"
 
-# 2. Move hardware vendor/etc/init aside (Firmware.kt::adjust for kind=pc)
+# 2. Move hardware vendor/etc/init aside for PC firmware
 if [ -d "$ROOT/vendor/etc/init" ] && [ ! -e "$ROOT/vendor/etc/init.hw" ]; then
     mv "$ROOT/vendor/etc/init" "$ROOT/vendor/etc/init.hw"
 fi
@@ -89,7 +89,7 @@ done
 chmod 1777 "$ROOT/tmp" "$ROOT/dev/msh_shaders"
 chmod 0777 "$ROOT/dev/msh"
 
-# 3b. Provision software security chip secrets (/dev/msh_tee) matching Chip.kt
+# 3b. Provision software security chip secrets (/dev/msh_tee)
 if [ ! -f "$ROOT/dev/msh_tee/huks/root" ]; then
     echo "[stage_rootfs] provisioning /dev/msh_tee secrets and attestation certs..."
     TEE="$ROOT/dev/msh_tee"

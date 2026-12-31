@@ -1,4 +1,4 @@
-// Inside HarmonyOS on the phone: looking for a file without following links. HarmonyOS' installer asks this way before it deletes the files of an app.
+// Inside HarmonyOS guest: checking a file without following symlinks (used by HarmonyOS' installer before deleting app files).
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>

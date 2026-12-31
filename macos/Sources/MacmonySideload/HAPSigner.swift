@@ -28,11 +28,11 @@ public struct SideloadKeys: Sendable {
 /// Pure-Swift HarmonyOS HAP v3 signer and package inspector using Apple `CryptoKit`
 /// (ECDSA P-256 + SHA-256) and OpenHarmony HAP Sig Block v3 format (`<hap sign block>`).
 ///
-/// Mirrors Droidmony's `Signer.kt` (based on OpenHarmony `developtools_hapsigner`,
-/// Apache 2.0): generates a per-host Root CA + Leaf app signing certificate, exports a
-/// trust bundle for `/system/etc/security/trusted_{root_ca,apps_sources}.json`, and
-/// rewrites `.hap`/`.hsp` archives with 4 KB page-aligned code entries, fs-verity
-/// Merkle trees, PKCS#7 profile, and PKCS#7 package signature.
+/// Based on OpenHarmony `developtools_hapsigner` (Apache 2.0): generates a per-host
+/// Root CA + Leaf app signing certificate, exports a trust bundle for
+/// `/system/etc/security/trusted_{root_ca,apps_sources}.json`, and rewrites
+/// `.hap`/`.hsp` archives with 4 KB page-aligned code entries, fs-verity Merkle
+/// trees, PKCS#7 profile, and PKCS#7 package signature.
 public enum HAPSigner {
     public static let subjectPrefix = "C=ZZ, O=msh, OU=Macmony, CN="
     public static let rootCN = "Macmony Sideload Root"

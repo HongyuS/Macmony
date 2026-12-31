@@ -65,7 +65,7 @@ Macmony (`Macmony.app`, `macmony-cli`, guest `msh` runtime, VDI drivers, and hos
 - **License**: Apache License 2.0 ([`Apache-2.0.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Apache-2.0.txt))
 - **Usage**:
   - `Contents/Frameworks/libvulkan.1.dylib` (arm64-thinned Vulkan ICD loader) and `Contents/Frameworks/libMoltenVK.dylib` (arm64-thinned Vulkan-on-Metal portability ICD, with `Contents/Resources/vulkan/icd.d/MoltenVK_icd.json`) are bundled inside `Macmony.app` so users do not need to install the Vulkan SDK separately. MoltenVK serves as a runtime-selectable fallback graphics backend.
-  - Vulkan API headers (`tools/sysroot.sh`) are used when compiling guest Vulkan drivers.
+  - Vulkan API headers (provided by the ARM64 musl guest build environment in `guest/runtime/`) are used when compiling guest Vulkan drivers.
 
 ---
 
@@ -75,11 +75,10 @@ Macmony (`Macmony.app`, `macmony-cli`, guest `msh` runtime, VDI drivers, and hos
 - **Licenses**:
   - **Apache License 2.0** ([`Apache-2.0.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Apache-2.0.txt)), Copyright (c) Huawei Device Co., Ltd.:
     - Audio VDI interface headers (`drivers/audio/audio_vdi/`)
-    - Vibrator VDI interface declarations (`drivers/vibrator/vibrator.cc`)
     - Pointer motion acceleration configuration (`overlay/multimodalinput/`, from `multimodalinput_input` commit `765943786`, with `MouseDynamic` adjusted)
-    - HUKS, PIN, and UserAuth software security chip drivers (`security_huks`, `drivers_peripheral`, `drivers_interface`, `commonlibrary_c_utils`, `hiviewdfx_hilog`, `useriam_user_auth_framework`), fetched by [`chip/fetch.sh`](chip/fetch.sh) and patched by [`chip/msh.patch`](chip/msh.patch) (Apache-2.0)
+    - HUKS, PIN, and UserAuth software security chip drivers (`security_huks`, `drivers_peripheral`, `drivers_interface`, `commonlibrary_c_utils`, `hiviewdfx_hilog`, `useriam_user_auth_framework`), fetched and built by [`guest/runtime/build_chip.sh`](guest/runtime/build_chip.sh) and patched by [`chip/msh.patch`](chip/msh.patch) (Apache-2.0)
   - **BSD 3-Clause License & Mulan Permissive Software License v2 (Mulan PSL v2)** ([`BSD-3-Clause-and-MulanPSL-2.0.txt`](macos/Sources/MacmonyApp/Resources/Licenses/BSD-3-Clause-and-MulanPSL-2.0.txt)):
-    - OpenHarmony HDF `hdi-gen` (`drivers_hdf_core`) and `third_party_bounds_checking_function`, fetched by `chip/fetch.sh` / `chip/gen.sh` during software security chip builds.
+    - OpenHarmony HDF `hdi-gen` (`drivers_hdf_core`) and `third_party_bounds_checking_function`, fetched and run by [`guest/runtime/build_chip.sh`](guest/runtime/build_chip.sh) during software security chip builds.
 
 ---
 
@@ -87,14 +86,14 @@ Macmony (`Macmony.app`, `macmony-cli`, guest `msh` runtime, VDI drivers, and hos
 
 - **Source**: <https://github.com/llvm/llvm-project> (`llvmorg-15.0.7`)
 - **License**: Apache License 2.0 with LLVM Exception ([`Apache-2.0-LLVM-Exception.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Apache-2.0-LLVM-Exception.txt))
-- **Usage**: C++ standard library headers fetched by [`chip/fetch.sh`](chip/fetch.sh) when building the HarmonyOS-compatible software security chip libraries.
+- **Usage**: C++ standard library headers fetched by [`guest/runtime/build_chip.sh`](guest/runtime/build_chip.sh) when building the HarmonyOS-compatible software security chip libraries.
 
 ---
 
 ## musl libc, zlib, Zstandard (`zstd`), and OpenSSL
 
-- **musl libc**: <https://musl.libc.org/> — **MIT License** ([`musl-MIT.txt`](macos/Sources/MacmonyApp/Resources/Licenses/musl-MIT.txt)). C standard library headers and stub linker target (`tools/sysroot.sh`) used to compile guest ARM64 binaries compatible with HarmonyOS userland.
-- **zlib**: <https://zlib.net/> — **zlib License** ([`Zlib.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Zlib.txt)). Compression headers (`tools/sysroot.sh`) and static DEFLATE decompression in guest maintenance tooling.
+- **musl libc**: <https://musl.libc.org/> — **MIT License** ([`musl-MIT.txt`](macos/Sources/MacmonyApp/Resources/Licenses/musl-MIT.txt)). C standard library headers and ARM64 musl target (`guest/runtime/`) used to compile guest ARM64 binaries compatible with HarmonyOS userland.
+- **zlib**: <https://zlib.net/> — **zlib License** ([`Zlib.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Zlib.txt)). Compression library (`guest/runtime/`) and static DEFLATE decompression in guest maintenance tooling.
 - **Zstandard (`zstd`)**: <https://github.com/facebook/zstd> — **BSD 3-Clause License** ([`Zstd-BSD-3-Clause.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Zstd-BSD-3-Clause.txt)). Compression library and archive format used for `payload.tar.zst` and Mesa build headers.
 - **OpenSSL (3.x)**: <https://www.openssl.org/> — **Apache License 2.0** ([`Apache-2.0.txt`](macos/Sources/MacmonyApp/Resources/Licenses/Apache-2.0.txt)). Used inside the Maintenance MicroVM (`maintenance-initramfs.cpio.gz`) for SHA-256 verification and local software TEE key/certificate generation (`/dev/msh_tee`).
 

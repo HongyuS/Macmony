@@ -1,10 +1,5 @@
 /build/
 /local.env
-.gradle/
-.kotlin/
-.idea/
-*.iml
-local.properties
 .DS_Store
 *.o
 # never: firmware, packages, keys, secrets
@@ -12,9 +7,6 @@ local.properties
 *.img
 *.hap
 *.app
-*.apk
-*.jks
-*.keystore
 passphrase*
 *.pem
 *.key

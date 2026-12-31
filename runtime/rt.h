@@ -1,4 +1,4 @@
-// msh phone runtime: runs HarmonyOS' arm64 programs as ordinary processes of an Android app. No VM, no root.
+// msh runtime: runs HarmonyOS ARM64 userspace programs inside a lightweight Linux microVM.
 // Freestanding (no libc: it lives inside processes that have their own), general registers only (the entry does not save SIMD).
 #pragma once
 typedef unsigned long u64; typedef long i64; typedef unsigned int u32; typedef int i32; typedef unsigned short u16; typedef unsigned char u8; typedef signed char i8;

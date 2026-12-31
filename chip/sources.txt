@@ -1,4 +1,4 @@
-# OpenHarmony's repositories at github.com/openharmony and the commits the security chip is built from (chip/fetch.sh)
+# OpenHarmony repositories at github.com/openharmony and pinned commits for the software security chip (guest/runtime/build_chip.sh)
 security_huks 334b31453086b90ebe8ab70cc8d9e90cd6694149
 drivers_peripheral 448a669f3555f90d042e3f7dd02972a9478381da
 drivers_interface 74caef74888bc73eecd3719e59f09b7e4b4e9d6f

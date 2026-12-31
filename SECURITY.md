@@ -1,77 +1,61 @@
 # Security
 
-[日本語](#セキュリティ) · [简体中文](#安全)
+[简体中文](#安全)
 
-**Reporting.** Please use [Report a vulnerability](https://github.com/NarYuki/Droidmony/security/advisories/new) on GitHub, which only the maintainer can read, and not a public issue. Useful are the version, the steps, and what an attacker gains. You will be told whether it is accepted, and when the fix is out you are named in the advisory unless you do not want that. Please keep it to yourself until then, or for 90 days at most.
+**Reporting.** Please use [Report a vulnerability](https://github.com/HongyuS/Macmony/security/advisories/new) on GitHub rather than opening a public issue. Include the Macmony version, reproduction steps, and security impact. We will acknowledge your report, coordinate a fix, and credit you in the published advisory unless you prefer to remain anonymous. Please allow up to 90 days for coordinated disclosure before publishing details.
 
-**Versions.** Only the newest release gets fixes.
+**Supported versions.** Only the latest release on `main` receives security fixes.
 
-**What counts**
-- An app of HarmonyOS, a HAP or an update package reaches something of Android that Droidmony itself may not reach, or changes Droidmony's own files.
-- Another Android app reads or changes a container or Droidmony's settings.
-- Someone in the network gets Droidmony to take a changed firmware or package.
-- The build or the release can be tampered with.
+**In scope**
+- Guest-to-host escapes: a HarmonyOS app, `.hap`/`.hsp` package, or guest process breaks out of the `Virtualization.framework` microVM or accesses host files outside explicitly configured VirtioFS shared folders (`Docs/Shared`).
+- Host VMM, Virtio-GPU (`virglrenderer`), `AF_VSOCK` service, clipboard, camera, audio, or sideload parser memory corruption or command injection triggered by untrusted guest data or crafted `.hap`/`.hsp` packages.
+- Firmware download, catalog validation, or archive extraction flaws allowing path traversal, host allowlist bypass, or tampered payloads to be accepted.
+- Build, signing, or release pipeline tampering.
 
-**What does not**
-- Root inside a container. It is offered on purpose and has only the rights of an ordinary Android app.
-- Faults of HarmonyOS itself: they belong to Huawei.
+**Out of scope**
+- Root privileges inside the guest HarmonyOS microVM container (provided intentionally inside the isolated VM).
+- Vulnerabilities inside Huawei's HarmonyOS software itself (please report those to Huawei).
 
-**What to know before using it**
-- All containers and all their processes run with the rights of the one app Droidmony. HarmonyOS' own permissions and SELinux do not protect them from each other. Install nothing in a container that you would not trust with everything in it.
-- The security chip is software. Its keys lie in the app's files, protected by Android's sandbox, not by hardware.
+**Security model notes before using Macmony**
+- HarmonyOS runs inside an Apple `Virtualization.framework` ARM64 Linux microVM, which isolates the guest kernel and processes from macOS at the hypervisor level. Inside the guest container itself, HarmonyOS permissions and SELinux are emulated in userspace by `msh` and do not strictly isolate apps from each other—only install `.hap` packages you trust.
+- Any host folder you explicitly share with the VM (such as `Docs/Shared`) is exposed to the guest according to the read-only / read-write toggle in Settings.
+- The container's security chip (`chip/`) is a software implementation. Its keys live inside the container's `rootfs.ext4` under `/root/dev/msh_tee/` and are protected by macOS file permissions rather than dedicated secure hardware.
 
-**Is an APK genuine?** Releases are signed with the certificate whose SHA-256 is
-
-```
-BA:FE:00:34:11:29:CB:9E:5A:88:29:D2:92:98:B9:EA:DC:49:93:22:EF:5C:E5:31:9B:37:C3:40:6A:CB:4F:2B
-```
-
-`apksigner verify --print-certs droidmony-VERSION.apk` shows it. `gh attestation verify droidmony-VERSION.apk --repo NarYuki/Droidmony` says from which commit GitHub built the file.
-
----
-
-# セキュリティ
-
-**報告のしかた。** 公開のissueではなく、GitHubの[Report a vulnerability](https://github.com/NarYuki/Droidmony/security/advisories/new)から送ってください。読めるのは管理者だけです。バージョン、再現手順、悪用されると何が起きるかを書いてもらえると助かります。受け付けるかどうかを返信し、修正を公開するときは、希望がなければお名前を載せます。修正の公開まで、長くても90日間は、内容を公開しないでください。
-
-**対象のバージョン。** 修正するのは最新のリリースだけです。
-
-**脆弱性として扱うもの**
-- HarmonyOSのアプリ、HAP、アップデートパッケージが、Droidmonyに許されていないAndroidの機能やデータに届く。または、Droidmony自身のファイルを書き換えられる。
-- ほかのAndroidアプリが、コンテナやDroidmonyの設定を読んだり変えたりできる。
-- 通信経路にいる人が、改ざんしたファームウェアやパッケージをDroidmonyに渡せる。
-- ビルドやリリースを改ざんできる。
-
-**扱わないもの**
-- コンテナの中のroot権限。意図して用意した機能で、普通のAndroidアプリと同じ権限しかありません。
-- HarmonyOS自体の脆弱性。Huaweiに報告してください。
-
-**使う前に知っておいてほしいこと**
-- すべてのコンテナとそのプロセスは、Droidmonyという1つのアプリの権限で動きます。HarmonyOSの権限管理やSELinuxでは、コンテナやアプリをお互いから守れません。信用できないアプリをコンテナに入れないでください。
-- セキュリティチップはソフトウェアで再現しています。鍵はアプリのファイルとして保存され、ハードウェアではなくAndroidのサンドボックスで守られます。
-
-**APKが本物か確かめるには。** リリースは、上に書いたSHA-256の証明書で署名しています。`apksigner verify --print-certs` で確認できます。`gh attestation verify` を使うと、GitHubがどのコミットからビルドしたかも分かります。
+**Verifying a release build**
+- Verify the app bundle signature and notarization ticket:
+  ```bash
+  codesign --verify --deep --strict --verbose=2 /Applications/Macmony.app
+  spctl -a -vvv /Applications/Macmony.app
+  ```
+- When official GitHub release attestations are published, you can also inspect provenance with `gh attestation verify Macmony.dmg --repo HongyuS/Macmony`.
 
 ---
 
 # 安全
 
-**报告方式。** 请不要提交公开的issue，而是使用GitHub的[Report a vulnerability](https://github.com/NarYuki/Droidmony/security/advisories/new)，只有维护者可以看到。请写明版本、重现步骤，以及被利用后会造成什么影响。我们会告知是否受理；发布修复时，除非您不希望，否则会在公告中署上您的名字。在修复发布之前，请不要公开内容，最长90天。
+**报告方式。** 请不要提交公开 Issue，而是通过 GitHub 的 [Report a vulnerability](https://github.com/HongyuS/Macmony/security/advisories/new) 私下提交（仅项目维护者可见）。请提供 Macmony 版本、复现步骤与潜在影响。我们会及时确认受理并在发布修复时在安全公告中致谢（若希望匿名请提前说明）。在修复发布前请协助保密，最长不超过 90 天。
 
-**支持的版本。** 只有最新版本会得到修复。
+**支持的版本。** 仅对 `main` 分支最新正式版本提供安全修复。
 
-**属于安全漏洞的情况**
-- HarmonyOS的应用、HAP或更新包能够访问Droidmony本身无权访问的Android功能或数据，或者能够修改Droidmony自身的文件。
-- 其他Android应用能够读取或修改容器或Droidmony的设置。
-- 处于网络通信路径上的人能够让Droidmony接受被篡改的固件或软件包。
-- 构建或发布过程可以被篡改。
+**属于安全漏洞的范围**
+- 虚拟机逃逸：HarmonyOS 应用、`.hap`/`.hsp` 包或 Guest 进程突破 `Virtualization.framework` 微虚拟机边界，或越权读写未授权的 macOS 宿主机文件（超出显式配置的 `Docs/Shared` 共享目录范围）。
+- 宿主机 VMM、Virtio-GPU（`virglrenderer`）、`AF_VSOCK` 桥接服务、剪贴板、摄像头、音频或 `.hap`/`.hsp` 侧载解析器因不可信 Guest 数据或恶意安装包触发的内存安全问题或命令注入。
+- 固件下载、目录校验或解包流程中的路径穿越、域名白名单绕过或篡改包接受缺陷。
+- 构建、签名或发布流程可被篡改。
 
-**不属于安全漏洞的情况**
-- 容器内的root权限。这是有意提供的功能，只拥有普通Android应用的权限。
-- HarmonyOS本身的漏洞。请报告给Huawei。
+**不属于安全漏洞的范围**
+- Guest 微虚拟机容器内部的 root 权限（该权限仅限于隔离的虚拟机内部，属于预期功能）。
+- 华为 HarmonyOS 系统自身的漏洞（请直接向华为安全响应中心报告）。
 
 **使用前须知**
-- 所有容器及其进程都以Droidmony这一个应用的权限运行。HarmonyOS的权限管理和SELinux无法使容器或应用彼此隔离。请不要在容器中安装不信任的应用。
-- 安全芯片由软件实现。密钥保存在应用的文件中，由Android的沙盒而不是硬件保护。
+- HarmonyOS 运行在 Apple `Virtualization.framework` 提供的 ARM64 Linux 微虚拟机中，宿主机与虚拟机之间具备硬件虚拟化隔离。但在容器内部，HarmonyOS 权限与 SELinux 由用户态 `msh` 模拟，无法在容器内实现应用间强隔离，请勿安装不可信的 `.hap` 应用包。
+- 您在设置中主动挂载的共享文件夹（`Docs/Shared`）会按您选择的只读/读写权限暴露给虚拟机。
+- 容器内的安全芯片（`chip/`）为软件实现，其密钥存放在容器 `rootfs.ext4` 的 `/root/dev/msh_tee/` 中，依托 macOS 文件系统权限保护，而非专用硬件安全芯片。
 
-**如何确认APK是真的。** 正式版本使用上文所列SHA-256对应的证书签名，可以用`apksigner verify --print-certs`确认。用`gh attestation verify`还可以查看GitHub是从哪个提交构建的。
+**校验发布包签名**
+- 可在终端校验应用包签名与 Apple 公证票据：
+  ```bash
+  codesign --verify --deep --strict --verbose=2 /Applications/Macmony.app
+  spctl -a -vvv /Applications/Macmony.app
+  ```
+- 若发布了 GitHub 构建溯源证明，还可使用 `gh attestation verify Macmony.dmg --repo HongyuS/Macmony` 核验构建来源。

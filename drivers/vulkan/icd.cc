@@ -1,5 +1,5 @@
-// HarmonyOS Vulkan ICD front-end. Delegates rendering to a configurable backend
-// Mesa Vulkan ICD (such as lavapipe, virtio Venus, or Turnip) and adapts
+// HarmonyOS Vulkan ICD front-end. Delegates rendering to the guest Mesa
+// Vulkan ICD (virtio Venus primary, lavapipe software fallback) and adapts
 // VK_OHOS_native_buffer and VK_OHOS_external_memory to Linux dma-bufs and sync files.
 #define VK_NO_PROTOTYPES
 #define VK_ENABLE_BETA_EXTENSIONS
@@ -173,7 +173,6 @@ static VkPhysicalDevice dev_phys(VkDevice d){
   dev_caps_lock.unlock();
   return p;
 }
-static bool mali;
 static bool load(){
   static bool ok=[]{
     const char*env_icd=getenv("MACMONY_VK_ICD");
@@ -185,29 +184,21 @@ static bool load(){
       if(!l){ LOG(6,"no driver %{public}s: %{public}s",chosen,dlerror()); return false; }
     } else {
       bool has_drm=access("/dev/dri/renderD128",R_OK|W_OK)==0;
-      bool has_kgsl=access("/dev/kgsl-3d0",R_OK|W_OK)==0;
-      const char*phone_icd=has_kgsl?"/vendor/lib64/passthrough/vulkan.tu.so":"/vendor/lib64/passthrough/vulkan.mali.so";
-      const char*phone_alt=has_kgsl?"/vendor/lib64/passthrough/vulkan.mali.so":"/vendor/lib64/passthrough/vulkan.tu.so";
       const char*const drm_first[]={
         "/vendor/lib64/passthrough/libvulkan_virtio.so",
         "/vendor/lib64/passthrough/libvulkan_lvp.so",
-        phone_icd,
-        phone_alt,
       };
       const char*const sw_first[]={
         "/vendor/lib64/passthrough/libvulkan_lvp.so",
         "/vendor/lib64/passthrough/libvulkan_virtio.so",
-        phone_icd,
-        phone_alt,
       };
       const char*const*defaults=has_drm?drm_first:sw_first;
-      for(int i=0;i<4;i++){
+      for(int i=0;i<2;i++){
         l=dlopen(defaults[i],RTLD_NOW|RTLD_LOCAL);
         if(l){ chosen=defaults[i]; break; }
       }
       if(!l){ LOG(6,"no backend driver found: %{public}s",dlerror()); return false; }
     }
-    mali=(chosen&&strstr(chosen,"vulkan.mali.so")!=nullptr);
     tu_gipa=(PFN_vkGetInstanceProcAddr)dlsym(l,"vk_icdGetInstanceProcAddr");
     tu_gpdpa=(PFN_GetPhysicalDeviceProcAddr)dlsym(l,"vk_icdGetPhysicalDeviceProcAddr");
     auto neg=(VkResult(*)(u32*))dlsym(l,"vk_icdNegotiateLoaderICDInterfaceVersion");
@@ -1977,9 +1968,7 @@ static u32 fd_types(VkDevice d,int fd){
   auto f=D(vkGetMemoryFdPropertiesKHR);
   return f&&!f(d,VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,fd,&p)?p.memoryTypeBits:0;
 }
-// Buffers for the screen are marked for the Mali driver (drivers/mali/mali.patch): the display reads memory only, so what the GPU draws into them must not stay in caches it shares with the CPU
-static const VkBaseInStructure for_screen={(VkStructureType)1000999001,nullptr};
-static VkResult import(VkDevice d,const BufferHandle*h,const void*next,VkDeviceMemory*o){ const int fd=h->fd; VkBaseInStructure mark=for_screen; if(mali&&d_screen((u32)h->format,h->usage)){ mark.pNext=(const VkBaseInStructure*)next; next=&mark; } off_t n=lseek(fd,0,SEEK_END); u32 bits=fd_types(d,fd); int c=fcntl(fd,F_DUPFD_CLOEXEC,0); if(n<=0||!bits||c<0){ if(c>=0)close(c); return VK_ERROR_INVALID_EXTERNAL_HANDLE; } VkImportMemoryFdInfoKHR im={VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,next,VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,c}; VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,&im,(VkDeviceSize)n,(u32)__builtin_ctz(bits)}; VkResult r=D(vkAllocateMemory)(d,&a,nullptr,o); if(r){ close(c); LOG(6,"import of %{public}lld bytes: %{public}d",(long long)n,r); } return r; }
+static VkResult import(VkDevice d,const BufferHandle*h,const void*next,VkDeviceMemory*o){ const int fd=h->fd; off_t n=lseek(fd,0,SEEK_END); u32 bits=fd_types(d,fd); int c=fcntl(fd,F_DUPFD_CLOEXEC,0); if(n<=0||!bits||c<0){ if(c>=0)close(c); return VK_ERROR_INVALID_EXTERNAL_HANDLE; } VkImportMemoryFdInfoKHR im={VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,next,VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,c}; VkMemoryAllocateInfo a={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,&im,(VkDeviceSize)n,(u32)__builtin_ctz(bits)}; VkResult r=D(vkAllocateMemory)(d,&a,nullptr,o); if(r){ close(c); LOG(6,"import of %{public}lld bytes: %{public}d",(long long)n,r); } return r; }
 static void mem_type_props(VkDevice d,u32 idx,bool&host_visible,bool&host_coherent){
   host_visible=false; host_coherent=false;
   VkPhysicalDevice pd=dev_phys(d);
@@ -2324,7 +2313,7 @@ API VkResult x_vkCreateImage(VkDevice d,const VkImageCreateInfo*ci,const VkAlloc
     pic_add((u64)*o,fmt,own,&sh);
     return VK_SUCCESS;
   }
-  u32 px=yuv?(k.format==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM?1:2):pixel(k.format); u64 st=h?(u64)h->stride:yuv?(k.extent.width*px+255)&~255ull:asked.w==(int)k.extent.width&&asked.h==(int)k.extent.height&&asked.stride>=k.extent.width*px?asked.stride:d_row(k.extent.width*px,px); VkSubresourceLayout pls[2]; memset(pls,0,sizeof pls); pls[0].rowPitch=pls[1].rowPitch=st; pls[1].offset=st*((k.extent.height+1)&~1u); // as drivers/display/gralloc.cc lays them out
+  u32 px=yuv?(k.format==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM?1:2):pixel(k.format); u64 st=h?(u64)h->stride:yuv?(k.extent.width*px+255)&~255ull:asked.w==(int)k.extent.width&&asked.h==(int)k.extent.height&&asked.stride>=k.extent.width*px?asked.stride:d_tight(k.extent.width*px,px); VkSubresourceLayout pls[2]; memset(pls,0,sizeof pls); pls[0].rowPitch=pls[1].rowPitch=st; pls[1].offset=st*((k.extent.height+1)&~1u); // as drivers/display/gralloc.cc lays them out
   VkImageDrmFormatModifierExplicitCreateInfoEXT m={VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,w.head,0,yuv?2u:1u,pls};
   VkExternalMemoryImageCreateInfo e={VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,dev_supports_drm_modifier(d)?(const void*)&m:w.head,VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
   k.pNext=&e; k.tiling=dev_supports_drm_modifier(d)?VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:VK_IMAGE_TILING_LINEAR;
@@ -3180,7 +3169,7 @@ API VkResult x_vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache pc,u32 n,con
 }
 
 // Smaller and smaller copies of a picture (its mip levels): DDGR halves the sides until both are 0, although a side is never less than 1. For a picture of 150 x 1250 the ninth level is asked for as 0 x 4.
-// Turnip takes the last column to be 0-1, the GPU writes 16384 pixels a row far behind the picture and hangs, and with it HarmonyOS' whole screen (the clock's list did it). A side of 0 becomes 1; what cannot be put right is left out.
+// Clamp any zero-extent blit region at offset 0 to 1 and skip degenerate regions at non-zero offsets.
 static bool thick(VkOffset3D*o){ if(o[0].x==o[1].x){ if(o[0].x)return false; o[1].x=1; } if(o[0].y==o[1].y){ if(o[0].y)return false; o[1].y=1; } return true; }
 template<class R> static bool thin(const R*r,u32 n){ auto none=[](const VkOffset3D*o){ return o[0].x==o[1].x||o[0].y==o[1].y; }; for(u32 i=0;i<n;i++)if(none(r[i].srcOffsets)||none(r[i].dstOffsets))return true; return false; }
 API void x_vkCmdBlitImage(VkCommandBuffer c,VkImage s,VkImageLayout sl,VkImage t,VkImageLayout tl,u32 n,const VkImageBlit*r,VkFilter f){ if(!thin(r,n)){ D(vkCmdBlitImage)(c,s,sl,t,tl,n,r,f); return; } for(u32 i=0;i<n;i++){ VkImageBlit k=r[i]; if(thick(k.srcOffsets)&&thick(k.dstOffsets))D(vkCmdBlitImage)(c,s,sl,t,tl,1,&k,f); } }
