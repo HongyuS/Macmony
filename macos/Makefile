@@ -101,6 +101,7 @@ app: sign
 		$(APP_BUNDLE)/Contents/Resources/vulkan \
 		$(APP_BUNDLE)/Contents/Resources/GuestRuntime \
 		$(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyApp.bundle \
+		$(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyVMM.bundle \
 		$(APP_BUNDLE)/Contents/embedded.provisionprofile; \
 	cp -f $(APP_BIN) $(APP_BUNDLE)/Contents/MacOS/MacmonyApp; \
 	chmod 755 $(APP_BUNDLE)/Contents/MacOS/MacmonyApp; \
@@ -121,6 +122,13 @@ app: sign
 			cp -R Sources/MacmonyApp/Resources/Licenses $(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyApp.bundle/Contents/Resources/Licenses; \
 		fi; \
 		codesign --force --sign "$$SIGN_ID" $$DMG_CODESIGN_EXTRA $(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyApp.bundle; \
+	fi; \
+	if [ -d $(BUILD_DIR)/Macmony_MacmonyVMM.bundle ]; then \
+		cp -R $(BUILD_DIR)/Macmony_MacmonyVMM.bundle $(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyVMM.bundle; \
+		codesign --force --sign "$$SIGN_ID" $$DMG_CODESIGN_EXTRA $(APP_BUNDLE)/Contents/Resources/Macmony_MacmonyVMM.bundle; \
+	else \
+		echo "Error: $(BUILD_DIR)/Macmony_MacmonyVMM.bundle not found; MacmonyVMM resources are required" >&2; \
+		exit 1; \
 	fi; \
 	bundle_arm64_dylib() { \
 		src="$$1"; name="$$2"; ensure_loader_rpath="$$3"; \
