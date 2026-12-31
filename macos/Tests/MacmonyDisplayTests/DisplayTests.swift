@@ -2002,6 +2002,61 @@ struct DisplayTests {
         #expect(view.performKeyEquivalent(with: cmdC) == false)
         #expect(captured.snapshot().count == beforeForbiddenCount)
     }
+
+    @Test("DisplayFrame.downscaled preserves aspect ratio, color quadrants, and shrinks PNG size")
+    func displayFrameDownscalePreservesAspectAndColors() throws {
+        // 640x400 four-quadrant frame -> downscale into 320x200 (exact 16:10) and 160x160 (letterboxed 160x100)
+        let w = 640, h = 400
+        var px = Data(count: w * h * 4)
+        px.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<h {
+                for x in 0..<w {
+                    let o = (y * w + x) * 4
+                    if y < h / 2 && x < w / 2 {
+                        p[o] = 220; p[o + 1] = 20; p[o + 2] = 20; p[o + 3] = 255
+                    } else if y < h / 2 {
+                        p[o] = 20; p[o + 1] = 210; p[o + 2] = 20; p[o + 3] = 255
+                    } else if x < w / 2 {
+                        p[o] = 20; p[o + 1] = 40; p[o + 2] = 230; p[o + 3] = 255
+                    } else {
+                        p[o] = 240; p[o + 1] = 230; p[o + 2] = 40; p[o + 3] = 255
+                    }
+                }
+            }
+        }
+        let frame = DisplayFrame(seq: 7, width: w, height: h, stride: w * 4, format: .rgba8888, pixels: px)
+
+        // Already smaller -> unchanged
+        let same = frame.downscaled(maxWidth: 1024, maxHeight: 1024)
+        #expect(same.width == w && same.height == h)
+
+        // Fit into 320x200 -> exact 320x200
+        let thumb = frame.downscaled(maxWidth: 320, maxHeight: 200)
+        #expect(thumb.width == 320 && thumb.height == 200)
+        #expect(thumb.seq == 7)
+        let tBytes = thumb.toTightRGBA8888()
+        // Sample center of top-left (red) and bottom-right (yellow) quadrants
+        let tl = (50 * 320 + 80) * 4
+        let br = (150 * 320 + 240) * 4
+        #expect(tBytes[tl] == 220 && tBytes[tl + 1] == 20 && tBytes[tl + 2] == 20)
+        #expect(tBytes[br] == 240 && tBytes[br + 1] == 230 && tBytes[br + 2] == 40)
+
+        // Fit into square 160x160 -> aspect preserved as 160x100
+        let aspect = frame.downscaled(maxWidth: 160, maxHeight: 160)
+        #expect(aspect.width == 160 && aspect.height == 100)
+
+        // Verify written thumb PNG is valid and smaller than full-res noisy PNG
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("macmony-downscale-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fullURL = tmp.appendingPathComponent("full.png")
+        let thumbURL = tmp.appendingPathComponent("thumb.png")
+        try frame.writePNG(to: fullURL)
+        try thumb.writePNG(to: thumbURL)
+        let fullSz = (try FileManager.default.attributesOfItem(atPath: fullURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        let thumbSz = (try FileManager.default.attributesOfItem(atPath: thumbURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        #expect(thumbSz > 0 && thumbSz < fullSz)
+    }
 }
 
 @MainActor
