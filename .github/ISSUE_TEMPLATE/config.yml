@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Question / 質問 / 疑问
-    url: https://github.com/NarYuki/Droidmony/discussions
-    about: How something is done, or anything that is neither a fault nor a request. / 使い方の質問や、不具合でも要望でもない話題はこちらへ。 / 使用方法，或既不是问题也不是建议的话题。
-  - name: Security problem / 脆弱性の報告 / 报告安全漏洞
-    url: https://github.com/NarYuki/Droidmony/security/advisories/new
-    about: Please do not open a public issue for it. / 公開のissueには書かず、こちらから非公開で送ってください。 / 请勿提交公开的issue，请从这里私下报告。
+  - name: Questions & Discussions / 疑问与讨论
+    url: https://github.com/HongyuS/Macmony/discussions
+    about: Usage questions, tips, or topics that are neither a bug nor a feature request. / 使用方法、经验交流，或既非 Bug 也非功能建议的话题。
+  - name: Report a security vulnerability / 报告安全漏洞
+    url: https://github.com/HongyuS/Macmony/security/advisories/new
+    about: Please do not report security issues in public issues. / 请勿在公开 Issue 中披露安全漏洞，请由此私下报告。

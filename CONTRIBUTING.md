@@ -1,41 +1,40 @@
 # Contributing
 
-[日本語](CONTRIBUTING.ja.md) · [简体中文](CONTRIBUTING.zh.md)
+[简体中文](CONTRIBUTING.zh.md)
 
-English, Japanese and Chinese are all fine everywhere.
+English and Simplified Chinese are welcome in issues, pull requests, and discussions.
 
 | You have | Where |
 |---|---|
-| a fault | [Issue: Something does not work](https://github.com/NarYuki/Droidmony/issues/new?template=1-bug.yml), with the logs |
-| a wish | [Issue: Request](https://github.com/NarYuki/Droidmony/issues/new?template=2-request.yml) |
-| tried it on a phone | [Issue: Report on a phone](https://github.com/NarYuki/Droidmony/issues/new?template=3-phone.yml) |
-| a translation | [docs/translating.md](docs/translating.md) |
-| a question | [Discussions](https://github.com/NarYuki/Droidmony/discussions) |
-| a security problem | [in private](SECURITY.md) |
+| a bug | [Issue: Bug report](https://github.com/HongyuS/Macmony/issues/new?template=1-bug.yml), with diagnostics or logs |
+| a feature request | [Issue: Feature request](https://github.com/HongyuS/Macmony/issues/new?template=2-request.yml) |
+| a question | [Discussions](https://github.com/HongyuS/Macmony/discussions) |
+| a security vulnerability | [Report in private](SECURITY.md) |
 
-## What happens to an issue
+## Issue triage
 
-1. **`needs triage`**: nobody has looked at it yet.
-2. **`needs info`**: something is missing, and the question is in the comments. Your answer takes the label off. Without one for three weeks the issue is closed a week later; it can be opened again.
-3. **`confirmed`**: the fault has been seen here, or the request is accepted. An `area:` label says which part it belongs to.
-4. Closed with the change that settles it, or as **`duplicate`**, **`wontfix`** (with the reason) or **`HarmonyOS`** (it is the same on Huawei's own devices, or needs Huawei's hardware).
-
-Droidmony is made in spare time, so there is no promise of when.
+1. **`needs triage`**: not yet reviewed.
+2. **`needs info`**: more details or diagnostics are needed. Replying removes the label; inactive issues may be closed and can be reopened at any time.
+3. **`confirmed`**: reproduced or accepted, tagged with an `area:` label (`macos`, `guest`, `runtime`, `drivers`, `security chip`, `build`, or `documentation`).
+4. Closed once fixed, or closed as **`duplicate`**, **`wontfix`** (with explanation), or **`HarmonyOS`** (behavior inherent to HarmonyOS itself or requiring Huawei hardware).
 
 ## Pull requests
 
-- **Larger changes:** open an issue first, so that nobody works for nothing. Small corrections can come right away.
-- **Building:** [docs/building.md](docs/building.md). How the parts work together: [docs/how-it-works.md](docs/how-it-works.md).
-- **One subject per pull request.** Say why, and on which phone you tried it. "Not tried on a phone" is a useful answer too.
-- **Tests:** logic without Android belongs into `shared/`, with a test.
-- **Texts in the app** are in `app/src/main/res/values/strings.xml` (English) and `values-*/strings.xml` (the other languages), never in the code. A new text has to be there in English; add the languages you know. [docs/translating.md](docs/translating.md) says how.
-- **Containers of users must survive.** If a container is built differently after your change, add a step to `Upgrade.kt`; never change one that was in a release.
-- GitHub builds and tests every pull request. It is merged as one commit when that passes and the maintainer has read it.
+- **Larger changes**: open an issue or discussion first to align on design before investing significant effort. Small bug fixes and doc improvements can be submitted directly.
+- **Building & architecture**: see [README.md](README.md#building-and-packaging) for build instructions and [docs/how-it-works.md](docs/how-it-works.md) for how the host microVM, Virtio-GPU Venus, guest runtime, and VDI drivers fit together.
+- **One topic per pull request**: describe what changed, why, and the Mac / macOS / HarmonyOS PC environment where it was tested (or state clearly if only unit tests were run).
+- **Target platform**: Macmony targets **macOS 27+ on Apple Silicon (ARM64)** exclusively and HarmonyOS 7 PC (`MateBook Pro`, `HAD-W24`).
+- **Tests**:
+  - Host Swift changes belong in `macos/Sources/` with unit tests under `macos/Tests/` (`cd macos && make test`).
+  - Verify `cd macos && make app` builds cleanly with zero compiler warnings and valid code signing.
+  - Guest runtime, driver, and firmware changes should include or update matching C/C++ or Python tests where applicable.
+- **Localization**: user-facing strings in `MacmonyApp` live in `macos/Sources/MacmonyApp/Resources/en.lproj/Localizable.strings` and `zh-Hans.lproj/Localizable.strings`, never hardcoded in Swift views. Both files must maintain 100% key and format-specifier parity (enforced by the unit test suite).
+- **Preserve user containers**: never break existing user `rootfs.ext4` images or container data. Runtime updates to existing containers should go through the non-destructive runtime upgrade path (`MaintenanceVMRunner.upgradeRuntime`).
 
-## What cannot be taken
+## What cannot be accepted
 
-- Files, keys or decompiled code of HUAWEI's firmware or of any other proprietary source. Descriptions of how something behaves are welcome.
-- Code whose licence does not go with the AGPL-3.0. What does is named in [THIRD_PARTY.md](THIRD_PARTY.md), and a library also in the app's list of licences (`sh tools/licenses.sh` checks it).
-- Keys or certificates of genuine Huawei devices, or forged ones.
+- Proprietary HUAWEI firmware files, images, system binaries, keys, or decompiled code. Behavioral descriptions and clean-room implementations are welcome.
+- Code whose license is incompatible with [AGPL-3.0](LICENSE). Compatible third-party code or libraries must be documented in [THIRD_PARTY.md](THIRD_PARTY.md) and `macos/Sources/MacmonyApp/Resources/Licenses/manifest.json`.
+- Keys or certificates extracted from genuine Huawei hardware, or forged Huawei certificates.
 
-Your contribution comes under the [AGPL-3.0](LICENSE), like the rest. Please also read the [code of conduct](CODE_OF_CONDUCT.md).
+All contributions are licensed under [AGPL-3.0](LICENSE). Please also follow the [Code of Conduct](CODE_OF_CONDUCT.md).

@@ -106,7 +106,7 @@ public final class SideloadCoordinator: @unchecked Sendable {
             throw SideloadError.invalidMetadata("Unable to identify primary HAP module")
         }
 
-        // Group requested permissions per bundle for multi-package signing (matches Droidmony Installer.kt).
+        // Group requested permissions per bundle for multi-package signing.
         var permsByBundle: [String: [String]] = [:]
         for meta in metas {
             var list = permsByBundle[meta.bundleName] ?? []
