@@ -2,10 +2,11 @@ import MacmonyVMM
 import SwiftUI
 
 /// Crafted macOS App Store card for a single HarmonyOS catalog app with async online icon,
-/// PC Native / Universal pill, disambiguated subtitle, local-archive indicator, and live action control.
+/// uniform 2-row metadata (`v<version> · <size>` + contextual pills), and live action control.
 struct AppStoreCardView: View {
     let app: PreloadAppDescriptor
     let store: MacmonyAppStore
+    let showPlatformBadge: Bool
     let isSelectedInInspector: Bool
     let isBatchSelecting: Bool
     let isBatchChecked: Bool
@@ -29,29 +30,7 @@ struct AppStoreCardView: View {
     }
 
     private var displayName: String {
-        AppCenterCatalogCuration.displayName(for: app)
-    }
-
-    private var disambiguationSubtitle: String? {
-        switch app.bundle {
-        case "cn.wps.office.hap":
-            return L10n.tr("appCenter.card.wpsPCSubtitle")
-        case "cn.wps.mobileoffice.hap":
-            return L10n.tr("appCenter.card.wpsUniversalSubtitle")
-        case "com.ss.ohpc.ugc.aweme":
-            return L10n.tr("appCenter.card.douyinPCSubtitle")
-        case "com.ss.hm.ugc.aweme":
-            return L10n.tr("appCenter.card.douyinUniversalSubtitle")
-        default:
-            return nil
-        }
-    }
-
-    private var subtitlePrefix: String {
-        if let custom = disambiguationSubtitle {
-            return custom
-        }
-        return "v\(app.version)"
+        AppCenterPresentation.displayName(for: app)
     }
 
     private var isHighlighted: Bool {
@@ -73,36 +52,30 @@ struct AppStoreCardView: View {
 
                     AppCenterAppIconView(app: app, size: 44, store: store)
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(displayName)
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
-                        Text(subtitlePrefix)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
                         HStack(spacing: 6) {
-                            AppCenterPlatformBadge(isPCNative: app.isPCNative)
-                                .fixedSize()
+                            if showPlatformBadge {
+                                AppCenterPlatformBadge(isPCNative: app.isPCNative)
+                                    .fixedSize()
+                            }
+
+                            Text("v\(app.version) · \(OOBEFormatters.byteCount(app.loadBytes))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
 
                             if isLocalArchiveAvailable {
-                                Text(L10n.tr("appCenter.pill.localArchive"))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.teal)
-                                    .lineLimit(1)
-                            } else {
-                                Text(OOBEFormatters.byteCount(app.loadBytes))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                AppCenterLocalArchiveBadge()
+                                    .fixedSize()
                             }
                         }
-                        .padding(.top, 1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -389,6 +362,18 @@ struct AppCenterPlatformBadge: View {
                 isPCNative ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.07),
                 in: Capsule()
             )
+    }
+}
+
+/// Compact pill marking apps backed by an attached local Huawei preload archive (0 network transfer).
+struct AppCenterLocalArchiveBadge: View {
+    var body: some View {
+        Text(L10n.tr("appCenter.pill.localArchive"))
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.teal)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.teal.opacity(0.14), in: Capsule())
     }
 }
 

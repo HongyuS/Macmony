@@ -117,82 +117,8 @@ struct AppCenterAppIconView: View {
     }
 }
 
-/// Curated editorial ordering and locale-consistent presentation helpers for App Center.
-enum AppCenterCatalogCuration {
-    /// Top 6 PC Native apps highlighted on the Featured landing page.
-    static let pcSpotlightBundles: [String] = [
-        "cn.wps.office.hap",
-        "com.dingtalk.hmos.pc",
-        "com.foxit.foxitpdfeditor",
-        "com.lemon.lvpro",
-        "com.ss.ohpc.ugc.aweme",
-        "com.edrawsoft.mindmaster.pc",
-    ]
-
-    /// Top 6 Universal apps highlighted on the Featured landing page.
-    static let universalSpotlightBundles: [String] = [
-        "yylx.danmaku.bili",
-        "com.xingin.xhs_hos",
-        "com.amap.hmapp",
-        "com.jd.hm.mall",
-        "com.sankuai.hmeituan",
-        "com.quark.ohosbrowser",
-    ]
-
-    private static let recommendedOrder: [String: Int] = {
-        let ordered: [String] = [
-            // PC Native recommended order
-            "cn.wps.office.hap",
-            "com.dingtalk.hmos.pc",
-            "com.foxit.foxitpdfeditor",
-            "com.lemon.lvpro",
-            "com.ss.ohpc.ugc.aweme",
-            "com.edrawsoft.mindmaster.pc",
-            "com.edrawsoft.edrawmax.pc",
-            "cn.wondershare.filmora.2in1",
-            "com.zwsoft.zwcad.PE",
-            "com.photosir.himirage",
-            "com.meitu.mtxxpro",
-            "com.haitai.htbrowser",
-            "com.xunlei.xmp",
-            "com.haozip2345.app",
-            "com.strato.webprinter",
-            // Universal recommended order
-            "yylx.danmaku.bili",
-            "com.xingin.xhs_hos",
-            "com.amap.hmapp",
-            "com.jd.hm.mall",
-            "com.sankuai.hmeituan",
-            "com.quark.ohosbrowser",
-            "com.ss.hm.ugc.aweme",
-            "com.kuaishou.hmapp",
-            "cn.wps.mobileoffice.hap",
-            "com.qiyi.video.hmy",
-            "com.youku.next",
-            "com.xunlei.thunder",
-            "com.ximalaya.ting.xmharmony",
-            "com.dragon.read.next",
-            "com.phoenix.read.next",
-            "com.baidu.baiduapp",
-            "com.ss.hm.article.news",
-            "com.xunmeng.pinduoduo.hos",
-            "com.vip.hosapp",
-            "com.wuba.life",
-            "com.kanyun.hos.leo",
-            "com.zuoyebang.homework",
-        ]
-        var dict: [String: Int] = [:]
-        dict.reserveCapacity(ordered.count)
-        for (idx, bundle) in ordered.enumerated() {
-            dict[bundle] = idx
-        }
-        return dict
-    }()
-
-    static func recommendedRank(for bundle: String) -> Int {
-        recommendedOrder[bundle] ?? Int.max
-    }
-
+/// Locale-consistent presentation and dynamic metadata formatting helpers for App Center.
+enum AppCenterPresentation {
     /// Resolves the active app display locale matching `L10n.activeBundle` (`-AppleLanguages` safe).
     static var activeDisplayLocale: Locale {
         let preferred = Bundle.preferredLocalizations(
@@ -206,17 +132,59 @@ enum AppCenterCatalogCuration {
         app.displayName(for: activeDisplayLocale)
     }
 
-    /// Returns the complementary alternate name (e.g., Chinese original when viewing in English,
-    /// or English alias when viewing in Chinese) if distinct from the primary display name.
-    static func secondaryDisplayName(for app: PreloadAppDescriptor) -> String? {
-        let primary = displayName(for: app)
-        if primary != app.name {
-            return app.name
+    /// Returns display names shared by two or more distinct bundle IDs in `apps`
+    /// so homogeneous grids can dynamically reveal platform badges when needed.
+    static func duplicateDisplayNames(in apps: [PreloadAppDescriptor]) -> Set<String> {
+        var bundlesByName: [String: Set<String>] = [:]
+        bundlesByName.reserveCapacity(apps.count)
+        for app in apps {
+            bundlesByName[displayName(for: app), default: []].insert(app.bundle)
         }
-        if let alias = app.englishAlias, !alias.isEmpty, alias != primary {
-            return alias
+        return Set(bundlesByName.compactMap { name, bundles in
+            bundles.count > 1 ? name : nil
+        })
+    }
+
+    /// Formats manifest `types` dynamically (e.g. `["2in1", "tablet", "phone"]`)
+    /// in canonical desktop-first order without hardcoding device assumptions.
+    static func formattedDeviceTypes(_ types: [String]) -> String {
+        let priority: [String: Int] = [
+            "2in1": 0,
+            "tablet": 1,
+            "phone": 2,
+            "car": 3,
+        ]
+        var seen: Set<String> = []
+        let normalized = types
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .filter { seen.insert($0.lowercased()).inserted }
+            .sorted { lhs, rhs in
+                let lKey = lhs.lowercased()
+                let rKey = rhs.lowercased()
+                let lRank = priority[lKey] ?? Int.max
+                let rRank = priority[rKey] ?? Int.max
+                if lRank != rRank {
+                    return lRank < rRank
+                }
+                return lKey < rKey
+            }
+
+        let labels = normalized.map { token -> String in
+            switch token.lowercased() {
+            case "2in1":
+                return L10n.tr("appCenter.deviceType.2in1")
+            case "tablet":
+                return L10n.tr("appCenter.deviceType.tablet")
+            case "phone":
+                return L10n.tr("appCenter.deviceType.phone")
+            case "car":
+                return L10n.tr("appCenter.deviceType.car")
+            default:
+                return token
+            }
         }
-        return nil
+        return labels.joined(separator: " / ")
     }
 
     static func moduleBreakdown(for app: PreloadAppDescriptor) -> (hapCount: Int, hspCount: Int) {

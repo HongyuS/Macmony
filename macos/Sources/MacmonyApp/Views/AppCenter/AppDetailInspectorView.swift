@@ -25,11 +25,24 @@ struct AppDetailInspectorView: View {
     }
 
     private var displayName: String {
-        AppCenterCatalogCuration.displayName(for: app)
+        AppCenterPresentation.displayName(for: app)
     }
 
-    private var alternateName: String? {
-        AppCenterCatalogCuration.secondaryDisplayName(for: app)
+    private var isSignatureVerified: Bool {
+        switch appState {
+        case .readyForBoot, .waitingForOOBE, .installing, .installed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var compatibilityText: String {
+        let formattedTypes = AppCenterPresentation.formattedDeviceTypes(app.entry.types)
+        if formattedTypes.isEmpty {
+            return L10n.fmt("appCenter.inspector.compatibilityAPIOnly", app.minAPIVersion)
+        }
+        return L10n.fmt("appCenter.inspector.compatibilityValue", app.minAPIVersion, formattedTypes)
     }
 
     private var isActiveTransfer: Bool {
@@ -100,22 +113,11 @@ struct AppDetailInspectorView: View {
                     .font(.title3.weight(.bold))
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let alternateName {
-                    Text(alternateName)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
                 HStack(spacing: 6) {
                     AppCenterPlatformBadge(isPCNative: app.isPCNative)
 
                     if isLocalArchiveAvailable {
-                        Text(L10n.tr("appCenter.pill.localArchive"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.teal)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.teal.opacity(0.14), in: Capsule())
+                        AppCenterLocalArchiveBadge()
                     }
                 }
                 .padding(.top, 2)
@@ -151,7 +153,7 @@ struct AppDetailInspectorView: View {
                 .controlSize(.large)
                 .disabled(!store.profile.enableSideload)
 
-            case .updateAvailable(let installedName, _, let availableName, _):
+            case .updateAvailable:
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
                         store.installPreloadApp(app.bundle)
@@ -164,11 +166,6 @@ struct AppDetailInspectorView: View {
                     .buttonBorderShape(.capsule)
                     .controlSize(.large)
                     .disabled(!store.profile.enableSideload)
-
-                    Text(L10n.fmt("appCenter.installed.versionTransition", installedName, availableName))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
 
                     if store.canOpenInstalledApps {
                         Button {
@@ -253,17 +250,6 @@ struct AppDetailInspectorView: View {
                     )
 
                     Button {
-                        store.focusDisplayWindow()
-                    } label: {
-                        Text(L10n.tr("appCenter.banner.oobe.action"))
-                            .font(.callout.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.regular)
-
-                    Button {
                         store.cancelPreloadApp(app.bundle)
                     } label: {
                         Text(L10n.tr("appCenter.action.remove"))
@@ -280,20 +266,6 @@ struct AppDetailInspectorView: View {
                         symbolName: "checkmark.circle.fill",
                         tint: .teal
                     )
-
-                    if store.runState == .stopped && store.profile.isReadyToBoot {
-                        Button {
-                            store.startVMAndShowDisplay()
-                        } label: {
-                            Text(L10n.tr("appCenter.banner.stopped.action"))
-                                .font(.callout.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.regular)
-                        .disabled(store.isAnyMaintenanceBusy)
-                    }
 
                     Button {
                         store.cancelPreloadApp(app.bundle)
@@ -360,7 +332,7 @@ struct AppDetailInspectorView: View {
     // MARK: - Metadata Grid
 
     private var metadataSection: some View {
-        let breakdown = AppCenterCatalogCuration.moduleBreakdown(for: app)
+        let breakdown = AppCenterPresentation.moduleBreakdown(for: app)
         let moduleText = breakdown.hspCount > 0
             ? L10n.fmt("appCenter.inspector.modulesSummary", app.fileCount, breakdown.hapCount, breakdown.hspCount)
             : L10n.fmt("appCenter.inspector.modulesHapOnly", breakdown.hapCount)
@@ -391,17 +363,24 @@ struct AppDetailInspectorView: View {
 
             metadataRow(
                 label: L10n.tr("appCenter.inspector.compatibility"),
-                value: L10n.fmt("appCenter.inspector.compatibilityValue", app.minAPIVersion)
+                value: compatibilityText
             )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.tr("appCenter.inspector.signature"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Label(L10n.tr("appCenter.inspector.signatureValue"), systemImage: "checkmark.seal.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
-                    .fixedSize(horizontal: false, vertical: true)
+                if isSignatureVerified {
+                    Label(L10n.tr("appCenter.inspector.signatureVerified"), systemImage: "checkmark.seal.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Label(L10n.tr("appCenter.inspector.signaturePending"), systemImage: "checkmark.shield")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {

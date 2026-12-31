@@ -36,14 +36,51 @@ enum AppCenterSection: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// Native macOS 27 floating Liquid Glass source-list sidebar with live guest readiness footer
-/// and attached local preload archive chips.
+/// Native macOS 27 floating Liquid Glass source-list sidebar with single persistent VM status
+/// footer (+ compact inline action) and attached local preload archive chips.
 struct AppCenterSidebarView: View {
+    private enum SidebarVMStatus: Equatable {
+        case ready
+        case preOOBE
+        case paused
+        case booting
+        case stopped
+    }
+
     @Binding var selection: AppCenterSection
     let store: MacmonyAppStore
     let pcNativeCount: Int
     let universalCount: Int
     let installedBadgeCount: Int
+
+    /// Hide sidebar VM status whenever `.sideloadDisabled` shows the blocking top banner
+    /// so VM/installation status never appears in two places simultaneously.
+    private var showVMStatusRow: Bool {
+        store.profile.enableSideload
+    }
+
+    private var hasFooterContent: Bool {
+        showVMStatusRow || !store.attachedLocalPreloadArchives.isEmpty
+    }
+
+    private var vmStatus: SidebarVMStatus {
+        if store.isGuestDesktopReady {
+            return .ready
+        }
+        if store.isGuestInOOBE {
+            return .preOOBE
+        }
+        if store.runState == .paused {
+            return .paused
+        }
+        if store.runState == .starting
+            || store.isUpgradingRuntime
+            || store.runState == .running
+        {
+            return .booting
+        }
+        return .stopped
+    }
 
     var body: some View {
         List(selection: $selection) {
@@ -74,7 +111,9 @@ struct AppCenterSidebarView: View {
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 200, ideal: 215, max: 240)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            sidebarStatusFooter
+            if hasFooterContent {
+                sidebarStatusFooter
+            }
         }
     }
 
@@ -84,13 +123,8 @@ struct AppCenterSidebarView: View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
 
-            HStack(spacing: 7) {
-                guestStatusIndicator
-                Text(guestStatusLabel)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
+            if showVMStatusRow {
+                vmStatusRow
             }
 
             if !store.attachedLocalPreloadArchives.isEmpty {
@@ -107,23 +141,46 @@ struct AppCenterSidebarView: View {
     }
 
     @ViewBuilder
+    private var vmStatusRow: some View {
+        let row = HStack(spacing: 7) {
+            guestStatusIndicator
+            Text(guestStatusLabel)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            guestStatusActionButton
+        }
+
+        switch vmStatus {
+        case .stopped:
+            row.help(L10n.tr("appCenter.sidebar.status.stopped.help"))
+        case .preOOBE:
+            row.help(L10n.tr("appCenter.sidebar.status.inOOBE.help"))
+        case .paused:
+            row.help(L10n.tr("appCenter.sidebar.status.paused.help"))
+        case .ready, .booting:
+            row
+        }
+    }
+
+    @ViewBuilder
     private var guestStatusIndicator: some View {
-        if store.isGuestDesktopReady {
+        switch vmStatus {
+        case .ready:
             Circle()
                 .fill(.green)
                 .frame(width: 7, height: 7)
-        } else if store.isGuestInOOBE || store.runState == .paused {
+        case .preOOBE, .paused:
             Circle()
                 .fill(.orange)
                 .frame(width: 7, height: 7)
-        } else if store.runState == .starting
-            || store.isUpgradingRuntime
-            || (store.runState == .running && !store.guestBootCompleted)
-        {
+        case .booting:
             ProgressView()
                 .controlSize(.mini)
                 .frame(width: 10, height: 10)
-        } else {
+        case .stopped:
             Circle()
                 .fill(.secondary.opacity(0.55))
                 .frame(width: 7, height: 7)
@@ -131,22 +188,54 @@ struct AppCenterSidebarView: View {
     }
 
     private var guestStatusLabel: String {
-        if store.isGuestDesktopReady {
+        switch vmStatus {
+        case .ready:
             return L10n.tr("appCenter.status.desktopReady")
-        }
-        if store.isGuestInOOBE {
+        case .preOOBE:
             return L10n.tr("appCenter.status.inOOBE")
-        }
-        if store.runState == .paused {
+        case .paused:
             return L10n.tr("appCenter.status.paused")
-        }
-        if store.runState == .starting
-            || store.isUpgradingRuntime
-            || (store.runState == .running && !store.guestBootCompleted)
-        {
+        case .booting:
             return L10n.tr("appCenter.status.starting")
+        case .stopped:
+            return L10n.tr("appCenter.status.stopped")
         }
-        return L10n.tr("appCenter.status.stopped")
+    }
+
+    @ViewBuilder
+    private var guestStatusActionButton: some View {
+        switch vmStatus {
+        case .stopped:
+            Button(L10n.tr("appCenter.sidebar.action.start")) {
+                store.startVMAndShowDisplay()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(!store.profile.isReadyToBoot || store.isAnyMaintenanceBusy || store.runState == .stopping)
+            .help(L10n.tr("appCenter.sidebar.status.stopped.help"))
+
+        case .paused:
+            Button(L10n.tr("appCenter.sidebar.action.resume")) {
+                store.resumeVMAndShowDisplay()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            .help(L10n.tr("appCenter.sidebar.status.paused.help"))
+
+        case .preOOBE:
+            Button(L10n.tr("appCenter.sidebar.action.show")) {
+                store.focusDisplayWindow()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            .help(L10n.tr("appCenter.sidebar.status.inOOBE.help"))
+
+        case .ready, .booting:
+            EmptyView()
+        }
     }
 
     private func localArchiveChip(_ archive: PreloadLocalArchiveMatch) -> some View {

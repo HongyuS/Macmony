@@ -57,8 +57,8 @@ struct AppCenterInstalledView: View {
             return nil
         }
         .sorted { lhs, rhs in
-            AppCenterCatalogCuration.displayName(for: lhs.app)
-                .localizedStandardCompare(AppCenterCatalogCuration.displayName(for: rhs.app)) == .orderedAscending
+            AppCenterPresentation.displayName(for: lhs.app)
+                .localizedStandardCompare(AppCenterPresentation.displayName(for: rhs.app)) == .orderedAscending
         }
     }
 
@@ -131,7 +131,7 @@ struct AppCenterInstalledView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(AppCenterCatalogCuration.displayName(for: app))
+                            Text(AppCenterPresentation.displayName(for: app))
                                 .font(.callout.weight(.semibold))
                                 .lineLimit(1)
                             AppCenterPlatformBadge(isPCNative: app.isPCNative)
@@ -246,7 +246,7 @@ struct AppCenterInstalledView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(AppCenterCatalogCuration.displayName(for: app))
+                            Text(AppCenterPresentation.displayName(for: app))
                                 .font(.callout.weight(.semibold))
                                 .lineLimit(1)
                             AppCenterPlatformBadge(isPCNative: app.isPCNative)
@@ -448,7 +448,7 @@ struct AppCenterInstalledView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(AppCenterCatalogCuration.displayName(for: app))
+                            Text(AppCenterPresentation.displayName(for: app))
                                 .font(.callout.weight(.semibold))
                                 .lineLimit(1)
                             AppCenterPlatformBadge(isPCNative: app.isPCNative)

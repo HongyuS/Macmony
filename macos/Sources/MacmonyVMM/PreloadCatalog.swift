@@ -65,14 +65,9 @@ public struct PreloadPackage: Codable, Equatable, Hashable, Sendable {
         length - image
     }
 
-    /// Basename of the remote HOTA archive (e.g. `update_full_preload_HAD-W24_all_cn_R13.zip`).
+    /// Basename of the remote HOTA archive (e.g. `update_full_preload_<model>_all_cn_R13.zip`).
     public var archiveFilename: String {
         URL(string: url)?.lastPathComponent ?? ""
-    }
-
-    /// True when the package originates from a HarmonyOS PC preload archive (such as MateBook Pro `HAD-W24`).
-    public var isPCPackage: Bool {
-        archiveFilename.localizedCaseInsensitiveContains("HAD-")
     }
 }
 
@@ -150,6 +145,7 @@ public struct PreloadPart: Codable, Equatable, Hashable, Sendable {
 public struct PreloadAppEntry: Codable, Equatable, Hashable, Sendable {
     public let bundle: String
     public let name: String
+    public let englishName: String?
     public let version: String
     public let code: Int64
     public let min: Int64
@@ -163,6 +159,7 @@ public struct PreloadAppEntry: Codable, Equatable, Hashable, Sendable {
     public init(
         bundle: String,
         name: String,
+        englishName: String? = nil,
         version: String,
         code: Int64,
         min: Int64,
@@ -175,6 +172,7 @@ public struct PreloadAppEntry: Codable, Equatable, Hashable, Sendable {
     ) {
         self.bundle = bundle
         self.name = name
+        self.englishName = englishName
         self.version = version
         self.code = code
         self.min = min
@@ -229,27 +227,33 @@ public struct PreloadAppDescriptor: Identifiable, Equatable, Hashable, Sendable 
     public let entry: PreloadAppEntry
     public let package: PreloadPackage
     public let packageIndex: Int
-    /// True for MateBook Pro / desktop-first PC apps (15 apps); false for cross-device universal apps (22 apps).
+    /// True when the app manifest declares desktop/PC support (`deviceType`) without `"phone"`;
+    /// false for cross-device universal apps.
     public let isPCNative: Bool
-    /// Curated English name/alias used for `en` locale presentation and bilingual search.
-    public let englishAlias: String?
 
     public init(
         entry: PreloadAppEntry,
         package: PreloadPackage,
         packageIndex: Int,
-        isPCNative: Bool,
-        englishAlias: String?
+        isPCNative: Bool
     ) {
         self.entry = entry
         self.package = package
         self.packageIndex = packageIndex
         self.isPCNative = isPCNative
-        self.englishAlias = englishAlias
     }
 
     public var bundle: String { entry.bundle }
     public var name: String { entry.name }
+    /// Optional English display name supplied by the catalog manifest, trimmed and `nil` when absent or blank.
+    public var englishName: String? {
+        guard let raw = entry.englishName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
     public var version: String { entry.version }
     public var versionCode: Int64 { entry.code }
     public var minAPIVersion: Int { entry.minAPIVersion }
@@ -260,25 +264,23 @@ public struct PreloadAppDescriptor: Identifiable, Equatable, Hashable, Sendable 
     public var parts: [PreloadPart] { entry.parts }
     public var fileCount: Int { entry.files.count }
 
-    /// Returns a locale-appropriate display name, preferring the curated English alias under non-Chinese locales.
+    /// Returns a locale-appropriate display name, using the manifest's optional `englishName`
+    /// under non-Chinese locales and falling back to `entry.name` when absent.
     public func displayName(for locale: Locale = .current) -> String {
         let lang = locale.language.languageCode?.identifier.lowercased() ?? "en"
         if lang.hasPrefix("zh") {
             return entry.name
         }
-        if let alias = englishAlias, !alias.isEmpty {
-            return alias
-        }
-        return entry.name
+        return englishName ?? entry.name
     }
 
-    /// Case-insensitive search helper matching the catalog name, English alias, and bundle identifier.
+    /// Case-insensitive search helper matching the catalog name, optional English name, and bundle identifier.
     public func matchesSearch(_ rawQuery: String) -> Bool {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return true }
         if entry.name.localizedCaseInsensitiveContains(query) { return true }
         if entry.bundle.localizedCaseInsensitiveContains(query) { return true }
-        if let alias = englishAlias, alias.localizedCaseInsensitiveContains(query) { return true }
+        if let englishName, englishName.localizedCaseInsensitiveContains(query) { return true }
         return false
     }
 }
@@ -320,50 +322,6 @@ public enum PreloadCatalog {
 
     private static let cachedCatalogFilename = "preload-catalog.cache.json"
     private static let cachedETagFilename = "preload-catalog.etag"
-
-    /// Curated English aliases for the HarmonyOS PC preload apps (used in `en` locale and search).
-    public static let englishAliases: [String: String] = [
-        // MateBook Pro / PC-Native Apps (15)
-        "com.strato.webprinter": "WebPrinter",
-        "com.haozip2345.app": "2345 HaoZip",
-        "com.xunlei.xmp": "Xunlei Player",
-        "com.ss.ohpc.ugc.aweme": "Douyin PC",
-        "com.haitai.htbrowser": "Haitai Browser",
-        "com.edrawsoft.mindmaster.pc": "MindMaster",
-        "com.photosir.himirage": "Wukong Image",
-        "com.meitu.mtxxpro": "Meitu",
-        "com.zwsoft.zwcad.PE": "ZWCAD",
-        "com.foxit.foxitpdfeditor": "Foxit PDF Editor",
-        "com.edrawsoft.edrawmax.pc": "EdrawMax",
-        "com.dingtalk.hmos.pc": "DingTalk",
-        "cn.wondershare.filmora.2in1": "Filmora",
-        "com.lemon.lvpro": "CapCut Pro",
-        "cn.wps.office.hap": "WPS Office PC",
-
-        // Cross-Device Universal Apps (22)
-        "com.xunmeng.pinduoduo.hos": "Pinduoduo",
-        "com.kanyun.hos.leo": "Xiaoyuan AI",
-        "com.wuba.life": "58.com",
-        "com.ximalaya.ting.xmharmony": "Ximalaya",
-        "com.zuoyebang.homework": "Zuoyebang",
-        "com.xingin.xhs_hos": "Xiaohongshu (RedNote)",
-        "yylx.danmaku.bili": "Bilibili",
-        "com.xunlei.thunder": "Xunlei",
-        "com.sankuai.hmeituan": "Meituan",
-        "com.qiyi.video.hmy": "iQIYI",
-        "com.vip.hosapp": "Vipshop",
-        "com.youku.next": "Youku",
-        "com.jd.hm.mall": "JD.com",
-        "com.dragon.read.next": "Tomato Novel",
-        "com.phoenix.read.next": "Hongguo Drama",
-        "com.baidu.baiduapp": "Baidu",
-        "com.ss.hm.article.news": "Toutiao",
-        "com.quark.ohosbrowser": "Quark",
-        "cn.wps.mobileoffice.hap": "WPS Mobile Edition",
-        "com.ss.hm.ugc.aweme": "Douyin",
-        "com.kuaishou.hmapp": "Kuaishou",
-        "com.amap.hmapp": "Amap",
-    ]
 
     // MARK: - Decoding & Strict Validation
 
@@ -495,6 +453,40 @@ public enum PreloadCatalog {
 
     // MARK: - PC Filtering & Deduplication
 
+    /// Exact rational score measuring how desktop-focused a preload archive is from its manifest entries
+    /// (`desktopEntryCount / totalEntryCount`) without floating-point rounding drift or model-name heuristics.
+    private struct PackageDesktopFocus: Comparable {
+        let desktopEntryCount: Int
+        let totalEntryCount: Int
+
+        private static func crossProducts(
+            _ lhs: PackageDesktopFocus,
+            _ rhs: PackageDesktopFocus
+        ) -> ((high: UInt64, low: UInt64), (high: UInt64, low: UInt64)) {
+            let lhsNum = UInt64(max(0, lhs.desktopEntryCount))
+            let lhsDen = UInt64(max(1, lhs.totalEntryCount))
+            let rhsNum = UInt64(max(0, rhs.desktopEntryCount))
+            let rhsDen = UInt64(max(1, rhs.totalEntryCount))
+            return (
+                lhsNum.multipliedFullWidth(by: rhsDen),
+                rhsNum.multipliedFullWidth(by: lhsDen)
+            )
+        }
+
+        static func == (lhs: PackageDesktopFocus, rhs: PackageDesktopFocus) -> Bool {
+            let (left, right) = crossProducts(lhs, rhs)
+            return left.high == right.high && left.low == right.low
+        }
+
+        static func < (lhs: PackageDesktopFocus, rhs: PackageDesktopFocus) -> Bool {
+            let (left, right) = crossProducts(lhs, rhs)
+            if left.high != right.high {
+                return left.high < right.high
+            }
+            return left.low < right.low
+        }
+    }
+
     /// Filters and deduplicates apps compatible with the target HarmonyOS device type, platform version,
     /// and guest API version.
     ///
@@ -503,8 +495,11 @@ public enum PreloadCatalog {
     /// 2. When `firmwareVersion` is provided and parseable (e.g. `"7.0.0.105 SP10"` -> `70000`),
     ///    `entry.min / 1000 <= majorMinorPatch`.
     /// 3. When `guestAPIVersion` is known (e.g. `26`), `entry.min % 1000 <= guestAPIVersion`.
-    /// 4. Among remaining entries for the same `bundle`, pick the highest `code`, breaking ties by
-    ///    smallest `loadBytes`, then lowest `package` index.
+    /// 4. Among remaining entries for the same `bundle`, pick the highest `code`, breaking ties by:
+    ///    (a) manifest-driven PC-native classification (`entry.types.contains(deviceType) && !entry.types.contains("phone")`),
+    ///    (b) higher archive desktop-focus ratio (fraction of non-`"phone"` `deviceType` entries in `entry.package`),
+    ///    (c) smallest `loadBytes`,
+    ///    (d) lowest `package` index.
     public static func compatibleApps(
         from document: PreloadCatalogDocument,
         deviceType: String = defaultDeviceType,
@@ -513,14 +508,15 @@ public enum PreloadCatalog {
     ) -> [PreloadAppDescriptor] {
         let maxPlatformVersion = firmwareVersion.flatMap(parsePlatformVersion) ?? Int64.max
 
-        // Track bundles that ever ship in a HarmonyOS PC package (e.g., HAD-W24) so even if a
-        // newer build is sourced from a tablet package (such as Meitu), PC-native classification stays accurate.
-        var bundlesFromPCPackage: Set<String> = []
+        // Dynamically measure how desktop-focused each archive is from its manifest entries
+        // (ratio of non-"phone" `deviceType` entries), with zero archive model-name guessing.
+        var packageTotals = Array(repeating: 0, count: document.packages.count)
+        var packageDesktopCounts = Array(repeating: 0, count: document.packages.count)
         for entry in document.apps {
-            if entry.package >= 0 && entry.package < document.packages.count,
-               document.packages[entry.package].isPCPackage
-            {
-                bundlesFromPCPackage.insert(entry.bundle)
+            guard entry.package >= 0 && entry.package < document.packages.count else { continue }
+            packageTotals[entry.package] += 1
+            if entry.types.contains(deviceType) && !entry.types.contains("phone") {
+                packageDesktopCounts[entry.package] += 1
             }
         }
 
@@ -543,6 +539,22 @@ public enum PreloadCatalog {
                 if lhs.code != rhs.code {
                     return lhs.code < rhs.code
                 }
+                let lhsDesktopEntry = lhs.types.contains(deviceType) && !lhs.types.contains("phone")
+                let rhsDesktopEntry = rhs.types.contains(deviceType) && !rhs.types.contains("phone")
+                if lhsDesktopEntry != rhsDesktopEntry {
+                    return !lhsDesktopEntry && rhsDesktopEntry
+                }
+                let lhsFocus = PackageDesktopFocus(
+                    desktopEntryCount: packageDesktopCounts[lhs.package],
+                    totalEntryCount: packageTotals[lhs.package]
+                )
+                let rhsFocus = PackageDesktopFocus(
+                    desktopEntryCount: packageDesktopCounts[rhs.package],
+                    totalEntryCount: packageTotals[rhs.package]
+                )
+                if lhsFocus != rhsFocus {
+                    return lhsFocus < rhsFocus
+                }
                 if lhs.loadBytes != rhs.loadBytes {
                     return lhs.loadBytes > rhs.loadBytes
                 }
@@ -552,17 +564,14 @@ public enum PreloadCatalog {
             }
 
             let pkg = document.packages[chosen.package]
-            let isPCNative = pkg.isPCPackage
-                || bundlesFromPCPackage.contains(chosen.bundle)
-                || (chosen.types.contains(defaultDeviceType) && !chosen.types.contains("phone"))
+            let isPCNative = chosen.types.contains(deviceType) && !chosen.types.contains("phone")
 
             descriptors.append(
                 PreloadAppDescriptor(
                     entry: chosen,
                     package: pkg,
                     packageIndex: chosen.package,
-                    isPCNative: isPCNative,
-                    englishAlias: englishAliases[chosen.bundle]
+                    isPCNative: isPCNative
                 )
             )
         }

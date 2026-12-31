@@ -149,7 +149,7 @@ struct AppCenterQueuePopoverView: View {
     private func queuePopoverRow(bundle: String) -> some View {
         let app = store.preloadManager.descriptor(for: bundle)
         let state = store.preloadManager.state(for: bundle)
-        let displayName = app.map(AppCenterCatalogCuration.displayName(for:)) ?? bundle
+        let displayName = app.map(AppCenterPresentation.displayName(for:)) ?? bundle
         let isActive = store.preloadManager.activeBundle == bundle
         let transfer = isActive ? store.preloadManager.activeTransferProgress : nil
 
@@ -285,10 +285,10 @@ struct AppCenterQueuePopoverView: View {
 }
 
 /// Floating Liquid Glass bottom queue status capsule shown inside `GlassEffectContainer`
-/// whenever downloads, installs, cached apps, waiting-for-OOBE items, or failures are present.
+/// only during active transfers or failures (hidden on the Installed & Updates section).
 struct AppCenterFloatingQueueBar: View {
     let store: MacmonyAppStore
-    @Binding var showingPopover: Bool
+    let onShowQueue: () -> Void
 
     private var activeDescriptor: PreloadAppDescriptor? {
         guard let bundle = store.preloadManager.activeBundle else { return nil }
@@ -302,13 +302,9 @@ struct AppCenterFloatingQueueBar: View {
 
     private var activeDisplayName: String {
         if let app = activeDescriptor {
-            return AppCenterCatalogCuration.displayName(for: app)
+            return AppCenterPresentation.displayName(for: app)
         }
         return store.preloadManager.activeBundle ?? ""
-    }
-
-    private var hasQueuedWork: Bool {
-        !store.preloadManager.queuedBundles.isEmpty
     }
 
     private var failedCount: Int {
@@ -328,14 +324,12 @@ struct AppCenterFloatingQueueBar: View {
 
             Spacer(minLength: 6)
 
-            Button(L10n.tr("appCenter.queue.showQueue")) {
-                showingPopover.toggle()
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
+            Button(L10n.tr("appCenter.queue.showQueue"), action: onShowQueue)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
 
-            if hasQueuedWork {
+            if store.preloadManager.isWorking {
                 Button(
                     store.preloadManager.isPaused
                         ? L10n.tr("appCenter.queue.resumeAll")
@@ -389,18 +383,7 @@ struct AppCenterFloatingQueueBar: View {
             ProgressView().controlSize(.small)
         } else if case .installing = activeState {
             ProgressView().controlSize(.small)
-        } else if store.preloadManager.isPaused && hasQueuedWork {
-            Image(systemName: "pause.circle.fill")
-                .foregroundStyle(.orange)
-        } else if store.preloadManager.waitingForOOBECount > 0 {
-            Circle()
-                .fill(.orange)
-                .frame(width: 8, height: 8)
-        } else if store.preloadManager.readyForBootCount > 0 {
-            Circle()
-                .fill(.teal)
-                .frame(width: 8, height: 8)
-        } else if failedCount > 0 {
+        } else if !store.preloadManager.isWorking && failedCount > 0 {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
         } else {
@@ -424,16 +407,7 @@ struct AppCenterFloatingQueueBar: View {
         if case .installing = activeState {
             return L10n.fmt("appCenter.queue.installingLabel", activeDisplayName)
         }
-        if store.preloadManager.isPaused && hasQueuedWork {
-            return L10n.tr("appCenter.queue.paused")
-        }
-        if store.preloadManager.waitingForOOBECount > 0 {
-            return L10n.fmt("appCenter.queue.waitingOOBESummary", store.preloadManager.waitingForOOBECount)
-        }
-        if store.preloadManager.readyForBootCount > 0 {
-            return L10n.fmt("appCenter.queue.readyForBootSummary", store.preloadManager.readyForBootCount)
-        }
-        if failedCount > 0 {
+        if !store.preloadManager.isWorking && failedCount > 0 {
             return L10n.fmt("appCenter.queue.failedSummary", failedCount)
         }
         return L10n.tr("appCenter.state.queued")

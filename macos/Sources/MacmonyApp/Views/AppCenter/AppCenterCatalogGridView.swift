@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Sorting options for PC Native, Universal, and Search Results grids.
 enum AppCenterSortOrder: String, CaseIterable, Identifiable {
-    case recommended
+    case catalogOrder
     case sizeAscending
     case sizeDescending
     case name
@@ -12,8 +12,8 @@ enum AppCenterSortOrder: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .recommended:
-            return L10n.tr("appCenter.sort.recommended")
+        case .catalogOrder:
+            return L10n.tr("appCenter.sort.default")
         case .sizeAscending:
             return L10n.tr("appCenter.sort.sizeAscending")
         case .sizeDescending:
@@ -25,9 +25,8 @@ enum AppCenterSortOrder: String, CaseIterable, Identifiable {
 }
 
 /// Adaptive card grid used for PC Native, Universal, and unified cross-catalog Search Results,
-/// with clean sort picker and optional multi-select batch install bar.
+/// with a slim sort + batch-select control bar (relying on `.navigationTitle` for the section title).
 struct AppCenterCatalogGridView: View {
-    let title: String
     let subtitle: String?
     let apps: [PreloadAppDescriptor]
     let isSearchResults: Bool
@@ -45,38 +44,31 @@ struct AppCenterCatalogGridView: View {
 
     private var sortedApps: [PreloadAppDescriptor] {
         switch sortOrder {
-        case .recommended:
-            return apps.sorted { lhs, rhs in
-                if lhs.isPCNative != rhs.isPCNative {
-                    return lhs.isPCNative && !rhs.isPCNative
-                }
-                let lhsRank = AppCenterCatalogCuration.recommendedRank(for: lhs.bundle)
-                let rhsRank = AppCenterCatalogCuration.recommendedRank(for: rhs.bundle)
-                if lhsRank != rhsRank {
-                    return lhsRank < rhsRank
-                }
-                return lhs.loadBytes < rhs.loadBytes
+        case .catalogOrder:
+            if isSearchResults {
+                return apps.filter(\.isPCNative) + apps.filter { !$0.isPCNative }
             }
+            return apps
         case .sizeAscending:
             return apps.sorted { lhs, rhs in
                 if lhs.loadBytes != rhs.loadBytes {
                     return lhs.loadBytes < rhs.loadBytes
                 }
-                return AppCenterCatalogCuration.displayName(for: lhs)
-                    .localizedStandardCompare(AppCenterCatalogCuration.displayName(for: rhs)) == .orderedAscending
+                return AppCenterPresentation.displayName(for: lhs)
+                    .localizedStandardCompare(AppCenterPresentation.displayName(for: rhs)) == .orderedAscending
             }
         case .sizeDescending:
             return apps.sorted { lhs, rhs in
                 if lhs.loadBytes != rhs.loadBytes {
                     return lhs.loadBytes > rhs.loadBytes
                 }
-                return AppCenterCatalogCuration.displayName(for: lhs)
-                    .localizedStandardCompare(AppCenterCatalogCuration.displayName(for: rhs)) == .orderedAscending
+                return AppCenterPresentation.displayName(for: lhs)
+                    .localizedStandardCompare(AppCenterPresentation.displayName(for: rhs)) == .orderedAscending
             }
         case .name:
             return apps.sorted { lhs, rhs in
-                let lhsName = AppCenterCatalogCuration.displayName(for: lhs)
-                let rhsName = AppCenterCatalogCuration.displayName(for: rhs)
+                let lhsName = AppCenterPresentation.displayName(for: lhs)
+                let rhsName = AppCenterPresentation.displayName(for: rhs)
                 let comparison = lhsName.localizedStandardCompare(rhsName)
                 if comparison != .orderedSame {
                     return comparison == .orderedAscending
@@ -86,8 +78,8 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private var installableApps: [PreloadAppDescriptor] {
-        sortedApps.filter { app in
+    private func installableApps(in displayedApps: [PreloadAppDescriptor]) -> [PreloadAppDescriptor] {
+        displayedApps.filter { app in
             switch store.preloadManager.state(for: app.bundle) {
             case .notInstalled, .updateAvailable, .failed:
                 return true
@@ -97,26 +89,26 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private var selectedInstallableApps: [PreloadAppDescriptor] {
-        sortedApps.filter { batchSelectedBundles.contains($0.bundle) }
-    }
-
-    private var selectedTotalDownloadBytes: Int64 {
-        selectedInstallableApps.reduce(0) { sum, app in
-            sum + (store.hasLocalPreloadArchive(for: app) ? 0 : app.loadBytes)
-        }
+    private func selectedInstallableApps(in displayedApps: [PreloadAppDescriptor]) -> [PreloadAppDescriptor] {
+        displayedApps.filter { batchSelectedBundles.contains($0.bundle) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerBar
+        let displayedApps = sortedApps
+        let duplicateNames = AppCenterPresentation.duplicateDisplayNames(in: displayedApps)
+        let hasSubtitle = subtitle.map { !$0.isEmpty } ?? false
 
-            if isBatchSelecting && !sortedApps.isEmpty {
-                batchActionBar
+        VStack(alignment: .leading, spacing: 14) {
+            if hasSubtitle || !displayedApps.isEmpty {
+                controlBar(hasApps: !displayedApps.isEmpty)
+            }
+
+            if isBatchSelecting && !displayedApps.isEmpty {
+                batchActionBar(displayedApps: displayedApps)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            if sortedApps.isEmpty {
+            if displayedApps.isEmpty {
                 if isSearchResults {
                     ContentUnavailableView(
                         L10n.tr("appCenter.search.empty"),
@@ -133,10 +125,12 @@ struct AppCenterCatalogGridView: View {
                 }
             } else {
                 LazyVGrid(columns: Self.cardColumns, spacing: 12) {
-                    ForEach(sortedApps) { app in
+                    ForEach(displayedApps) { app in
                         AppStoreCardView(
                             app: app,
                             store: store,
+                            showPlatformBadge: isSearchResults
+                                || duplicateNames.contains(AppCenterPresentation.displayName(for: app)),
                             isSelectedInInspector: inspectedBundleID == app.bundle,
                             isBatchSelecting: isBatchSelecting,
                             isBatchChecked: batchSelectedBundles.contains(app.bundle),
@@ -151,38 +145,37 @@ struct AppCenterCatalogGridView: View {
         .animation(.easeInOut(duration: 0.18), value: isBatchSelecting)
     }
 
-    // MARK: - Section Header & Controls
+    // MARK: - Slim Control Bar
 
-    private var headerBar: some View {
-        ViewThatFits(in: .horizontal) {
+    @ViewBuilder
+    private func controlBar(hasApps: Bool) -> some View {
+        if let subtitle, !subtitle.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 12)
+                    if hasApps {
+                        headerControls
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if hasApps {
+                        headerControls
+                    }
+                }
+            }
+        } else if hasApps {
             HStack(alignment: .center, spacing: 12) {
-                headerTitleStack
-                Spacer(minLength: 12)
-                if !sortedApps.isEmpty {
-                    headerControls
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                headerTitleStack
-                if !sortedApps.isEmpty {
-                    headerControls
-                }
-            }
-        }
-    }
-
-    private var headerTitleStack: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.title3.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                headerControls
             }
         }
     }
@@ -212,21 +205,26 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private var batchActionBar: some View {
+    private func batchActionBar(displayedApps: [PreloadAppDescriptor]) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let selectedCount = selectedInstallableApps.count
-        let sizeText = OOBEFormatters.byteCount(selectedTotalDownloadBytes)
+        let installable = installableApps(in: displayedApps)
+        let selected = selectedInstallableApps(in: displayedApps)
+        let selectedCount = selected.count
+        let selectedBytes = selected.reduce(Int64(0)) { sum, app in
+            sum + (store.hasLocalPreloadArchive(for: app) ? 0 : app.loadBytes)
+        }
+        let sizeText = OOBEFormatters.byteCount(selectedBytes)
 
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                batchSelectionControls(selectedCount: selectedCount)
+                batchSelectionControls(selectedCount: selectedCount, installable: installable)
                 Spacer(minLength: 8)
-                batchPrimaryActionButton(selectedCount: selectedCount, sizeText: sizeText)
+                batchPrimaryActionButton(selected: selected, sizeText: sizeText)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                batchSelectionControls(selectedCount: selectedCount)
-                batchPrimaryActionButton(selectedCount: selectedCount, sizeText: sizeText)
+                batchSelectionControls(selectedCount: selectedCount, installable: installable)
+                batchPrimaryActionButton(selected: selected, sizeText: sizeText)
             }
         }
         .padding(.horizontal, 14)
@@ -238,7 +236,10 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private func batchSelectionControls(selectedCount: Int) -> some View {
+    private func batchSelectionControls(
+        selectedCount: Int,
+        installable: [PreloadAppDescriptor]
+    ) -> some View {
         HStack(spacing: 8) {
             Text(L10n.fmt("appCenter.batch.selectedCount", selectedCount))
                 .font(.callout.weight(.medium))
@@ -246,11 +247,11 @@ struct AppCenterCatalogGridView: View {
                 .fixedSize()
 
             Button(L10n.tr("appCenter.batch.selectAll")) {
-                batchSelectedBundles = Set(installableApps.map(\.bundle))
+                batchSelectedBundles = Set(installable.map(\.bundle))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(installableApps.isEmpty || selectedCount == installableApps.count)
+            .disabled(installable.isEmpty || selectedCount == installable.count)
 
             if !batchSelectedBundles.isEmpty {
                 Button(L10n.tr("appCenter.batch.clearSelection")) {
@@ -262,21 +263,24 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private func batchPrimaryActionButton(selectedCount: Int, sizeText: String) -> some View {
+    private func batchPrimaryActionButton(
+        selected: [PreloadAppDescriptor],
+        sizeText: String
+    ) -> some View {
         Button {
-            installBatchSelection()
+            installBatchSelection(selected)
         } label: {
             Text(
                 store.isGuestDesktopReady
-                    ? L10n.fmt("appCenter.action.installSelected", selectedCount, sizeText)
-                    : L10n.fmt("appCenter.action.downloadSelected", selectedCount, sizeText)
+                    ? L10n.fmt("appCenter.action.installSelected", selected.count, sizeText)
+                    : L10n.fmt("appCenter.action.downloadSelected", selected.count, sizeText)
             )
         }
         .buttonStyle(.glassProminent)
         .buttonBorderShape(.capsule)
         .controlSize(.regular)
         .fixedSize()
-        .disabled(selectedCount == 0 || !store.profile.enableSideload)
+        .disabled(selected.isEmpty || !store.profile.enableSideload)
     }
 
     // MARK: - Selection Actions
@@ -296,8 +300,8 @@ struct AppCenterCatalogGridView: View {
         }
     }
 
-    private func installBatchSelection() {
-        let bundles = selectedInstallableApps.map(\.bundle)
+    private func installBatchSelection(_ selected: [PreloadAppDescriptor]) {
+        let bundles = selected.map(\.bundle)
         guard !bundles.isEmpty else { return }
         store.installPreloadApps(bundles)
         batchSelectedBundles.removeAll()

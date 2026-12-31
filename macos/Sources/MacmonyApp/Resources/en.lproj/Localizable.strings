@@ -462,6 +462,12 @@
 "appCenter.sidebar.library" = "Library";
 "appCenter.sidebar.localArchiveChip" = "%@ · %d local";
 "appCenter.sidebar.detachLocalArchive.help" = "Detach local preload archive";
+"appCenter.sidebar.action.start" = "Start";
+"appCenter.sidebar.action.resume" = "Resume";
+"appCenter.sidebar.action.show" = "Show";
+"appCenter.sidebar.status.stopped.help" = "Start MateBook Pro. Pre-downloaded apps install automatically on next start.";
+"appCenter.sidebar.status.inOOBE.help" = "Show MateBook Pro to finish setup. Pre-downloaded apps install automatically once the desktop is ready.";
+"appCenter.sidebar.status.paused.help" = "Resume MateBook Pro.";
 "appCenter.section.featured" = "Featured";
 "appCenter.section.pcNative" = "PC Native";
 "appCenter.section.universal" = "Universal";
@@ -469,7 +475,7 @@
 "appCenter.section.pcNative.subtitle" = "Desktop-first HarmonyOS PC builds from Huawei MateBook Pro.";
 "appCenter.section.universal.subtitle" = "Official cross-device HarmonyOS apps declaring 2-in-1 desktop support.";
 "appCenter.status.desktopReady" = "Desktop Ready";
-"appCenter.status.inOOBE" = "Finishing Setup";
+"appCenter.status.inOOBE" = "Finish Setup";
 "appCenter.status.starting" = "Starting…";
 "appCenter.status.stopped" = "Stopped";
 "appCenter.status.paused" = "Paused";
@@ -477,10 +483,10 @@
 "appCenter.search.prompt" = "Search apps or bundle IDs";
 "appCenter.search.resultsTitle" = "Search Results (%d)";
 "appCenter.search.empty" = "No matching HarmonyOS apps found.";
-"appCenter.search.emptyDetail" = "Try searching by app name, English alias, or bundle identifier.";
+"appCenter.search.emptyDetail" = "Try searching by app name, English name, or bundle identifier.";
 "appCenter.catalog.empty" = "No compatible HarmonyOS apps available.";
 "appCenter.sort.label" = "Sort";
-"appCenter.sort.recommended" = "Recommended";
+"appCenter.sort.default" = "Default";
 "appCenter.sort.sizeAscending" = "Size: Small to Large";
 "appCenter.sort.sizeDescending" = "Size: Large to Small";
 "appCenter.sort.name" = "Name";
@@ -498,7 +504,6 @@
 "appCenter.toolbar.installLocal.help" = "Install a local .hap, .hsp, or .app package (⌘⇧I)";
 "appCenter.toolbar.more" = "More Actions";
 "appCenter.menu.importPreloadZip" = "Import Local Preload Archive (.zip)…";
-"appCenter.menu.selectMultiple" = "Select Multiple Apps";
 "appCenter.menu.clearCacheWithSize" = "Clear Cached Downloads (%@)";
 "appCenter.menu.catalogInfo" = "Catalog Info";
 "appCenter.catalogInfo.updated" = "Catalog Date: %@";
@@ -510,15 +515,6 @@
 "appCenter.pill.universal" = "Universal";
 "appCenter.pill.localArchive" = "Local Archive";
 
-"appCenter.hero.kicker" = "MATEBOOK PRO ESSENTIALS";
-"appCenter.hero.title" = "Official HarmonyOS PC Apps, On Demand";
-"appCenter.hero.subtitle" = "Original Huawei signatures with SHA-256 verification. Downloads only the apps you pick — never full firmware archives.";
-"appCenter.hero.installEssentials" = "Install PC Essentials (%d)";
-"appCenter.hero.downloadEssentials" = "Download PC Essentials (%d)";
-"appCenter.hero.allEssentialsInstalled" = "PC Essentials Installed";
-"appCenter.hero.essentialsQueued" = "PC Essentials Queued";
-"appCenter.featured.pcSpotlight" = "PC Native Highlights";
-"appCenter.featured.universalSpotlight" = "Popular Universal Apps";
 "appCenter.featured.seeAll" = "See All";
 
 "appCenter.action.get" = "Get";
@@ -545,14 +541,6 @@
 "appCenter.state.installed" = "Installed";
 "appCenter.state.failed" = "Failed";
 
-"appCenter.banner.oobe.title" = "HarmonyOS Setup In Progress";
-"appCenter.banner.oobe.body" = "You can select and download apps now. Macmony will verify and cache them on your Mac, then install automatically once you finish setup and reach the desktop.";
-"appCenter.banner.oobe.action" = "Show MateBook Pro";
-"appCenter.banner.booting.title" = "Starting MateBook Pro…";
-"appCenter.banner.booting.body" = "Downloads run right away; installation begins automatically once HarmonyOS is ready.";
-"appCenter.banner.stopped.title" = "MateBook Pro Is Stopped";
-"appCenter.banner.stopped.body" = "Selected apps will download and verify on your Mac now, then install automatically the next time you start MateBook Pro.";
-"appCenter.banner.stopped.action" = "Start MateBook Pro";
 "appCenter.banner.sideloadDisabled.title" = "App Installation Is Disabled";
 "appCenter.banner.sideloadDisabled.body" = "Enable App Installation in Settings → Devices & Sharing and restart MateBook Pro to install apps.";
 "appCenter.banner.sideloadDisabled.action" = "Open Settings…";
@@ -565,6 +553,11 @@
 "appCenter.installed.emptyDetail" = "Browse Featured, PC Native, or Universal apps to install official HarmonyOS apps.";
 "appCenter.installed.versionTransition" = "%@ → %@";
 
+"appCenter.deviceType.2in1" = "2-in-1";
+"appCenter.deviceType.tablet" = "Tablet";
+"appCenter.deviceType.phone" = "Phone";
+"appCenter.deviceType.car" = "Car";
+
 "appCenter.inspector.version" = "Version";
 "appCenter.inspector.downloadSize" = "Download Size";
 "appCenter.inspector.localArchiveZeroNetwork" = "Local Archive (0 B network)";
@@ -573,9 +566,11 @@
 "appCenter.inspector.modulesSummary" = "%d files (%d .hap, %d .hsp)";
 "appCenter.inspector.modulesHapOnly" = "%d .hap file(s)";
 "appCenter.inspector.compatibility" = "Compatibility";
-"appCenter.inspector.compatibilityValue" = "HarmonyOS API %d+ · 2in1";
+"appCenter.inspector.compatibilityValue" = "HarmonyOS API %d+ · %@";
+"appCenter.inspector.compatibilityAPIOnly" = "HarmonyOS API %d+";
 "appCenter.inspector.signature" = "Signature";
-"appCenter.inspector.signatureValue" = "Official Huawei Signature · SHA-256 Verified";
+"appCenter.inspector.signaturePending" = "Official Huawei signature · SHA-256 verified on download";
+"appCenter.inspector.signatureVerified" = "Official Huawei signature · SHA-256 verified";
 "appCenter.inspector.bundleID" = "Bundle ID";
 "appCenter.inspector.sourceArchive" = "Source Archive";
 "appCenter.inspector.waitingOOBENote" = "Downloaded and verified on your Mac. Will install automatically once HarmonyOS setup reaches the desktop.";
@@ -594,15 +589,8 @@
 "appCenter.queue.downloadingLabel" = "Downloading %@";
 "appCenter.queue.verifyingLabel" = "Verifying %@";
 "appCenter.queue.installingLabel" = "Installing %@";
-"appCenter.queue.waitingOOBESummary" = "%d app(s) waiting for HarmonyOS desktop";
-"appCenter.queue.readyForBootSummary" = "%d app(s) cached for next start";
 "appCenter.queue.failedSummary" = "%d app(s) failed";
 "appCenter.queue.showQueue" = "Queue";
-
-"appCenter.card.wpsPCSubtitle" = "Desktop Office Suite";
-"appCenter.card.wpsUniversalSubtitle" = "Universal Edition";
-"appCenter.card.douyinPCSubtitle" = "Desktop Client";
-"appCenter.card.douyinUniversalSubtitle" = "Universal Edition";
 
 "appCenter.panel.localZip.title" = "Import Local HarmonyOS Preload Archive";
 "appCenter.panel.localZip.message" = "Select an official Huawei update_full_preload_*.zip archive to install matching apps without downloading.";

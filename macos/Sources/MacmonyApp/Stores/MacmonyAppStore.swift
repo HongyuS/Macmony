@@ -205,14 +205,6 @@ public final class MacmonyAppStore {
     public var usbBusyAccessoryIDs: Set<UInt64> = []
     public var usbPassthroughError: String?
 
-    // Curated MateBook Pro PC essentials preset
-    public static let pcEssentialsBundleIDs: [String] = [
-        "cn.wps.office.hap",
-        "com.dingtalk.hmos.pc",
-        "com.foxit.foxitpdfeditor",
-        "com.haozip2345.app",
-    ]
-
     // Standalone App Center & preload install queue state
     public private(set) var preloadManager: PreloadInstallManager
     public var isRefreshingAppCenter: Bool = false
@@ -1657,7 +1649,9 @@ public final class MacmonyAppStore {
     }
 
     public var appCenterToolbarBadgeCount: Int {
-        preloadManager.queuedBundles.count + preloadManager.updateAvailableCount
+        preloadManager.queuedBundles.count
+            + preloadManager.failedBundles.count
+            + preloadManager.updateAvailableCount
     }
 
     public var canOpenInstalledApps: Bool {
@@ -1714,6 +1708,28 @@ public final class MacmonyAppStore {
             beginWindowTransition()
             onRequestOpenDisplayWindow?()
             onRequestDismissControlWindow?()
+        }
+    }
+
+    /// Resumes a paused VM without toggling an already-running VM back to paused, and focuses the Display window.
+    public func resumeVMAndShowDisplay() {
+        guard runState == .paused else {
+            if runState.isActive || isUpgradingRuntime {
+                onRequestOpenDisplayWindow?()
+            }
+            return
+        }
+        guard let instance = vm else { return }
+        do {
+            try instance.resume()
+            runState = .running
+            lastStatusMessage = L10n.tr("store.status.resumed")
+            appCenterError = nil
+            onRequestOpenDisplayWindow?()
+            attachedMetalView?.claimResponderFocus()
+        } catch {
+            lastStatusMessage = error.localizedDescription
+            appCenterError = error.localizedDescription
         }
     }
 

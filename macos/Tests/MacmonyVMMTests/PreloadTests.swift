@@ -392,6 +392,7 @@ private enum PreloadTestFixtures {
         let entry = PreloadAppEntry(
             bundle: bundle,
             name: "Synthetic App",
+            englishName: "Synthetic App",
             version: "2.1.0",
             code: 2010000,
             min: 50000012,
@@ -410,8 +411,7 @@ private enum PreloadTestFixtures {
             entry: entry,
             package: pkg,
             packageIndex: 0,
-            isPCNative: true,
-            englishAlias: "Synthetic App"
+            isPCNative: true
         )
 
         return SyntheticArchiveBundle(
@@ -506,12 +506,12 @@ struct PreloadTests {
 
 @Suite("PreloadCatalog Validation, Filtering & Refresh Tests")
 struct CatalogTests {
-    @Test("Bundled preload.json loads cleanly with 37 PC apps (15 PC-native + 22 universal) and resolves all 6 duplicates")
-    func bundledCatalogLoadsAndValidatesAll37PCApps() throws {
+    @Test("Bundled preload.json satisfies dynamic deduplication, manifest-driven classification, and API-level invariants")
+    func bundledCatalogInvariantsAndDynamicDeduplication() throws {
         let doc = try PreloadCatalog.loadBundled()
         #expect(doc.format == 1)
-        #expect(doc.packages.count == 6)
-        #expect(doc.apps.count == 60)
+        #expect(!doc.packages.isEmpty)
+        #expect(!doc.apps.isEmpty)
 
         for pkg in doc.packages {
             let validated = try FirmwareDownloader.validateHOTAURL(pkg.url)
@@ -519,83 +519,378 @@ struct CatalogTests {
             #expect(pkg.validatedURL == validated)
         }
 
+        let targetAPI = 26
         let pcApps = PreloadCatalog.compatibleApps(
             from: doc,
-            deviceType: "2in1",
+            deviceType: PreloadCatalog.defaultDeviceType,
             firmwareVersion: "7.0.0.105 SP10",
-            guestAPIVersion: 26
+            guestAPIVersion: targetAPI
         )
-        #expect(pcApps.count == 37)
+
+        // Expected unique compatible bundles derived directly from the manifest (zero hardcoded bundle IDs).
+        let eligibleEntries = doc.apps.filter {
+            $0.types.contains(PreloadCatalog.defaultDeviceType)
+                && $0.minPlatformVersion <= 70_000
+                && $0.minAPIVersion <= targetAPI
+        }
+        let groupedEligible = Dictionary(grouping: eligibleEntries, by: \.bundle)
+        #expect(pcApps.count == groupedEligible.count)
+        #expect(Set(pcApps.map(\.bundle)).count == pcApps.count)
+        #expect(!pcApps.isEmpty)
 
         let pcNative = pcApps.filter(\.isPCNative)
         let universal = pcApps.filter { !$0.isPCNative }
-        #expect(pcNative.count == 15)
-        #expect(universal.count == 22)
+        #expect(!pcNative.isEmpty)
+        #expect(!universal.isEmpty)
+        #expect(pcNative.count + universal.count == pcApps.count)
 
-        // All 37 apps have curated English aliases for `en` locale & search.
         for app in pcApps {
-            #expect(app.englishAlias?.isEmpty == false)
+            // Strictly manifest-driven classification: `types` determines `isPCNative`, never archive name.
+            #expect(app.entry.types.contains(PreloadCatalog.defaultDeviceType))
+            #expect(app.isPCNative == !app.entry.types.contains("phone"))
+
+            // Highest versionCode among eligible entries for each duplicate bundle is always chosen.
+            let maxEligibleCode = try #require(groupedEligible[app.bundle]?.map(\.code).max())
+            #expect(app.versionCode == maxEligibleCode)
+
+            // Bundled 2in1 entries carry optional English names; zh always shows entry.name.
+            #expect(app.englishName?.isEmpty == false)
             #expect(app.displayName(for: Locale(identifier: "zh-Hans")) == app.name)
-            #expect(app.displayName(for: Locale(identifier: "en")) == app.englishAlias)
+            #expect(app.displayName(for: Locale(identifier: "en")) == (app.englishName ?? app.name))
         }
 
-        let byBundle = Dictionary(uniqueKeysWithValues: pcApps.map { ($0.bundle, $0) })
-
-        // Verify all 6 duplicate 2in1 bundles cleanly resolved to their newer versions.
-        #expect(byBundle["cn.wps.mobileoffice.hap"]?.versionCode == 1_001_201)
-        #expect(byBundle["cn.wps.mobileoffice.hap"]?.fileCount == 46)
-        #expect(byBundle["com.amap.hmapp"]?.versionCode == 160_620)
-        #expect(byBundle["com.edrawsoft.mindmaster.pc"]?.versionCode == 1_000_053)
-        #expect(byBundle["com.kuaishou.hmapp"]?.versionCode == 102)
-        #expect(byBundle["com.meitu.mtxxpro"]?.versionCode == 700_600_900)
-        #expect(byBundle["com.meitu.mtxxpro"]?.isPCNative == true)
-        #expect(byBundle["com.vip.hosapp"]?.versionCode == 600_610)
-
-        // Verify strict guest API level filtering: on API 15, API-20 apps drop or fall back.
+        // Strict guest API level filtering derived dynamically from manifest entries.
         let api15Apps = PreloadCatalog.compatibleApps(
             from: doc,
-            deviceType: "2in1",
+            deviceType: PreloadCatalog.defaultDeviceType,
             firmwareVersion: "7.0.0.105 SP10",
             guestAPIVersion: 15
         )
-        let api15ByBundle = Dictionary(uniqueKeysWithValues: api15Apps.map { ($0.bundle, $0) })
-        #expect(api15ByBundle["com.haozip2345.app"] == nil) // requires API 20
-        #expect(api15ByBundle["cn.wps.mobileoffice.hap"]?.versionCode == 1_000_800) // API 15 fallback
-        #expect(api15ByBundle["cn.wps.mobileoffice.hap"]?.fileCount == 53)
+        let api15Eligible = doc.apps.filter {
+            $0.types.contains(PreloadCatalog.defaultDeviceType)
+                && $0.minPlatformVersion <= 70_000
+                && $0.minAPIVersion <= 15
+        }
+        let groupedAPI15 = Dictionary(grouping: api15Eligible, by: \.bundle)
+        #expect(api15Apps.count == groupedAPI15.count)
+        #expect(api15Apps.count < pcApps.count) // verifies API filtering is non-vacuous on bundled catalog
 
-        // Verify tie-breaking by smallest loadBytes when bundle + versionCode match.
-        let pkg = doc.packages[0]
-        let heavy = PreloadAppEntry(
-            bundle: "com.tie.test",
-            name: "Tie",
+        for app in api15Apps {
+            #expect(app.minAPIVersion <= 15)
+            let maxAPI15Code = try #require(groupedAPI15[app.bundle]?.map(\.code).max())
+            #expect(app.versionCode == maxAPI15Code)
+        }
+    }
+
+    @Test("Manifest-driven isPCNative classification depends solely on entry.types, never archive model name")
+    func manifestDrivenClassificationIgnoresArchiveModelName() throws {
+        let validSHA = String(repeating: "a", count: 64)
+        let part = PreloadPart(compStart: 0, compEnd: 200, outOffset: 0, plainStart: 100, plainEnd: 500)
+
+        let hadNamedArchive = PreloadPackage(
+            url: "https://update.dbankcdn.com/download/data/pub_13/test/update_full_preload_HAD-W24_all_cn_R1.zip",
+            size: 10_000, image: 100, length: 20_000
+        )
+        let phoneNamedArchive = PreloadPackage(
+            url: "https://update.dbankcdn.com/download/data/pub_13/test/update_full_preload_PHONE-Z9_all_cn_R1.zip",
+            size: 10_000, image: 100, length: 20_000
+        )
+        let foldNamedArchive = PreloadPackage(
+            url: "https://update.dbankcdn.com/download/data/pub_13/test/update_full_preload_FOLD-X1_all_cn_R1.zip",
+            size: 10_000, image: 100, length: 20_000
+        )
+
+        let universalInsideHAD = PreloadAppEntry(
+            bundle: "com.test.universal.in.had",
+            name: "Universal In HAD",
+            version: "1.0",
+            code: 10,
+            min: 50000012,
+            types: ["2in1", "phone", "tablet"],
+            folder: "UniversalInHad",
+            size: 1000,
+            files: ["entry.hap": validSHA],
+            parts: [part],
+            package: 0
+        )
+        let pcInsidePhoneArchive = PreloadAppEntry(
+            bundle: "com.test.pc.in.phone",
+            name: "PC In Phone Archive",
+            version: "1.0",
+            code: 10,
+            min: 50000012,
+            types: ["2in1", "tablet"],
+            folder: "PCInPhone",
+            size: 1000,
+            files: ["entry.hap": validSHA],
+            parts: [part],
+            package: 1
+        )
+        let pure2in1InsideFold = PreloadAppEntry(
+            bundle: "com.test.pure.2in1",
+            name: "Pure 2in1",
             version: "1.0",
             code: 10,
             min: 50000012,
             types: ["2in1"],
-            folder: "TieA",
+            folder: "Pure2in1",
             size: 1000,
-            files: ["a.hap": String(repeating: "a", count: 64)],
-            parts: [PreloadPart(compStart: 0, compEnd: 500, outOffset: 0, plainStart: 0, plainEnd: 500)],
-            package: 0
+            files: ["entry.hap": validSHA],
+            parts: [part],
+            package: 2
         )
-        let light = PreloadAppEntry(
-            bundle: "com.tie.test",
-            name: "Tie",
+        let phoneOnly = PreloadAppEntry(
+            bundle: "com.test.phone.only",
+            name: "Phone Only",
             version: "1.0",
             code: 10,
             min: 50000012,
-            types: ["2in1"],
-            folder: "TieB",
+            types: ["phone", "tablet"],
+            folder: "PhoneOnly",
             size: 1000,
-            files: ["a.hap": String(repeating: "a", count: 64)],
-            parts: [PreloadPart(compStart: 0, compEnd: 200, outOffset: 0, plainStart: 0, plainEnd: 500)],
-            package: 0
+            files: ["entry.hap": validSHA],
+            parts: [part],
+            package: 1
         )
-        let tieDoc = PreloadCatalogDocument(format: 1, made: 1, packages: [pkg], apps: [heavy, light])
-        try PreloadCatalog.validate(tieDoc)
-        let chosen = try #require(PreloadCatalog.compatibleApps(from: tieDoc).first)
-        #expect(chosen.loadBytes == 200)
-        #expect(chosen.folder == "TieB")
+
+        let doc = PreloadCatalogDocument(
+            format: 1,
+            made: 100,
+            packages: [hadNamedArchive, phoneNamedArchive, foldNamedArchive],
+            apps: [universalInsideHAD, pcInsidePhoneArchive, pure2in1InsideFold, phoneOnly]
+        )
+        try PreloadCatalog.validate(doc)
+
+        let apps = PreloadCatalog.compatibleApps(from: doc, deviceType: "2in1")
+        let byBundle = Dictionary(uniqueKeysWithValues: apps.map { ($0.bundle, $0) })
+
+        #expect(apps.count == 3)
+        #expect(byBundle["com.test.phone.only"] == nil)
+        // "HAD-" in archive filename must NOT force isPCNative when manifest includes "phone".
+        #expect(byBundle["com.test.universal.in.had"]?.isPCNative == false)
+        // Non-"HAD-" archives still classify as PC-native when manifest has "2in1" without "phone".
+        #expect(byBundle["com.test.pc.in.phone"]?.isPCNative == true)
+        #expect(byBundle["com.test.pure.2in1"]?.isPCNative == true)
+    }
+
+    @Test("Optional englishName JSON decoding, absent-field fallback, whitespace trimming, and bilingual search")
+    func optionalEnglishNameDecodingAndFallback() throws {
+        let validSHA = String(repeating: "b", count: 64)
+        let rawJSON = """
+        {
+          "format": 1,
+          "made": 1700000000,
+          "packages": [
+            {
+              "url": "https://update.dbankcdn.com/download/data/pub_13/test/update_full_preload_MODEL-A_all_cn_R1.zip",
+              "size": 10000,
+              "image": 100,
+              "length": 20000
+            }
+          ],
+          "apps": [
+            {
+              "bundle": "com.test.with.english",
+              "name": "桌面笔记",
+              "englishName": "Desk Notes",
+              "version": "1.0.0",
+              "code": 100,
+              "min": 50000012,
+              "types": ["2in1", "tablet"],
+              "folder": "DeskNotes",
+              "size": 1024,
+              "files": {"entry.hap": "\(validSHA)"},
+              "parts": [[0, 200, 0, 100, 500]],
+              "package": 0
+            },
+            {
+              "bundle": "com.test.without.english",
+              "name": "原生工具",
+              "version": "1.0.0",
+              "code": 100,
+              "min": 50000012,
+              "types": ["2in1"],
+              "folder": "NativeTool",
+              "size": 1024,
+              "files": {"entry.hap": "\(validSHA)"},
+              "parts": [[0, 300, 0, 100, 500]],
+              "package": 0
+            },
+            {
+              "bundle": "com.test.blank.english",
+              "name": "空白名称",
+              "englishName": "   ",
+              "version": "1.0.0",
+              "code": 100,
+              "min": 50000012,
+              "types": ["2in1"],
+              "folder": "BlankName",
+              "size": 1024,
+              "files": {"entry.hap": "\(validSHA)"},
+              "parts": [[0, 400, 0, 100, 500]],
+              "package": 0
+            }
+          ]
+        }
+        """
+
+        let doc = try PreloadCatalog.parseAndValidate(Data(rawJSON.utf8))
+        let apps = PreloadCatalog.compatibleApps(from: doc)
+        let byBundle = Dictionary(uniqueKeysWithValues: apps.map { ($0.bundle, $0) })
+
+        let withEnglish = try #require(byBundle["com.test.with.english"])
+        #expect(withEnglish.entry.englishName == "Desk Notes")
+        #expect(withEnglish.englishName == "Desk Notes")
+        #expect(withEnglish.displayName(for: Locale(identifier: "zh-Hans")) == "桌面笔记")
+        #expect(withEnglish.displayName(for: Locale(identifier: "zh-Hant")) == "桌面笔记")
+        #expect(withEnglish.displayName(for: Locale(identifier: "en")) == "Desk Notes")
+        #expect(withEnglish.displayName(for: Locale(identifier: "en_US")) == "Desk Notes")
+        #expect(withEnglish.matchesSearch("desk"))
+        #expect(withEnglish.matchesSearch("笔记"))
+        #expect(withEnglish.matchesSearch("with.english"))
+
+        let withoutEnglish = try #require(byBundle["com.test.without.english"])
+        #expect(withoutEnglish.entry.englishName == nil)
+        #expect(withoutEnglish.englishName == nil)
+        #expect(withoutEnglish.displayName(for: Locale(identifier: "zh-Hans")) == "原生工具")
+        #expect(withoutEnglish.displayName(for: Locale(identifier: "en")) == "原生工具")
+        #expect(withoutEnglish.matchesSearch("原生"))
+
+        let blankEnglish = try #require(byBundle["com.test.blank.english"])
+        #expect(blankEnglish.englishName == nil)
+        #expect(blankEnglish.displayName(for: Locale(identifier: "en")) == "空白名称")
+    }
+
+    @Test("Dynamic archive tie-breaking prefers desktop-focused archives, then smallest download, then lowest package index")
+    func duplicateBundleDynamicArchiveTieBreaking() throws {
+        let validSHA = String(repeating: "c", count: 64)
+        func makePart(_ compEnd: Int64) -> PreloadPart {
+            PreloadPart(compStart: 0, compEnd: compEnd, outOffset: 0, plainStart: 100, plainEnd: 600)
+        }
+        func makePkg(_ tag: String) -> PreloadPackage {
+            PreloadPackage(
+                url: "https://update.dbankcdn.com/download/data/pub_13/test/update_full_preload_\(tag)_all_cn_R1.zip",
+                size: 10_000, image: 100, length: 20_000
+            )
+        }
+
+        // 1. At equal versionCode, prefer archive with higher non-phone 2in1 ratio (no "HAD-" anywhere).
+        let phoneFocusedPkg = makePkg("ALPHA-01") // 0 / 3 desktop entries
+        let desktopFocusedPkg = makePkg("BETA-02") // 2 / 3 desktop entries
+        let doc1 = PreloadCatalogDocument(
+            format: 1,
+            made: 1,
+            packages: [phoneFocusedPkg, desktopFocusedPkg],
+            apps: [
+                // Phone-focused archive filler entries
+                PreloadAppEntry(
+                    bundle: "com.filler.p1", name: "P1", version: "1.0", code: 1, min: 50000012,
+                    types: ["phone"], folder: "P1", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 0
+                ),
+                PreloadAppEntry(
+                    bundle: "com.filler.p2", name: "P2", version: "1.0", code: 1, min: 50000012,
+                    types: ["phone"], folder: "P2", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 0
+                ),
+                // Desktop-focused archive filler entries
+                PreloadAppEntry(
+                    bundle: "com.filler.d1", name: "D1", version: "1.0", code: 1, min: 50000012,
+                    types: ["2in1", "tablet"], folder: "D1", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 1
+                ),
+                PreloadAppEntry(
+                    bundle: "com.filler.d2", name: "D2", version: "1.0", code: 1, min: 50000012,
+                    types: ["2in1"], folder: "D2", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 1
+                ),
+                // Duplicate bundle at equal code: pkg 0 has smaller loadBytes & lower index, but pkg 1 is desktop-focused.
+                PreloadAppEntry(
+                    bundle: "com.tie.shared", name: "Shared", version: "2.0", code: 200, min: 50000012,
+                    types: ["2in1", "phone", "tablet"], folder: "SharedPhonePkg", size: 1000,
+                    files: ["a.hap": validSHA], parts: [makePart(120)], package: 0
+                ),
+                PreloadAppEntry(
+                    bundle: "com.tie.shared", name: "Shared", version: "2.0", code: 200, min: 50000012,
+                    types: ["2in1", "phone", "tablet"], folder: "SharedDesktopPkg", size: 1000,
+                    files: ["a.hap": validSHA], parts: [makePart(350)], package: 1
+                ),
+            ]
+        )
+        try PreloadCatalog.validate(doc1)
+        let resolved1 = Dictionary(uniqueKeysWithValues: PreloadCatalog.compatibleApps(from: doc1).map { ($0.bundle, $0) })
+        let chosenShared = try #require(resolved1["com.tie.shared"])
+        #expect(chosenShared.packageIndex == 1)
+        #expect(chosenShared.folder == "SharedDesktopPkg")
+
+        // 2. Equal desktop ratio across archives (1/2 == 2/4 exact rational equality) falls through to smallest loadBytes.
+        let ratioPkgA = makePkg("GAMMA-01") // 1 / 2 desktop entries
+        let ratioPkgB = makePkg("DELTA-02") // 2 / 4 desktop entries
+        let doc2 = PreloadCatalogDocument(
+            format: 1,
+            made: 1,
+            packages: [ratioPkgA, ratioPkgB],
+            apps: [
+                PreloadAppEntry(
+                    bundle: "com.r.a1", name: "A1", version: "1.0", code: 1, min: 50000012,
+                    types: ["2in1"], folder: "A1", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 0
+                ),
+                PreloadAppEntry(
+                    bundle: "com.r.tie", name: "Tie", version: "1.0", code: 10, min: 50000012,
+                    types: ["2in1", "phone"], folder: "HeavyA", size: 1000, files: ["a.hap": validSHA],
+                    parts: [makePart(500)], package: 0
+                ),
+                PreloadAppEntry(
+                    bundle: "com.r.b1", name: "B1", version: "1.0", code: 1, min: 50000012,
+                    types: ["2in1"], folder: "B1", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 1
+                ),
+                PreloadAppEntry(
+                    bundle: "com.r.b2", name: "B2", version: "1.0", code: 1, min: 50000012,
+                    types: ["2in1", "tablet"], folder: "B2", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 1
+                ),
+                PreloadAppEntry(
+                    bundle: "com.r.b3", name: "B3", version: "1.0", code: 1, min: 50000012,
+                    types: ["phone"], folder: "B3", size: 100, files: ["a.hap": validSHA],
+                    parts: [makePart(100)], package: 1
+                ),
+                PreloadAppEntry(
+                    bundle: "com.r.tie", name: "Tie", version: "1.0", code: 10, min: 50000012,
+                    types: ["2in1", "phone"], folder: "LightB", size: 1000, files: ["a.hap": validSHA],
+                    parts: [makePart(200)], package: 1
+                ),
+            ]
+        )
+        try PreloadCatalog.validate(doc2)
+        let resolved2 = Dictionary(uniqueKeysWithValues: PreloadCatalog.compatibleApps(from: doc2).map { ($0.bundle, $0) })
+        let chosenTie = try #require(resolved2["com.r.tie"])
+        #expect(chosenTie.loadBytes == 200)
+        #expect(chosenTie.folder == "LightB")
+
+        // 3. Equal versionCode, equal desktop ratio, equal loadBytes -> lowest package index wins.
+        let doc3 = PreloadCatalogDocument(
+            format: 1,
+            made: 1,
+            packages: [makePkg("EPS-01"), makePkg("ZETA-02")],
+            apps: [
+                PreloadAppEntry(
+                    bundle: "com.idx.tie", name: "Idx", version: "1.0", code: 5, min: 50000012,
+                    types: ["2in1"], folder: "FromPkg1", size: 1000, files: ["a.hap": validSHA],
+                    parts: [makePart(250)], package: 1
+                ),
+                PreloadAppEntry(
+                    bundle: "com.idx.tie", name: "Idx", version: "1.0", code: 5, min: 50000012,
+                    types: ["2in1"], folder: "FromPkg0", size: 1000, files: ["a.hap": validSHA],
+                    parts: [makePart(250)], package: 0
+                ),
+            ]
+        )
+        try PreloadCatalog.validate(doc3)
+        let chosenIdx = try #require(PreloadCatalog.compatibleApps(from: doc3).first)
+        #expect(chosenIdx.packageIndex == 0)
+        #expect(chosenIdx.folder == "FromPkg0")
     }
 
     @Test("Strict validator rejects unsupported format, bad URLs, traversal names, invalid SHA-256, and out-of-bounds parts")
@@ -1078,8 +1373,7 @@ struct RangeFetcherTests {
                 entry: tamperedEntry,
                 package: archive.descriptor.package,
                 packageIndex: 0,
-                isPCNative: true,
-                englishAlias: nil
+                isPCNative: true
             )
 
             let outDir = workDir.appendingPathComponent("tamper-out")

@@ -9,7 +9,7 @@ struct AppCenterWindowView: View {
 
     @State private var selectedSection: AppCenterSection = .featured
     @State private var searchQuery: String = ""
-    @State private var sortOrder: AppCenterSortOrder = .recommended
+    @State private var sortOrder: AppCenterSortOrder = .catalogOrder
     @State private var inspectedBundleID: String?
     @State private var showingInspector: Bool = false
     @State private var showingQueuePopover: Bool = false
@@ -45,15 +45,14 @@ struct AppCenterWindowView: View {
     }
 
     private var installedSidebarBadgeCount: Int {
-        let updates = store.preloadManager.updateAvailableCount
-        if updates > 0 {
-            return updates
-        }
-        return store.preloadManager.queuedBundles.count + store.preloadManager.failedBundles.count
+        store.preloadManager.updateAvailableCount
     }
 
     private var shouldShowFloatingQueueBar: Bool {
-        store.hasActiveOrWaitingPreloadItems || !store.preloadManager.failedBundles.isEmpty
+        if selectedSection == .installed && !isSearching {
+            return false
+        }
+        return store.preloadManager.isWorking || !store.preloadManager.failedBundles.isEmpty
     }
 
     private var detailNavigationTitle: String {
@@ -68,7 +67,7 @@ struct AppCenterWindowView: View {
             Date.FormatStyle(
                 date: .abbreviated,
                 time: .omitted,
-                locale: AppCenterCatalogCuration.activeDisplayLocale
+                locale: AppCenterPresentation.activeDisplayLocale
             )
         )
     }
@@ -101,7 +100,10 @@ struct AppCenterWindowView: View {
                         GlassEffectContainer {
                             AppCenterFloatingQueueBar(
                                 store: store,
-                                showingPopover: $showingQueuePopover
+                                onShowQueue: {
+                                    searchQuery = ""
+                                    selectedSection = .installed
+                                }
                             )
                         }
                         .padding(.horizontal, 20)
@@ -166,7 +168,7 @@ struct AppCenterWindowView: View {
         }
         .confirmationDialog(
             pendingUninstallApp.map {
-                L10n.fmt("appCenter.inspector.uninstallDialog.title", AppCenterCatalogCuration.displayName(for: $0))
+                L10n.fmt("appCenter.inspector.uninstallDialog.title", AppCenterPresentation.displayName(for: $0))
             } ?? "",
             isPresented: Binding(
                 get: { pendingUninstallApp != nil },
@@ -188,7 +190,7 @@ struct AppCenterWindowView: View {
                 Text(
                     L10n.fmt(
                         "appCenter.inspector.uninstallDialog.message",
-                        AppCenterCatalogCuration.displayName(for: app)
+                        AppCenterPresentation.displayName(for: app)
                     )
                 )
             }
@@ -209,7 +211,6 @@ struct AppCenterWindowView: View {
 
                 if isSearching {
                     AppCenterCatalogGridView(
-                        title: L10n.fmt("appCenter.search.resultsTitle", searchResultApps.count),
                         subtitle: nil,
                         apps: searchResultApps,
                         isSearchResults: true,
@@ -234,7 +235,6 @@ struct AppCenterWindowView: View {
 
                     case .pcNative:
                         AppCenterCatalogGridView(
-                            title: AppCenterSection.pcNative.title,
                             subtitle: L10n.tr("appCenter.section.pcNative.subtitle"),
                             apps: pcNativeApps,
                             isSearchResults: false,
@@ -249,7 +249,6 @@ struct AppCenterWindowView: View {
 
                     case .universal:
                         AppCenterCatalogGridView(
-                            title: AppCenterSection.universal.title,
                             subtitle: L10n.tr("appCenter.section.universal.subtitle"),
                             apps: universalApps,
                             isSearchResults: false,
@@ -316,10 +315,6 @@ struct AppCenterWindowView: View {
                     Label(L10n.tr("appCenter.menu.importPreloadZip"), systemImage: "doc.zipper")
                 }
 
-                Toggle(isOn: batchSelectionMenuBinding) {
-                    Label(L10n.tr("appCenter.menu.selectMultiple"), systemImage: "checklist")
-                }
-
                 if store.cachedPreloadBytes > 0 {
                     Divider()
                     Button(role: .destructive) {
@@ -347,22 +342,6 @@ struct AppCenterWindowView: View {
             .menuIndicator(.hidden)
             .help(L10n.tr("appCenter.toolbar.more"))
         }
-    }
-
-    private var batchSelectionMenuBinding: Binding<Bool> {
-        Binding(
-            get: { isBatchSelecting },
-            set: { enabled in
-                isBatchSelecting = enabled
-                if enabled {
-                    if !isSearching && (selectedSection == .featured || selectedSection == .installed) {
-                        selectedSection = .pcNative
-                    }
-                } else {
-                    batchSelectedBundles.removeAll()
-                }
-            }
-        )
     }
 
     private func inspectApp(_ app: PreloadAppDescriptor) {
