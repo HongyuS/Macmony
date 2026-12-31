@@ -2,8 +2,10 @@
 """Unit tests for guest/runtime/patch_musl.py."""
 
 import json
+import os
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -164,6 +166,122 @@ class PatchMuslTests(unittest.TestCase):
         by_name_no_fw = {s["name"]: s for s in out_no_fw["services"]}
         self.assertIn("location_host", by_name_no_fw)
         self.assertEqual(by_name_no_fw["location_host"]["path"][2], "18")
+
+    def test_amend_init_msh_cfg_resolves_split_imports_and_trims_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-patch-musl-imports-") as td:
+            base = Path(td)
+            root = base / "root"
+            hosts_dir = root / "chip_prod" / "etc" / "init" / "hosts"
+            hosts_dir.mkdir(parents=True)
+
+            (hosts_dir / "audio.cfg").write_text(
+                json.dumps({
+                    "services": [
+                        {
+                            "name": "audio_host",
+                            "path": ["/vendor/bin/hdf_devhost", "-i", "1", "-n", "audio_host", "-p", "-8", "-s", "2"],
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            (hosts_dir / "composer.cfg").write_text(
+                json.dumps({
+                    "services": [
+                        {
+                            "name": "composer_host",
+                            "path": ["/vendor/bin/hdf_devhost", "-i", "11", "-n", "composer_host", "-p", "-8", "-s", "2"],
+                        },
+                        {
+                            "name": "usb_host",
+                            "path": ["/vendor/bin/hdf_devhost", "-i", "7", "-n", "usb_host", "-p", "-5"],
+                            "uid": "usb_host",
+                        },
+                        {
+                            "name": "other_host",
+                            "path": ["/vendor/bin/hdf_devhost", "-i", "27", "-n", "other_host"],
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            (hosts_dir / "broken.cfg").write_text("{ not valid json", encoding="utf-8")
+
+            outside = base / "outside.cfg"
+            outside.write_text(
+                json.dumps({
+                    "services": [
+                        {
+                            "name": "user_auth_host",
+                            "path": ["/vendor/bin/hdf_devhost", "-i", "99", "-n", "user_auth_host"],
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            os.symlink(outside, hosts_dir / "escape.cfg")
+
+            theirs = json.dumps({
+                "import": [
+                    "/chip_prod/etc/init/hosts/audio.cfg",
+                    "/chip_prod/etc/init/hosts/composer.cfg",
+                    "/chip_prod/etc/init/hosts/gone.cfg",
+                    "/chip_prod/etc/init/hosts/broken.cfg",
+                    "/../outside.cfg",
+                    "/chip_prod/etc/init/hosts/escape.cfg",
+                ]
+            })
+            ours = json.dumps({
+                "jobs": [{"name": "pre-init", "cmds": ["export PATH /bin"]}],
+                "services": [
+                    {"name": "msh_zone", "path": ["/vendor/bin/msh_zone", "/dev/msh/zone"]},
+                    {"name": "audio_host", "path": ["/vendor/bin/hdf_devhost", "-i", "2", "-n", "audio_host"]},
+                    {"name": "composer_host", "path": ["/vendor/bin/hdf_devhost", "-i", "8", "-n", "composer_host"]},
+                    {"name": "user_auth_host", "path": ["/vendor/bin/hdf_devhost", "-i", "27", "-n", "user_auth_host"]},
+                ],
+            })
+
+            out_str = pm.amend_init_msh_cfg(theirs, ours, [("MACMONY_VK_ICD", "auto")], rootfs_dir=root)
+            out = json.loads(out_str)
+            by_name = {s["name"]: s for s in out["services"]}
+
+            self.assertIn("msh_zone", by_name)
+            self.assertEqual(by_name["audio_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "1", "-n", "audio_host"])
+            self.assertEqual(by_name["composer_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "11", "-n", "composer_host"])
+            self.assertEqual(by_name["usb_host"]["path"], ["/vendor/bin/hdf_devhost", "-i", "7", "-n", "usb_host"])
+            # user_auth_host is absent in split firmware (and outside.cfg / escape.cfg must be blocked)
+            self.assertNotIn("user_auth_host", by_name)
+
+            # Verify CLI amend-init-cfg --root matches API output identically
+            theirs_path = base / "hdf_devhost.cfg"
+            ours_path = base / "init.msh.cfg"
+            cli_out_path = base / "cli_out.cfg"
+            theirs_path.write_text(theirs, encoding="utf-8")
+            ours_path.write_text(ours, encoding="utf-8")
+            rc = pm.main([
+                "amend-init-cfg",
+                "--theirs", str(theirs_path),
+                "--ours", str(ours_path),
+                "--root", str(root),
+                "--output", str(cli_out_path),
+                "--export", "MACMONY_VK_ICD=auto",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(cli_out_path.read_text(encoding="utf-8"), out_str)
+
+    def test_amend_init_msh_cfg_preserves_base_on_empty_masked_or_malformed(self) -> None:
+        ours = json.dumps({
+            "jobs": [{"name": "pre-init", "cmds": ["export PATH /bin"]}],
+            "services": [
+                {"name": "audio_host", "path": ["/vendor/bin/hdf_devhost", "-i", "2", "-n", "audio_host"]},
+                {"name": "user_auth_host", "path": ["/vendor/bin/hdf_devhost", "-i", "27", "-n", "user_auth_host"]},
+            ],
+        })
+        for raw in (None, "", "   \n", "{}", '{"jobs":[],"services":[]}', "{ // invalid json"):
+            out = json.loads(pm.amend_init_msh_cfg(raw, ours))
+            by_name = {s["name"]: s for s in out["services"]}
+            self.assertEqual(by_name["audio_host"]["path"][2], "2")
+            self.assertEqual(by_name["user_auth_host"]["path"][2], "27")
 
     def test_amend_resource_schedule_strips_bare_devhost(self) -> None:
         raw = json.dumps({

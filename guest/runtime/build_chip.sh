@@ -142,8 +142,10 @@ build_auth() {
     done
     CXX="-nostdinc++ -isystem $LIBCXX_INC -isystem $SRC/libcxx/include -std=c++17 -D_LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS -D_LIBCPP_DISABLE_AVAILABILITY"
     ASRCS="$(find "$PDIR" \( -name '*.c' -o -name '*.cpp' \) | grep -v 'driver.cpp\|token_key.c')"
-    for extra in "$REPO/chip/${svc}_"*.c; do
-        [ -f "$extra" ] && ASRCS="$ASRCS $extra"
+    for extra in "$REPO/chip/${svc}_"*.c "$REPO/chip/${svc}_"*.cpp; do
+        if [ -f "$extra" ]; then
+            ASRCS="$ASRCS $extra"
+        fi
     done
     export ACF AINC OA CXX
     echo "$ASRCS" | tr ' ' '\n' | xargs -P "$(nproc)" -I{} sh -c '
@@ -159,12 +161,28 @@ build_auth() {
         user_auth) N=libuser_auth_interface_service_4.1.z.so; G=UserAuthInterfaceImplGetInstance ;;
         pin_auth)  N=libpin_auth_interface_service_3.0.z.so;  G=PinAuthInterfaceImplGetInstance ;;
     esac
-    echo "{ global: $G; local: *; };" > "$OA/ver"
-    ld.lld -shared -soname "$N" --version-script "$OA/ver" --gc-sections --eh-frame-hdr \
-        --no-undefined --allow-shlib-undefined -z max-page-size=4096 \
-        "$OA"/*.o "$STUBS/libcrypto_openssl.z.so" "$STUBS/libsec_shared.z.so" \
-        "$STUBS/libutils.z.so" "$STUBS/libc++.so" "$STUBS/libbegetutil.z.so" \
-        "$STUBS/libhilog.so" "$STUBS/ld-musl-aarch64.so.1" -o "$DEST/$N"
+    # Link the same user_auth engine both as the user_auth_host driver and, for
+    # HarmonyOS 7.0.0.130+, as the libuser_auth_tee.z.so TEE bridge.
+    link_auth() {
+        local out_name="$1" export_sym="$2" excl_pat="$3"
+        echo "{ global: $export_sym; local: *; };" > "$OA/ver"
+        local objs=()
+        for o in "$OA"/*.o; do
+            if [ -n "$excl_pat" ] && [[ "$(basename "$o")" == *"$excl_pat"* ]]; then
+                continue
+            fi
+            objs+=("$o")
+        done
+        ld.lld -shared -soname "$out_name" --version-script "$OA/ver" --gc-sections --eh-frame-hdr \
+            --no-undefined --allow-shlib-undefined -z max-page-size=4096 \
+            "${objs[@]}" "$STUBS/libcrypto_openssl.z.so" "$STUBS/libsec_shared.z.so" \
+            "$STUBS/libutils.z.so" "$STUBS/libc++.so" "$STUBS/libbegetutil.z.so" \
+            "$STUBS/libhilog.so" "$STUBS/ld-musl-aarch64.so.1" -o "$DEST/$out_name"
+    }
+    link_auth "$N" "$G" "user_auth_tee"
+    if [ "$svc" = "user_auth" ]; then
+        link_auth libuser_auth_tee.z.so user_auth_tee ""
+    fi
 }
 
 build_auth user_auth

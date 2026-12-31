@@ -775,6 +775,81 @@ void test_xml_and_json_amenders() {
         }
     }
 
+    // 4c. Split hdf_devhost.cfg "import" resolution, 5-arg path trimming, traversal/symlink blocking,
+    //     and graceful preservation on empty/masked/malformed firmware configs.
+    {
+        TempDirGuard split_tmp("maint-split-init");
+        fs::path sroot = split_tmp.path / "root";
+        write_text(sroot / "chip_prod/etc/init/hosts/audio.cfg",
+                   R"({"services":[{"name":"audio_host","path":["/vendor/bin/hdf_devhost","-i","1","-n","audio_host","-p","-8","-s","2"]}]})");
+        write_text(sroot / "chip_prod/etc/init/hosts/composer.cfg",
+                   R"({"services":[{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","11","-n","composer_host","-p","-8","-s","2"]},{"name":"usb_host","path":["/vendor/bin/hdf_devhost","-i","7","-n","usb_host","-p","-5"],"uid":"usb_host"}]})");
+        write_text(sroot / "chip_prod/etc/init/hosts/broken.cfg", "{ // malformed");
+
+        fs::path outside = split_tmp.path / "outside.cfg";
+        write_text(outside,
+                   R"({"services":[{"name":"user_auth_host","path":["/vendor/bin/hdf_devhost","-i","99","-n","user_auth_host"]}]})");
+        CHECK(::symlink(outside.c_str(), (sroot / "chip_prod/etc/init/hosts/escape.cfg").c_str()) == 0);
+
+        std::string split_theirs =
+            R"({"import":["/chip_prod/etc/init/hosts/audio.cfg","/chip_prod/etc/init/hosts/composer.cfg","/chip_prod/etc/init/hosts/gone.cfg","/chip_prod/etc/init/hosts/broken.cfg","/../outside.cfg","/chip_prod/etc/init/hosts/escape.cfg"]})";
+        std::string split_ours =
+            R"({"jobs":[{"name":"pre-init","cmds":["export PATH /bin"]}],"services":[{"name":"msh_zone","path":["/vendor/bin/msh_zone","/dev/msh/zone"]},{"name":"audio_host","path":["/vendor/bin/hdf_devhost","-i","2","-n","audio_host"]},{"name":"composer_host","path":["/vendor/bin/hdf_devhost","-i","8","-n","composer_host"]},{"name":"user_auth_host","path":["/vendor/bin/hdf_devhost","-i","27","-n","user_auth_host"]}]})";
+
+        std::string split_out;
+        CHECK(amend_init_msh_cfg(split_theirs, split_ours, {{"MACMONY_VK_ICD", "auto"}}, split_out, err, sroot));
+        JsonValue split_doc;
+        CHECK(parse_json(split_out, split_doc, err));
+        std::map<std::string, const JsonValue*> sby;
+        for (const auto& s : split_doc.find("services")->as_array()) sby[s.find("name")->as_string()] = &s;
+        CHECK(sby.count("msh_zone") == 1);
+        CHECK(sby.count("audio_host") == 1);
+        CHECK(sby["audio_host"]->find("path")->as_array().size() == 5);
+        CHECK(sby["audio_host"]->find("path")->as_array()[2].as_string() == "1");
+        CHECK(sby.count("composer_host") == 1);
+        CHECK(sby["composer_host"]->find("path")->as_array().size() == 5);
+        CHECK(sby["composer_host"]->find("path")->as_array()[2].as_string() == "11");
+        CHECK(sby.count("usb_host") == 1);
+        CHECK(sby["usb_host"]->find("path")->as_array().size() == 5);
+        CHECK(sby["usb_host"]->find("path")->as_array()[2].as_string() == "7");
+        CHECK(sby.count("user_auth_host") == 0);
+
+        // Empty, masked, and malformed firmware configs preserve base devhosts intact.
+        for (const std::optional<std::string>& raw : std::vector<std::optional<std::string>>{
+                 std::nullopt, "", "  \n", "{}", R"({"jobs":[],"services":[]})", "{ // invalid",
+             }) {
+            std::string keep_out;
+            CHECK(amend_init_msh_cfg(raw, split_ours, {}, keep_out, err, sroot));
+            JsonValue keep_doc;
+            CHECK(parse_json(keep_out, keep_doc, err));
+            std::map<std::string, const JsonValue*> kby;
+            for (const auto& s : keep_doc.find("services")->as_array()) kby[s.find("name")->as_string()] = &s;
+            CHECK(kby.count("audio_host") == 1 && kby["audio_host"]->find("path")->as_array()[2].as_string() == "2");
+            CHECK(kby.count("user_auth_host") == 1 && kby["user_auth_host"]->find("path")->as_array()[2].as_string() == "27");
+        }
+
+        // Cross-check C++ vs patch_musl.py --root byte-for-byte on split + trimmed fixture.
+        const char* py_script_split = std::getenv("TEST_PATCH_MUSL_PY");
+        const char* real_init_cfg_split = std::getenv("TEST_REAL_INIT_CFG");
+        if (py_script_split && *py_script_split && real_init_cfg_split && *real_init_cfg_split &&
+            fs::is_regular_file(real_init_cfg_split)) {
+            std::string real_ours = read_text(real_init_cfg_split);
+            std::string cpp_split_real;
+            CHECK(amend_init_msh_cfg(split_theirs, real_ours, {{"MACMONY_VK_ICD", "auto"}}, cpp_split_real, err, sroot));
+            fs::path fw_file = split_tmp.path / "split_fw.cfg";
+            fs::path py_out = split_tmp.path / "split_py.cfg";
+            write_text(fw_file, split_theirs);
+            std::string cmd = "python3 '" + std::string(py_script_split) + "' amend-init-cfg"
+                              " --theirs '" + fw_file.string() + "'"
+                              " --ours '" + std::string(real_init_cfg_split) + "'"
+                              " --root '" + sroot.string() + "'"
+                              " --output '" + py_out.string() + "'"
+                              " --export MACMONY_VK_ICD=auto";
+            CHECK(std::system(cmd.c_str()) == 0);
+            CHECK(read_text(py_out) == cpp_split_real);
+        }
+    }
+
     // 5. compose_package_content / display_manager_config / disk_config
     CHECK(amend_compose_package_content("<a>yes</a><b>yes</b>") == "<a>no</a><b>no</b>");
     CHECK(amend_display_manager_config("<Configs><dpi>304</dpi></Configs>") == "<Configs><dpi>0</dpi></Configs>");
@@ -878,6 +953,10 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     write_text(root / "system/etc/storage_daemon/disk_config", "sysPattern /a label disk flag 0\n");
     write_text(root / "system/etc/drm/drm_plugin_lazyloding.cfg",
                R"({"plugin_services":{"lazy_load_service":["com.wiseplay.drm:wiseplay_service"]}})" "\n");
+    write_text(root / "system/profile/activation_lock.json",
+               R"({"process":"activation_lock","systemability":[{"name":65920,"libpath":"libactivation_lock_service.z.so","run-on-create":false}]})" "\n");
+    write_text(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v210.json", "PRISTINE_V210");
+    write_text(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v350.json", "PRISTINE_V350");
     write_text(root / "vendor/lib64/hw/vendorGnssAdapter.so", "PRISTINE_GNSS");
     // Simulate stale legacy top-level GNSS adapter from an older staged image.
     write_text(root / "vendor/lib64/vendorGnssAdapter.so", "STALE_LEGACY_GNSS");
@@ -903,6 +982,7 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     write_text(payload / "drivers/vendor/lib64/hw/vendorGnssAdapter.so", "STAGED_GNSS_V1");
     write_text(payload / "chip/out/libpin_auth_interface_service_3.0.z.so", "PIN");
     write_text(payload / "chip/out/libuser_auth_interface_service_4.1.z.so", "UA");
+    write_text(payload / "chip/out/libuser_auth_tee.z.so", "UA_TEE_V1");
     write_text(payload / "chip/out/libhuks_ca_hdi.z.so", "HUKS");
     write_text(payload / "mesa/out/libvulkan_virtio.so", "VENUS");
     write_text(payload / "mesa/out/gles/libEGL_impl.so", "EGL");
@@ -927,6 +1007,26 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     struct stat drm_st {};
     CHECK(::stat((root / "system/etc/drm/drm_plugin_lazyloding.cfg").c_str(), &drm_st) == 0);
     CHECK((drm_st.st_mode & 0777) == 0644);
+    // Verify activation_lock.json backup & empty profile override (0644)
+    CHECK(read_text(mnt / "original/system/profile/activation_lock.json").find("65920") != std::string::npos);
+    CHECK(read_text(root / "system/profile/activation_lock.json") ==
+          "{\"process\":\"activation_lock\",\"systemability\":[]}\n");
+    struct stat act_st {};
+    CHECK(::stat((root / "system/profile/activation_lock.json").c_str(), &act_st) == 0);
+    CHECK((act_st.st_mode & 0777) == 0644);
+    // Verify libuser_auth_tee.z.so staged into /system/lib64/ndk/ (0644)
+    CHECK(read_text(root / "system/lib64/ndk/libuser_auth_tee.z.so") == "UA_TEE_V1");
+    struct stat uatee_st {};
+    CHECK(::stat((root / "system/lib64/ndk/libuser_auth_tee.z.so").c_str(), &uatee_st) == 0);
+    CHECK((uatee_st.st_mode & 0777) == 0644);
+    // Verify Vulkan ICD sweep: v210 & v350 backed up, v350 removed, only Macmony v210 remains (0644)
+    CHECK(read_text(mnt / "original/vendor/etc/vulkan/icd.d/vulkan_driver_v210.json") == "PRISTINE_V210");
+    CHECK(read_text(mnt / "original/vendor/etc/vulkan/icd.d/vulkan_driver_v350.json") == "PRISTINE_V350");
+    CHECK(!fs::exists(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v350.json"));
+    CHECK(read_text(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v210.json").find("vulkan.msh.so") != std::string::npos);
+    struct stat vk_st {};
+    CHECK(::stat((root / "vendor/etc/vulkan/icd.d/vulkan_driver_v210.json").c_str(), &vk_st) == 0);
+    CHECK((vk_st.st_mode & 0777) == 0644);
     // Verify vendorGnssAdapter.so backup, hw/ install, and stale top-level cleanup
     CHECK(read_text(mnt / "original/vendor/lib64/hw/vendorGnssAdapter.so") == "PRISTINE_GNSS");
     CHECK(read_text(root / "vendor/lib64/hw/vendorGnssAdapter.so") == "STAGED_GNSS_V1");
@@ -953,11 +1053,13 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     struct stat data_before {};
     CHECK(::stat((root / "data").c_str(), &data_before) == 0);
 
-    // 2. Upgrade in place with updated payload (also verify stale legacy GNSS cleanup during upgrade)
+    // 2. Upgrade in place with updated payload (also verify stale legacy GNSS & Vulkan ICD cleanup during upgrade)
     write_text(root / "vendor/lib64/vendorGnssAdapter.so", "STALE_AGAIN");
+    write_text(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v400.json", "STRAY_V400");
     write_text(payload / "msh", "MSH_V2");
     write_text(payload / "macmony-boot.sh", "#!/bin/sh\necho v2\n");
     write_text(payload / "drivers/vendor/lib64/hw/vendorGnssAdapter.so", "STAGED_GNSS_V2");
+    write_text(payload / "chip/out/libuser_auth_tee.z.so", "UA_TEE_V2");
     StageOptions up_opts;
     up_opts.runtime_version = "aaaabbbbccccdddd";
     up_opts.upgrade_in_place = true;
@@ -974,6 +1076,12 @@ void test_stage_rootfs_fresh_and_upgrade_preserves_data() {
     CHECK(read_text(mnt / "original/vendor/lib64/hw/vendorGnssAdapter.so") == "PRISTINE_GNSS");
     CHECK(read_text(root / "vendor/lib64/hw/vendorGnssAdapter.so") == "STAGED_GNSS_V2");
     CHECK(!fs::exists(root / "vendor/lib64/vendorGnssAdapter.so"));
+    CHECK(read_text(mnt / "original/system/profile/activation_lock.json").find("65920") != std::string::npos);
+    CHECK(read_text(root / "system/profile/activation_lock.json") ==
+          "{\"process\":\"activation_lock\",\"systemability\":[]}\n");
+    CHECK(read_text(root / "system/lib64/ndk/libuser_auth_tee.z.so") == "UA_TEE_V2");
+    CHECK(read_text(mnt / "original/vendor/etc/vulkan/icd.d/vulkan_driver_v400.json") == "STRAY_V400");
+    CHECK(!fs::exists(root / "vendor/etc/vulkan/icd.d/vulkan_driver_v400.json"));
 }
 
 void test_zstd_payload_extract_and_sha_check() {
@@ -1132,6 +1240,7 @@ void build_test_payload_zst(const fs::path& work_dir,
     write_text(payload / "drivers/vendor/lib64/passthrough/vulkan.msh.so", "VK_" + msh_tag);
     write_text(payload / "chip/out/libpin_auth_interface_service_3.0.z.so", "PIN");
     write_text(payload / "chip/out/libuser_auth_interface_service_4.1.z.so", "UA");
+    write_text(payload / "chip/out/libuser_auth_tee.z.so", "UA_TEE_" + msh_tag);
     write_text(payload / "chip/out/libhuks_ca_hdi.z.so", "HUKS");
     write_text(payload / "mesa/out/libvulkan_virtio.so", "VENUS_" + msh_tag);
     write_text(payload / "mesa/out/gles/libEGL_impl.so", "EGL");
@@ -1199,7 +1308,13 @@ fs::path create_mock_image_script(const fs::path& script_path,
        << "    ;;\n"
        << "  chip_prod)\n"
        << "    mkdir -p \"$OUT/chip_prod/etc/init\"\n"
-       << "    printf '{\"services\":[{\"name\":\"composer_host\",\"path\":[\"/vendor/bin/hdf_devhost\",\"-i\",\"" << composer_host_id << "\",\"-n\",\"composer_host\"]}]}\\n' > \"$OUT/chip_prod/etc/init/hdf_devhost.cfg\"\n"
+       << "    if [ '" << fw_tag << "' = 'FW_V2' ]; then\n"
+       << "      mkdir -p \"$OUT/chip_prod/etc/init/hosts\"\n"
+       << "      printf '{\"import\":[\"/chip_prod/etc/init/hosts/composer.cfg\"]}\\n' > \"$OUT/chip_prod/etc/init/hdf_devhost.cfg\"\n"
+       << "      printf '{\"services\":[{\"name\":\"composer_host\",\"path\":[\"/vendor/bin/hdf_devhost\",\"-i\",\"" << composer_host_id << "\",\"-n\",\"composer_host\",\"-p\",\"-8\",\"-s\",\"2\"]}]}\\n' > \"$OUT/chip_prod/etc/init/hosts/composer.cfg\"\n"
+       << "    else\n"
+       << "      printf '{\"services\":[{\"name\":\"composer_host\",\"path\":[\"/vendor/bin/hdf_devhost\",\"-i\",\"" << composer_host_id << "\",\"-n\",\"composer_host\"]}]}\\n' > \"$OUT/chip_prod/etc/init/hdf_devhost.cfg\"\n"
+       << "    fi\n"
        << "    echo '11111 bytes'\n"
        << "    ;;\n"
        << "  cust)\n"
@@ -1443,12 +1558,13 @@ void test_upgrade_firmware_and_provision_end_to_end() {
     CHECK(read_bytes(root / "system/lib/ld-musl-aarch64.so.1") == expected_v2_patch.patched);
     CHECK(stubs_v2 == expected_v2_patch.stubs);
 
-    // Verify init.msh.cfg amended from NEW v2 hdf_devhost.cfg (composer_host -i 77).
+    // Verify init.msh.cfg amended from NEW v2 split hdf_devhost.cfg (composer_host -i 77, trimmed to 5 args).
     JsonValue init_cfg_v2;
     CHECK(parse_json(read_text(root / "vendor/etc/init.msh.cfg"), init_cfg_v2, err));
     bool found_composer_77 = false;
     for (const auto& s : init_cfg_v2.find("services")->as_array()) {
         if (s.find("name")->as_string() == "composer_host" &&
+            s.find("path")->as_array().size() == 5 &&
             s.find("path")->as_array()[2].as_string() == "77") {
             found_composer_77 = true;
         }

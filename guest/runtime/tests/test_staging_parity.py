@@ -26,6 +26,8 @@ RUNTIME_DIR = TESTS_DIR.parent
 REPO_ROOT = RUNTIME_DIR.parent.parent
 
 STAGE_SH_PATH = RUNTIME_DIR / "stage_rootfs_inner.sh"
+STAGE_OUTER_SH_PATH = RUNTIME_DIR / "stage_rootfs.sh"
+PACKAGE_SH_PATH = RUNTIME_DIR / "package_guest_runtime.sh"
 PATCH_MUSL_PATH = RUNTIME_DIR / "patch_musl.py"
 MAINT_CORE_PATH = REPO_ROOT / "guest" / "kernel" / "maintenance" / "maint_core.cc"
 INIT_MSH_CFG_PATH = REPO_ROOT / "overlay" / "vendor_etc" / "init.msh.cfg"
@@ -308,6 +310,8 @@ class DualStagingParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.stage_sh = STAGE_SH_PATH.read_text(encoding="utf-8")
+        cls.stage_outer_sh = STAGE_OUTER_SH_PATH.read_text(encoding="utf-8")
+        cls.package_sh = PACKAGE_SH_PATH.read_text(encoding="utf-8")
         cls.patch_py = PATCH_MUSL_PATH.read_text(encoding="utf-8")
         cls.maint_cc = MAINT_CORE_PATH.read_text(encoding="utf-8")
         cls.init_cfg_text = INIT_MSH_CFG_PATH.read_text(encoding="utf-8")
@@ -335,7 +339,7 @@ class DualStagingParityTests(unittest.TestCase):
             for m in re.finditer(r'backup_orig\(\s*"([^"]+)"\s*\)', self.cc_stage_fn)
         )
 
-        self.assertGreaterEqual(len(sh_backups), 13)
+        self.assertGreaterEqual(len(sh_backups), 14)
         self.assertEqual(sh_backups, cc_backups)
 
         # Explicitly guard critical firmware backups required for safe re-staging and rollback
@@ -350,6 +354,7 @@ class DualStagingParityTests(unittest.TestCase):
             "system/etc/storage_daemon/disk_config",
             "system/etc/disk_manager/disk_config",
             "system/etc/drm/drm_plugin_lazyloding.cfg",
+            "system/profile/activation_lock.json",
             "vendor/lib64/hw/vendorGnssAdapter.so",
             "sys_prod/etc/xml/compose_package_content.xml",
             "sys_prod/etc/window/resources/display_manager_config.xml",
@@ -434,7 +439,24 @@ class DualStagingParityTests(unittest.TestCase):
             r'write_file_text\s*\(\s*root\s*/\s*"system"\s*/\s*"etc"\s*/\s*"drm"\s*/\s*"drm_plugin_lazyloding\.cfg"\s*,\s*kDrmLazyLoadCfg\s*,\s*0644\s*,',
         )
 
-        # 4. vendor/etc/vulkan/icd.d/vulkan_driver_v210.json
+        # 3b. system/profile/activation_lock.json (0644 in both)
+        sh_act = parse_shell_printf_file(
+            self.stage_sh, r'"\$ROOT/system/profile/activation_lock\.json"'
+        )
+        cc_act = parse_cpp_concatenated_string(self.cc_stage_fn, "kActivationLockProfile")
+        self.assertEqual(sh_act, cc_act)
+        self.assertEqual(sh_act, '{"process":"activation_lock","systemability":[]}\n')
+        self.assertEqual(json.loads(sh_act), {"process": "activation_lock", "systemability": []})
+        self.assertRegex(
+            self.stage_sh,
+            r'chmod\s+0644\s+"\$ROOT/system/profile/activation_lock\.json"',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'write_file_text\s*\(\s*root\s*/\s*"system"\s*/\s*"profile"\s*/\s*"activation_lock\.json"\s*,\s*kActivationLockProfile\s*,\s*0644\s*,',
+        )
+
+        # 4. vendor/etc/vulkan/icd.d/*.json sweep + vulkan_driver_v210.json (0644 in both)
         sh_icd = parse_shell_printf_file(
             self.stage_sh, r'"\$ROOT/vendor/etc/vulkan/icd\.d/vulkan_driver_v210\.json"'
         )
@@ -442,6 +464,30 @@ class DualStagingParityTests(unittest.TestCase):
         self.assertEqual(sh_icd, cc_icd)
         icd_parsed = json.loads(sh_icd)
         self.assertEqual(icd_parsed["ICD"]["library_path"], "/vendor/lib64/passthrough/vulkan.msh.so")
+        self.assertRegex(
+            self.stage_sh,
+            r'backup_orig\s+"vendor/etc/vulkan/icd\.d/\$icd_base"',
+        )
+        self.assertRegex(
+            self.stage_sh,
+            r'if\s+\[\s+"\$icd_base"\s+!=\s+"vulkan_driver_v210\.json"\s+\];\s*then\s+rm\s+-f\s+"\$icd_json"',
+        )
+        self.assertRegex(
+            self.stage_sh,
+            r'chmod\s+0644\s+"\$ROOT/vendor/etc/vulkan/icd\.d/vulkan_driver_v210\.json"',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'backup_orig\s*\(\s*"vendor/etc/vulkan/icd\.d/"\s*\+\s*name\s*\)',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'if\s*\(\s*name\s*!=\s*"vulkan_driver_v210\.json"\s*\)\s*\{\s*::unlink\s*\(\s*\(\s*vk_icd_dir\s*/\s*name\s*\)\.c_str\(\)\s*\)',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'write_file_text\s*\(\s*root\s*/\s*"vendor"\s*/\s*"etc"\s*/\s*"vulkan"\s*/\s*"icd\.d"\s*/\s*"vulkan_driver_v210\.json"\s*,\s*kVkIcdJson\s*,\s*0644\s*,',
+        )
 
         # 5. storage_daemon & disk_manager disk_config targets and appended patterns
         sh_dc_targets = parse_shell_word_list(
@@ -581,6 +627,16 @@ class DualStagingParityTests(unittest.TestCase):
         self.assertGreaterEqual(len(sh_exports), 7)
         self.assertEqual(sh_exports, cc_exports)
 
+        # Both stagers pass rootfs directory so split hdf_devhost.cfg imports resolve relative to root
+        self.assertRegex(
+            self.stage_sh,
+            r'patch_musl\.py\s+amend-init-cfg\s+\\\n(?:\s+--[^\n]+\\\n)*\s+--root\s+"\$ROOT"',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'(?s)amend_init_msh_cfg\s*\(\s*theirs_init_cfg\s*,\s*ours_init_cfg\s*,.*?amended_init_cfg\s*,\s*err\s*,\s*root\s*\)',
+        )
+
         # Extra hardcoded masked .cfg paths (beyond overlay/masked)
         sh_mask_m = re.search(
             r"for\s+f\s+in\s+\$\(grep\s+'\\\.cfg\$'\s+/repo/overlay/masked\)\s+(.*?);\s*do",
@@ -651,20 +707,27 @@ class DualStagingParityTests(unittest.TestCase):
         self.assertEqual(sh_root_bins, {"macmony_inputd", "macmony_sideloadd"})
         self.assertEqual(sh_root_bins, cc_root_bins)
 
-        # Chip HDI libraries
+        # Chip HDI libraries (staging + packaging scripts)
         sh_chip_libs = set(re.findall(r"/stage/chip/out/([A-Za-z0-9_.-]+\.so)", self.stage_sh))
         cc_chip_libs = set(
             re.findall(r'payload_dir\s*/\s*"chip"\s*/\s*"out"\s*/\s*"([^"]+)"', self.cc_stage_fn)
         )
-        self.assertEqual(
-            sh_chip_libs,
-            {
-                "libpin_auth_interface_service_3.0.z.so",
-                "libuser_auth_interface_service_4.1.z.so",
-                "libhuks_ca_hdi.z.so",
-            },
-        )
+        expected_chip_libs = {
+            "libpin_auth_interface_service_3.0.z.so",
+            "libuser_auth_interface_service_4.1.z.so",
+            "libuser_auth_tee.z.so",
+            "libhuks_ca_hdi.z.so",
+        }
+        self.assertEqual(sh_chip_libs, expected_chip_libs)
         self.assertEqual(sh_chip_libs, cc_chip_libs)
+        # Ensure outer stage_rootfs.sh and package_guest_runtime.sh also check/package all 4 chip libs
+        for lib in expected_chip_libs:
+            self.assertIn(f'$STAGE_DIR/chip/out/{lib}', self.stage_outer_sh)
+            self.assertGreaterEqual(
+                self.package_sh.count(f'$STAGE_DIR/chip/out/{lib}'),
+                2,
+                f"package_guest_runtime.sh must both check and copy {lib}",
+            )
 
         # Firmware config amendment targets parity
         sh_amended_fw = set(
@@ -699,7 +762,7 @@ class DualStagingParityTests(unittest.TestCase):
         )
         self.assertEqual(sh_amended_fw, cc_amended_fw)
 
-        # System/recovery library installs parity (libluminance_ext, libteec, libmsh_recovery)
+        # System/recovery library installs parity (libluminance_ext, libteec, libuser_auth_tee, libmsh_recovery)
         for lib_sh, lib_cc in (
             (
                 r'"\$ROOT/system/lib64/libluminance_ext\.z\.so"',
@@ -710,12 +773,24 @@ class DualStagingParityTests(unittest.TestCase):
                 r'root\s*/\s*"system"\s*/\s*"lib64"\s*/\s*"ndk"\s*/\s*"libteec\.so"',
             ),
             (
+                r'"\$ROOT/system/lib64/ndk/libuser_auth_tee\.z\.so"',
+                r'root\s*/\s*"system"\s*/\s*"lib64"\s*/\s*"ndk"\s*/\s*"libuser_auth_tee\.z\.so"',
+            ),
+            (
                 r'"\$MNT/recovery/lib64/libmsh_recovery\.so"',
                 r'mnt_dir\s*/\s*"recovery"\s*/\s*"lib64"\s*/\s*"libmsh_recovery\.so"',
             ),
         ):
             self.assertRegex(self.stage_sh, lib_sh)
             self.assertRegex(self.cc_stage_fn, lib_cc)
+        self.assertRegex(
+            self.stage_sh,
+            r'chmod\s+0644\s+"\$ROOT/system/lib64/ndk/libuser_auth_tee\.z\.so"',
+        )
+        self.assertRegex(
+            self.cc_stage_fn,
+            r'copy_file_with_mode\s*\(\s*payload_dir\s*/\s*"chip"\s*/\s*"out"\s*/\s*"libuser_auth_tee\.z\.so"\s*,\s*root\s*/\s*"system"\s*/\s*"lib64"\s*/\s*"ndk"\s*/\s*"libuser_auth_tee\.z\.so"\s*,\s*0644\s*,',
+        )
 
         # Stale legacy /vendor/lib64/vendorGnssAdapter.so cleanup in BOTH paths
         self.assertRegex(
@@ -789,9 +864,14 @@ class DualStagingParityTests(unittest.TestCase):
         self.assertIn("start macmony_clipd", self.patch_py)
         self.assertIn('"start macmony_clipd"', self.cc_amend_init_fn)
 
-        # 4. Both Python and C++ omit hdf_devhost services absent from non-empty firmware hdf_devhost.cfg
+        # 4. Both Python and C++ omit hdf_devhost services absent from non-empty firmware hdf_devhost.cfg,
+        #    resolve split "import" entries, and trim hdf_devhost path arrays to 5 tokens.
         self.assertIn("if fw_by_name:", self.patch_py)
         self.assertIn("if (!fw_by_name.empty())", self.cc_amend_init_fn)
+        self.assertIn('fw_doc.get("import")', self.patch_py)
+        self.assertIn('fw_doc.find("import")', self.cc_amend_init_fn)
+        self.assertIn('[:5]', self.patch_py)
+        self.assertIn('arr.begin() + 5', self.cc_amend_init_fn)
 
         # 5. HGM policy scene list parity
         py_hgm_ast = extract_py_function_ast(self.patch_py, "amend_hgm_policy")

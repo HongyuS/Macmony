@@ -94,6 +94,7 @@ for req in \
     "$STAGE_DIR/chip/out/libhuks_ca_hdi.z.so" \
     "$STAGE_DIR/chip/out/libpin_auth_interface_service_3.0.z.so" \
     "$STAGE_DIR/chip/out/libuser_auth_interface_service_4.1.z.so" \
+    "$STAGE_DIR/chip/out/libuser_auth_tee.z.so" \
     "$STAGE_DIR/mesa/out/libvulkan_lvp.so" \
     "$STAGE_DIR/mesa/out/gles/libEGL_impl.so"; do
     [ -f "$req" ] || { echo "error: missing stage1 artifact: $req" >&2; exit 1; }

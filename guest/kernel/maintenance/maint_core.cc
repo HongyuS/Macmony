@@ -2774,7 +2774,8 @@ bool amend_init_msh_cfg(const std::optional<std::string>& theirs_text,
                         std::string_view ours_text,
                         const std::vector<std::pair<std::string, std::string>>& extra_pre_init_exports,
                         std::string& out,
-                        std::string& err) {
+                        std::string& err,
+                        const std::optional<fs::path>& rootfs_dir) {
     JsonValue doc;
     if (!parse_json(ours_text, doc, err) || !doc.is_object()) {
         err = "failed to parse init.msh.cfg: " + err;
@@ -2791,61 +2792,116 @@ bool amend_init_msh_cfg(const std::optional<std::string>& theirs_text,
         return false;
     };
 
-    if (theirs_text.has_value() && !theirs_text->empty()) {
+    auto is_devhost_path = [](const JsonValue& path) {
+        if (!path.is_array() || path.as_array().empty()) return false;
+        const auto& p0 = path.as_array()[0];
+        static constexpr std::string_view kSuffix = "/hdf_devhost";
+        return p0.is_string() &&
+               p0.as_string().size() >= kSuffix.size() &&
+               p0.as_string().compare(p0.as_string().size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+    };
+
+    if (theirs_text.has_value() && !trim_ascii(*theirs_text).empty()) {
         JsonValue fw_doc;
-        if (!parse_json(*theirs_text, fw_doc, err) || !fw_doc.is_object()) {
-            err = "failed to parse firmware hdf_devhost.cfg: " + err;
-            return false;
-        }
-        std::map<std::string, JsonValue> fw_by_name;
-        if (const auto* fw_svcs = fw_doc.find("services"); fw_svcs && fw_svcs->is_array()) {
-            for (const auto& s : fw_svcs->as_array()) {
-                if (s.is_object()) {
-                    if (const auto* n = s.find("name"); n && n->is_string()) {
-                        fw_by_name[n->as_string()] = s;
+        std::string fw_err;
+        if (parse_json(*theirs_text, fw_doc, fw_err) && fw_doc.is_object()) {
+            std::map<std::string, JsonValue> fw_by_name;
+            auto collect_services = [&](const JsonValue& obj) {
+                if (const auto* fw_svcs = obj.find("services"); fw_svcs && fw_svcs->is_array()) {
+                    for (const auto& s : fw_svcs->as_array()) {
+                        if (s.is_object()) {
+                            if (const auto* n = s.find("name"); n && n->is_string()) {
+                                fw_by_name[n->as_string()] = s;
+                            }
+                        }
+                    }
+                }
+            };
+            collect_services(fw_doc);
+
+            if (rootfs_dir.has_value()) {
+                if (const auto* imports = fw_doc.find("import"); imports && imports->is_array()) {
+                    std::error_code ec;
+                    fs::path root_real = fs::canonical(*rootfs_dir, ec);
+                    if (ec) {
+                        ec.clear();
+                        root_real = fs::weakly_canonical(*rootfs_dir, ec);
+                    }
+                    if (!ec) {
+                        for (const auto& imp_val : imports->as_array()) {
+                            if (!imp_val.is_string()) continue;
+                            const std::string& imp = imp_val.as_string();
+                            if (imp.empty() || imp.find("..") != std::string::npos) continue;
+                            size_t pos = 0;
+                            while (pos < imp.size() && imp[pos] == '/') ++pos;
+                            if (pos >= imp.size()) continue;
+                            fs::path cand = *rootfs_dir / imp.substr(pos);
+                            std::error_code cec;
+                            if (!fs::is_regular_file(cand, cec)) continue;
+                            fs::path cand_real = fs::canonical(cand, cec);
+                            if (cec) continue;
+                            fs::path rel_check = cand_real.lexically_relative(root_real);
+                            if (rel_check.empty() || !rel_check.is_relative() ||
+                                rel_check == "." || *rel_check.begin() == "..") {
+                                continue;
+                            }
+                            std::string imp_text, imp_err;
+                            JsonValue imp_doc;
+                            if (read_all_text(cand_real, imp_text, imp_err) &&
+                                parse_json(imp_text, imp_doc, imp_err) &&
+                                imp_doc.is_object()) {
+                                collect_services(imp_doc);
+                            }
+                        }
                     }
                 }
             }
-        }
-        if (!fw_by_name.empty()) {
-            JsonValue::Array updated;
-            if (const auto* ours_svcs = doc.find("services"); ours_svcs && ours_svcs->is_array()) {
-                for (auto s : ours_svcs->as_array()) {
-                    bool omit = false;
-                    if (s.is_object()) {
-                        const auto* name = s.find("name");
-                        const auto* path = s.find("path");
-                        if (path && path->is_array() && !path->as_array().empty()) {
-                            const auto& p0 = path->as_array()[0];
-                            static constexpr std::string_view kSuffix = "/hdf_devhost";
-                            bool is_devhost =
-                                p0.is_string() &&
-                                p0.as_string().size() >= kSuffix.size() &&
-                                p0.as_string().compare(p0.as_string().size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
-                            if (is_devhost) {
+
+            if (!fw_by_name.empty()) {
+                JsonValue::Array updated;
+                if (const auto* ours_svcs = doc.find("services"); ours_svcs && ours_svcs->is_array()) {
+                    for (auto s : ours_svcs->as_array()) {
+                        bool omit = false;
+                        if (s.is_object()) {
+                            const auto* name = s.find("name");
+                            const auto* path = s.find("path");
+                            if (path && is_devhost_path(*path)) {
                                 auto it = (name && name->is_string()) ? fw_by_name.find(name->as_string()) : fw_by_name.end();
                                 if (it == fw_by_name.end()) {
                                     // Omit hdf_devhost services absent from this firmware so stale
                                     // host IDs never collide with another firmware host.
                                     omit = true;
                                 } else if (const auto* fw_path = it->second.find("path"); fw_path && fw_path->is_array()) {
-                                    s.set("path", *fw_path);
+                                    const auto& arr = fw_path->as_array();
+                                    if (arr.size() > 5) {
+                                        JsonValue::Array trimmed(arr.begin(), arr.begin() + 5);
+                                        s.set("path", JsonValue(std::move(trimmed)));
+                                    } else {
+                                        s.set("path", *fw_path);
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (!omit) {
-                        updated.push_back(std::move(s));
+                        if (!omit) {
+                            updated.push_back(std::move(s));
+                        }
                     }
                 }
-            }
-            for (const char* extra_host : {"usb_host", "codec_host"}) {
-                auto it = fw_by_name.find(extra_host);
-                if (it != fw_by_name.end() && !has_service(updated, extra_host)) {
-                    updated.push_back(it->second);
+                for (const char* extra_host : {"usb_host", "codec_host"}) {
+                    auto it = fw_by_name.find(extra_host);
+                    if (it != fw_by_name.end() && !has_service(updated, extra_host)) {
+                        JsonValue extra = it->second;
+                        if (const auto* ep = extra.find("path");
+                            ep && is_devhost_path(*ep) && ep->as_array().size() > 5) {
+                            const auto& arr = ep->as_array();
+                            JsonValue::Array trimmed(arr.begin(), arr.begin() + 5);
+                            extra.set("path", JsonValue(std::move(trimmed)));
+                        }
+                        updated.push_back(std::move(extra));
+                    }
                 }
+                doc.set("services", JsonValue(std::move(updated)));
             }
-            doc.set("services", JsonValue(std::move(updated)));
         }
     }
 
@@ -3211,6 +3267,7 @@ bool stage_rootfs(const fs::path& mnt_dir,
              "system/etc/storage_daemon/disk_config",
              "system/etc/disk_manager/disk_config",
              "system/etc/drm/drm_plugin_lazyloding.cfg",
+             "system/profile/activation_lock.json",
              "vendor/lib64/hw/vendorGnssAdapter.so",
          }) {
         if (!backup_orig(rel)) return false;
@@ -3267,6 +3324,15 @@ bool stage_rootfs(const fs::path& mnt_dir,
         "{\"plugin_services\":{\"lazy_load_service\":[]}}\n";
     if (!write_file_text(root / "system" / "etc" / "drm" / "drm_plugin_lazyloding.cfg",
                          kDrmLazyLoadCfg, 0644, err)) {
+        return false;
+    }
+
+    // Disable activation_lock SA (65920): from HarmonyOS 7.0.0.130 on, package install
+    // queries it and blocks waiting for Huawei cloud servers that never respond here.
+    static constexpr std::string_view kActivationLockProfile =
+        "{\"process\":\"activation_lock\",\"systemability\":[]}\n";
+    if (!write_file_text(root / "system" / "profile" / "activation_lock.json",
+                         kActivationLockProfile, 0644, err)) {
         return false;
     }
 
@@ -3451,7 +3517,8 @@ bool stage_rootfs(const fs::path& mnt_dir,
                 {"MACMONY_FRAME_PROFILE", "0"},
             },
             amended_init_cfg,
-            err)) {
+            err,
+            root)) {
         return false;
     }
     if (!write_file_text(root / "vendor" / "etc" / "init.msh.cfg", amended_init_cfg, 0644, err)) return false;
@@ -3652,6 +3719,10 @@ bool stage_rootfs(const fs::path& mnt_dir,
                              root / "system" / "lib64" / "ndk" / "libteec.so", 0644, err)) {
         return false;
     }
+    if (!copy_file_with_mode(payload_dir / "chip" / "out" / "libuser_auth_tee.z.so",
+                             root / "system" / "lib64" / "ndk" / "libuser_auth_tee.z.so", 0644, err)) {
+        return false;
+    }
     if (!copy_file_with_mode(payload_dir / "drivers" / "bin" / "libmsh_recovery.so",
                              mnt_dir / "recovery" / "lib64" / "libmsh_recovery.so", 0644, err)) {
         return false;
@@ -3697,6 +3768,27 @@ bool stage_rootfs(const fs::path& mnt_dir,
                                     "../passthrough/" + base, err)) {
                     return false;
                 }
+            }
+        }
+    }
+
+    // Back up firmware Vulkan ICD manifests and remove non-v210 entries (e.g. vulkan_driver_v350.json)
+    // so the Vulkan loader only enumerates Macmony's vulkan.msh.so ICD.
+    fs::path vk_icd_dir = root / "vendor" / "etc" / "vulkan" / "icd.d";
+    if (fs::is_directory(vk_icd_dir, ec)) {
+        std::vector<std::string> icd_names;
+        for (const auto& entry : fs::directory_iterator(vk_icd_dir, ec)) {
+            std::error_code eec;
+            if (entry.is_directory(eec)) continue;
+            std::string name = entry.path().filename().string();
+            if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
+                icd_names.push_back(std::move(name));
+            }
+        }
+        for (const auto& name : icd_names) {
+            if (!backup_orig("vendor/etc/vulkan/icd.d/" + name)) return false;
+            if (name != "vulkan_driver_v210.json") {
+                ::unlink((vk_icd_dir / name).c_str());
             }
         }
     }

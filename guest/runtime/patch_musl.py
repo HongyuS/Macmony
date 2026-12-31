@@ -200,46 +200,99 @@ def amend_resource_schedule(text: str) -> str:
     return json.dumps(doc, indent=1) + "\n"
 
 
+def _collect_fw_devhosts(theirs_text: str | None, rootfs_dir: Path | None) -> dict[str, dict]:
+    if not theirs_text or not theirs_text.strip():
+        return {}
+    try:
+        fw_doc = json.loads(theirs_text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(fw_doc, dict):
+        return {}
+
+    fw_by_name: dict[str, dict] = {}
+
+    def collect_services(doc_obj: dict) -> None:
+        services = doc_obj.get("services")
+        if not isinstance(services, list):
+            return
+        for s in services:
+            if isinstance(s, dict) and isinstance(s.get("name"), str):
+                fw_by_name[s["name"]] = s
+
+    collect_services(fw_doc)
+
+    imports = fw_doc.get("import")
+    if rootfs_dir is not None and isinstance(imports, list):
+        root_real = rootfs_dir.resolve()
+        for imp in imports:
+            if not isinstance(imp, str) or not imp or ".." in imp:
+                continue
+            rel = imp.lstrip("/")
+            if not rel:
+                continue
+            cand = rootfs_dir / rel
+            if not cand.is_file():
+                continue
+            try:
+                cand_real = cand.resolve()
+                cand_real.relative_to(root_real)
+            except (OSError, ValueError):
+                continue
+            try:
+                imp_doc = json.loads(cand_real.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(imp_doc, dict):
+                collect_services(imp_doc)
+
+    return fw_by_name
+
+
 def amend_init_msh_cfg(
     theirs_text: str | None,
     ours_text: str,
     extra_pre_init_exports: Iterable[tuple[str, str]] = (),
+    rootfs_dir: Path | None = None,
 ) -> str:
     doc = json.loads(ours_text)
-    if theirs_text:
-        fw_doc = json.loads(theirs_text)
-        fw_by_name = {
-            s["name"]: s
-            for s in fw_doc.get("services", [])
-            if isinstance(s, dict) and isinstance(s.get("name"), str)
-        }
-        if fw_by_name:
-            updated = []
-            for s in doc.get("services", []):
-                path = s.get("path") if isinstance(s, dict) else None
-                is_devhost = (
-                    isinstance(path, list)
-                    and len(path) > 0
-                    and isinstance(path[0], str)
-                    and path[0].endswith("/hdf_devhost")
-                )
-                if is_devhost:
-                    name = s.get("name")
-                    fw = fw_by_name.get(name) if isinstance(name, str) else None
-                    if not fw:
-                        # Omit hdf_devhost services absent from this firmware so stale
-                        # host IDs never collide with another firmware host.
-                        continue
-                    s = dict(s)
-                    if isinstance(fw.get("path"), list):
-                        s["path"] = fw["path"]
-                updated.append(s)
-            for extra_host in ("usb_host", "codec_host"):
-                if extra_host in fw_by_name and not any(
-                    isinstance(s, dict) and s.get("name") == extra_host for s in updated
+    fw_by_name = _collect_fw_devhosts(theirs_text, rootfs_dir)
+    if fw_by_name:
+        updated = []
+        for s in doc.get("services", []):
+            path = s.get("path") if isinstance(s, dict) else None
+            is_devhost = (
+                isinstance(path, list)
+                and len(path) > 0
+                and isinstance(path[0], str)
+                and path[0].endswith("/hdf_devhost")
+            )
+            if is_devhost:
+                name = s.get("name")
+                fw = fw_by_name.get(name) if isinstance(name, str) else None
+                if not fw:
+                    # Omit hdf_devhost services absent from this firmware so stale
+                    # host IDs never collide with another firmware host.
+                    continue
+                s = dict(s)
+                if isinstance(fw.get("path"), list):
+                    s["path"] = fw["path"][:5]
+            updated.append(s)
+        for extra_host in ("usb_host", "codec_host"):
+            if extra_host in fw_by_name and not any(
+                isinstance(s, dict) and s.get("name") == extra_host for s in updated
+            ):
+                extra = dict(fw_by_name[extra_host])
+                ep = extra.get("path")
+                if (
+                    isinstance(ep, list)
+                    and len(ep) > 5
+                    and isinstance(ep[0], str)
+                    and ep[0].endswith("/hdf_devhost")
                 ):
-                    updated.append(fw_by_name[extra_host])
-            doc["services"] = updated
+                    extra["path"] = ep[:5]
+                updated.append(extra)
+        doc["services"] = updated
     if not any(isinstance(s, dict) and s.get("name") == "codec_host" for s in doc.get("services", [])):
         doc.setdefault("services", []).append(
             {
@@ -410,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("amend-init-cfg")
     p_init.add_argument("--theirs", type=Path)
     p_init.add_argument("--ours", required=True, type=Path)
+    p_init.add_argument("--root", type=Path, help="Guest rootfs directory for resolving hdf_devhost.cfg imports")
     p_init.add_argument("--output", required=True, type=Path)
     p_init.add_argument("--export", action="append", default=[], help="KEY=VALUE pre-init export")
 
@@ -438,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in args.export:
             k, v = item.split("=", 1)
             exports.append((k, v))
-        out = amend_init_msh_cfg(theirs, args.ours.read_text(encoding="utf-8"), exports)
+        out = amend_init_msh_cfg(theirs, args.ours.read_text(encoding="utf-8"), exports, args.root)
         args.output.write_text(out, encoding="utf-8")
         return 0
     return 2

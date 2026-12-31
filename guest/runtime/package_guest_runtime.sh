@@ -129,6 +129,7 @@ for req in \
     "$STAGE_DIR/chip/out/libhuks_ca_hdi.z.so" \
     "$STAGE_DIR/chip/out/libpin_auth_interface_service_3.0.z.so" \
     "$STAGE_DIR/chip/out/libuser_auth_interface_service_4.1.z.so" \
+    "$STAGE_DIR/chip/out/libuser_auth_tee.z.so" \
     "$STAGE_DIR/mesa/out/libvulkan_virtio.so" \
     "$STAGE_DIR/mesa/out/gles/libEGL_impl.so" \
     "$REPO_ROOT/guest/runtime/macmony-boot.sh" \
@@ -191,6 +192,7 @@ fi
 cp -f "$STAGE_DIR/chip/out/libhuks_ca_hdi.z.so" \
       "$STAGE_DIR/chip/out/libpin_auth_interface_service_3.0.z.so" \
       "$STAGE_DIR/chip/out/libuser_auth_interface_service_4.1.z.so" \
+      "$STAGE_DIR/chip/out/libuser_auth_tee.z.so" \
       "$PAY/chip/out/"
 
 # Mesa Venus + Zink/EGL + deps (omit ~70 MB libvulkan_lvp.so unless --include-lvp)

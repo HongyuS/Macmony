@@ -62,6 +62,7 @@ backup_orig "sys_prod/etc/graphic/hgm_policy_config.xml"
 backup_orig "system/etc/storage_daemon/disk_config"
 backup_orig "system/etc/disk_manager/disk_config"
 backup_orig "system/etc/drm/drm_plugin_lazyloding.cfg"
+backup_orig "system/profile/activation_lock.json"
 backup_orig "vendor/lib64/hw/vendorGnssAdapter.so"
 
 # 2. Move hardware vendor/etc/init aside for PC firmware
@@ -176,6 +177,13 @@ printf '{"plugin_services":{"lazy_load_service":[]}}\n' \
     > "$ROOT/system/etc/drm/drm_plugin_lazyloding.cfg"
 chmod 0644 "$ROOT/system/etc/drm/drm_plugin_lazyloding.cfg"
 
+# Disable activation_lock SA (65920): from HarmonyOS 7.0.0.130 on, package install
+# queries it and blocks waiting for Huawei cloud servers that never respond here.
+mkdir -p "$ROOT/system/profile"
+printf '{"process":"activation_lock","systemability":[]}\n' \
+    > "$ROOT/system/profile/activation_lock.json"
+chmod 0644 "$ROOT/system/profile/activation_lock.json"
+
 if [ -f "$ROOT/sys_prod/etc/xml/compose_package_content.xml" ]; then
     backup_orig "sys_prod/etc/xml/compose_package_content.xml"
     sed 's/>yes</>no</g' "$ORIG/sys_prod/etc/xml/compose_package_content.xml" \
@@ -269,6 +277,7 @@ cp -f /repo/overlay/vendor_etc/fstab.msh "$ROOT/vendor/etc/fstab.msh"
 python3 /repo/guest/runtime/patch_musl.py amend-init-cfg \
     --theirs "$ORIG/chip_prod/etc/init/hdf_devhost.cfg" \
     --ours /repo/overlay/vendor_etc/init.msh.cfg \
+    --root "$ROOT" \
     --output "$ROOT/vendor/etc/init.msh.cfg" \
     --export "MACMONY_VK_ICD=$VK_ICD" \
     --export "MACMONY_DISP_TRANSPORT=vsock" \
@@ -381,6 +390,8 @@ if [ -f /stage/drivers/system/lib64/libluminance_ext.z.so ]; then
     chmod 0644 "$ROOT/system/lib64/libluminance_ext.z.so"
 fi
 cp -f /stage/drivers/bin/libteec.so "$ROOT/system/lib64/ndk/libteec.so"
+cp -f /stage/chip/out/libuser_auth_tee.z.so "$ROOT/system/lib64/ndk/libuser_auth_tee.z.so"
+chmod 0644 "$ROOT/system/lib64/ndk/libuser_auth_tee.z.so"
 cp -f /stage/drivers/bin/libmsh_recovery.so "$MNT/recovery/lib64/libmsh_recovery.so"
 
 cp -f /stage/chip/out/libpin_auth_interface_service_3.0.z.so \
@@ -399,8 +410,23 @@ for f in /stage/mesa/out/gles/*_impl.so /stage/mesa/out/gles/libgallium*.so; do
     ln -sfn "../passthrough/$base" "$ROOT/vendor/lib64/chipsetsdk/$base"
 done
 
+# Back up firmware Vulkan ICD manifests and remove non-v210 entries (e.g. vulkan_driver_v350.json)
+# so the Vulkan loader only enumerates Macmony's vulkan.msh.so ICD.
+if [ -d "$ROOT/vendor/etc/vulkan/icd.d" ]; then
+    for icd_json in "$ROOT/vendor/etc/vulkan/icd.d"/*.json; do
+        [ -e "$icd_json" ] || [ -L "$icd_json" ] || continue
+        [ -d "$icd_json" ] && continue
+        icd_base="$(basename "$icd_json")"
+        backup_orig "vendor/etc/vulkan/icd.d/$icd_base"
+        if [ "$icd_base" != "vulkan_driver_v210.json" ]; then
+            rm -f "$icd_json"
+        fi
+    done
+fi
+
 printf '{"file_format_version":"1.0","ICD":{"library_path":"/vendor/lib64/passthrough/vulkan.msh.so","api_version":"1.3.231"}}\n' \
     > "$ROOT/vendor/etc/vulkan/icd.d/vulkan_driver_v210.json"
+chmod 0644 "$ROOT/vendor/etc/vulkan/icd.d/vulkan_driver_v210.json"
 
 if [ -f /stage/tests/vsock_smoke_client ]; then
     cp -f /stage/tests/vsock_smoke_client "$MNT/vsock_smoke_client"

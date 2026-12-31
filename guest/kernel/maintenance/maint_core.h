@@ -233,7 +233,8 @@ bool amend_init_msh_cfg(const std::optional<std::string>& theirs_text,
                         std::string_view ours_text,
                         const std::vector<std::pair<std::string, std::string>>& extra_pre_init_exports,
                         std::string& out,
-                        std::string& err);
+                        std::string& err,
+                        const std::optional<std::filesystem::path>& rootfs_dir = std::nullopt);
 std::string amend_compose_package_content(std::string_view text);
 std::string amend_display_manager_config(std::string_view text);
 std::string amend_disk_config(std::string_view orig_text);
