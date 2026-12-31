@@ -46,6 +46,12 @@ struct ResizeSpec: Sendable {
     let delaySec: Double
 }
 
+enum FrameDumpMode: String, Sendable {
+    case full
+    case thumb
+    case traceOnly = "trace-only"
+}
+
 struct CLIConfig {
     var kernelPath: String?
     var initrdPath: String?
@@ -74,6 +80,9 @@ struct CLIConfig {
     var dumpFramesDir: String?
     var dumpFramesStartSec: Double = 0.0
     var dumpFramesMax: Int = 120
+    var dumpFramesMode: FrameDumpMode = .full
+    var dumpFramesMaxWidth: Int = 320
+    var dumpFramesMaxHeight: Int = 200
     var inputActions: [HeadlessInputAction] = []
     var resizeSpec: ResizeSpec?
     var clipboardTest: Bool = false
@@ -139,6 +148,11 @@ func printUsage() {
       --dpi <dpi>                   Virtual display DPI (default: 160)
       --headless                    Run without opening a window
       --capture-frame <png>         Save settled non-blank guest frame as PNG in headless mode
+      --dump-frames-dir <dir>       Record consecutive guest frames and frames_trace.jsonl into <dir>
+      --dump-frames-start <sec>     Delay in seconds after boot before dumping frames (default: 0)
+      --dump-frames-max <n>         Maximum consecutive frames to record (default: 120)
+      --dump-frames-mode <mode>     Frame PNG mode: full, thumb (compact 320x200), or trace-only (default: full)
+      --dump-frames-max-dim <WxH>   Maximum thumbnail dimensions for thumb mode (default: 320x200)
       --input-action <spec>         Inject headless input after initial settle (repeatable):
                                       click:<x>,<y>[@<delay_s>] | move:<x>,<y>[@<delay_s>]
                                       mouseclick:<x>,<y>[@<delay_s>] | rightclick:<x>,<y>[@<delay_s>]
@@ -496,6 +510,25 @@ func parseArgs() -> CLIConfig {
         case "--dump-frames-max":
             guard let v = Int(nextValue(arg)), v > 0 else { fputs("Invalid --dump-frames-max\n", stderr); exit(2) }
             cfg.dumpFramesMax = v
+        case "--dump-frames-mode":
+            let raw = nextValue(arg)
+            guard let mode = FrameDumpMode(rawValue: raw) else {
+                fputs("Invalid --dump-frames-mode '\(raw)': expected full, thumb, or trace-only\n", stderr)
+                exit(2)
+            }
+            cfg.dumpFramesMode = mode
+        case "--dump-frames-max-dim":
+            let raw = nextValue(arg)
+            let parts = raw.lowercased().split(separator: "x").map(String.init)
+            guard parts.count == 2,
+                  let w = Int(parts[0]), let h = Int(parts[1]),
+                  w >= 16, h >= 16
+            else {
+                fputs("Invalid --dump-frames-max-dim '\(raw)': expected WxH (min 16x16)\n", stderr)
+                exit(2)
+            }
+            cfg.dumpFramesMaxWidth = w
+            cfg.dumpFramesMaxHeight = h
         case "--input-action": cfg.inputActions.append(parseInputAction(nextValue(arg)))
         case "--input-script": cfg.inputActions.append(contentsOf: loadInputScript(nextValue(arg)))
         case "--resize": cfg.resizeSpec = parseResizeSpec(nextValue(arg))
@@ -1622,6 +1655,9 @@ private final class FrameSequenceDumper: @unchecked Sendable {
     private let dirURL: URL
     private let startSec: Double
     private let maxFrames: Int
+    private let dumpMode: FrameDumpMode
+    private let maxThumbWidth: Int
+    private let maxThumbHeight: Int
     private let bootTime = Date()
     private let lock = NSLock()
     private var capturedCount = 0
@@ -1631,10 +1667,20 @@ private final class FrameSequenceDumper: @unchecked Sendable {
     private var latestCursorPixels: DisplayCursorUpdate?
     private var cursorDumpCount: Int = 0
 
-    init(directoryPath: String, startSec: Double, maxFrames: Int) throws {
+    init(
+        directoryPath: String,
+        startSec: Double,
+        maxFrames: Int,
+        mode: FrameDumpMode = .full,
+        maxThumbWidth: Int = 320,
+        maxThumbHeight: Int = 200
+    ) throws {
         self.dirURL = URL(fileURLWithPath: directoryPath)
         self.startSec = startSec
         self.maxFrames = maxFrames
+        self.dumpMode = mode
+        self.maxThumbWidth = maxThumbWidth
+        self.maxThumbHeight = maxThumbHeight
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
     }
 
@@ -1732,20 +1778,28 @@ private final class FrameSequenceDumper: @unchecked Sendable {
                     y += 4
                 }
             }
-            let pngName = String(format: "frame_%04d_seq%llu_res%u.png", index, seq, resID)
-            let pngURL = self.dirURL.appendingPathComponent(pngName)
-            let outFrame: DisplayFrame
-            if let cs = curSnap.state, cs.isVisible {
-                outFrame = frame.compositing(cursor: cs, cachedPixels: curSnap.pixels)
-            } else {
-                outFrame = frame
+            var writtenPNGName: String? = nil
+            if self.dumpMode != .traceOnly {
+                let pngName = String(format: "frame_%04d_seq%llu_res%u.png", index, seq, resID)
+                let pngURL = self.dirURL.appendingPathComponent(pngName)
+                let composited: DisplayFrame
+                if let cs = curSnap.state, cs.isVisible {
+                    composited = frame.compositing(cursor: cs, cachedPixels: curSnap.pixels)
+                } else {
+                    composited = frame
+                }
+                let outFrame = (self.dumpMode == .thumb)
+                    ? composited.downscaled(maxWidth: self.maxThumbWidth, maxHeight: self.maxThumbHeight)
+                    : composited
+                try? outFrame.writePNG(to: pngURL)
+                writtenPNGName = pngName
             }
-            try? outFrame.writePNG(to: pngURL)
             var rec: [String: Any] = [
                 "index": index,
                 "seq": seq,
                 "elapsedMs": elapsedMs,
                 "mode": mode,
+                "dumpMode": self.dumpMode.rawValue,
                 "resId": resID,
                 "format": frame.format.rawValue,
                 "colorSpace": frame.colorSpace.rawValue,
@@ -1755,8 +1809,10 @@ private final class FrameSequenceDumper: @unchecked Sendable {
                 "nonBlackPixels": stats.nonBlackPixels,
                 "uniqueColors": stats.uniqueColors,
                 "hash64": String(format: "%016llx", h),
-                "png": pngName,
             ]
+            if let writtenPNGName {
+                rec["png"] = writtenPNGName
+            }
             if let edr = edrMetrics {
                 rec["maxLinearLuminance"] = (edr.maxLinearLuminance * 1000.0).rounded() / 1000.0
                 rec["p99LinearLuminance"] = (edr.p99LinearLuminance * 1000.0).rounded() / 1000.0
@@ -1924,7 +1980,14 @@ func runHeadless(
         }()
         defer { sysMonitorHub?.stop() }
         let frameDumper: FrameSequenceDumper? = try cfg.dumpFramesDir.map {
-            try FrameSequenceDumper(directoryPath: $0, startSec: cfg.dumpFramesStartSec, maxFrames: cfg.dumpFramesMax)
+            try FrameSequenceDumper(
+                directoryPath: $0,
+                startSec: cfg.dumpFramesStartSec,
+                maxFrames: cfg.dumpFramesMax,
+                mode: cfg.dumpFramesMode,
+                maxThumbWidth: cfg.dumpFramesMaxWidth,
+                maxThumbHeight: cfg.dumpFramesMaxHeight
+            )
         }
         vm.onCursorUpdate = { update in
             state.recordCursorUpdate(update)
@@ -2439,7 +2502,14 @@ func runWindowed(cfg: CLIConfig, vmOptions: MacmonyVMOptions, geometry: DisplayG
         }
 
         let frameDumper: FrameSequenceDumper? = try cfg.dumpFramesDir.map {
-            try FrameSequenceDumper(directoryPath: $0, startSec: cfg.dumpFramesStartSec, maxFrames: cfg.dumpFramesMax)
+            try FrameSequenceDumper(
+                directoryPath: $0,
+                startSec: cfg.dumpFramesStartSec,
+                maxFrames: cfg.dumpFramesMax,
+                mode: cfg.dumpFramesMode,
+                maxThumbWidth: cfg.dumpFramesMaxWidth,
+                maxThumbHeight: cfg.dumpFramesMaxHeight
+            )
         }
         vm.onDisplayHandshake = { geo in
             presenter.setBootGeometry(geo)

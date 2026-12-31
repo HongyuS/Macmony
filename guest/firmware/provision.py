@@ -1122,6 +1122,36 @@ def _clone_or_copy(src: Path, dst: Path) -> str:
     return "copy"
 
 
+def _run_best_effort_trim(mnt: Path) -> bool:
+    """Issue FITRIM on a mounted ext4 filesystem so freed staging blocks become sparse holes."""
+    fstrim = shutil.which("fstrim") or "/sbin/fstrim"
+    if not Path(fstrim).exists():
+        return False
+    res = subprocess.run([fstrim, "-v", str(mnt)], capture_output=True, text=True)
+    if res.returncode == 0:
+        msg = (res.stdout or "").strip()
+        if msg:
+            print(f"[ext4] {msg}")
+        return True
+    err = (res.stderr or res.stdout or "").strip()
+    print(f"[ext4] Note: fstrim skipped ({err or f'rc={res.returncode}'})")
+    return False
+
+
+def _punch_zero_holes(image_path: Path) -> bool:
+    """Punch sparse holes for zero-filled runs in an offline disk image via fallocate --dig-holes."""
+    fallocate = shutil.which("fallocate") or "/usr/bin/fallocate"
+    if not Path(fallocate).exists() or not image_path.is_file():
+        return False
+    res = subprocess.run([fallocate, "-d", str(image_path)], capture_output=True, text=True)
+    if res.returncode == 0:
+        print(f"[ext4] Sparsified zero blocks with fallocate -d: {image_path.name}")
+        return True
+    err = (res.stderr or res.stdout or "").strip()
+    print(f"[ext4] Note: fallocate -d skipped ({err or f'rc={res.returncode}'})")
+    return False
+
+
 def _build_ext4_inside_linux(
     zip_path: Path,
     base_ext4: Path,
@@ -1191,12 +1221,15 @@ def _build_ext4_inside_linux(
             )
 
         subprocess.run(["sync"], check=True)
+        _run_best_effort_trim(mnt)
+        subprocess.run(["sync"], check=True)
         subprocess.run(["umount", str(mnt)], check=True)
         mounted = False
         subprocess.run(["blockdev", "--flushbufs", loop_dev], check=True)
         subprocess.run(["losetup", "-d", loop_dev], check=True)
         loop_dev = None
         subprocess.run(["sync"], check=True)
+        _punch_zero_holes(tmp_ext4)
 
         if run_fsck:
             print(f"[ext4] Running e2fsck -fn on {tmp_ext4.name}...")

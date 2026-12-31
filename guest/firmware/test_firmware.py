@@ -251,6 +251,34 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(hardlinks, 1)
             self.assertEqual(unique_bytes, 10)
 
+    def test_sparse_reclaim_helpers_tolerate_unsupported_or_missing_tools(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mnt = Path(tmp) / "mnt"
+            mnt.mkdir()
+            img = Path(tmp) / "disk.ext4"
+            img.write_bytes(b"\x00" * 4096)
+
+            ok_proc = mock.Mock(returncode=0, stdout="/mnt: 4096 bytes trimmed\n", stderr="")
+            err_proc = mock.Mock(returncode=1, stdout="", stderr="discard operation is not supported")
+
+            with mock.patch("shutil.which", return_value=sys.executable), mock.patch(
+                "subprocess.run", return_value=ok_proc
+            ):
+                self.assertTrue(provision._run_best_effort_trim(mnt))
+                self.assertTrue(provision._punch_zero_holes(img))
+
+            with mock.patch("shutil.which", return_value=sys.executable), mock.patch(
+                "subprocess.run", return_value=err_proc
+            ):
+                self.assertFalse(provision._run_best_effort_trim(mnt))
+                self.assertFalse(provision._punch_zero_holes(img))
+
+            with mock.patch("shutil.which", return_value="/nonexistent/tool"):
+                self.assertFalse(provision._run_best_effort_trim(mnt))
+                self.assertFalse(provision._punch_zero_holes(img))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -290,6 +290,66 @@ public struct DisplayFrame: Sendable, Equatable {
         }
     }
 
+    /// Returns an aspect-preserving downscaled RGBA8888 copy fitting within `maxWidth x maxHeight`,
+    /// or `self` unchanged if the frame already fits within those bounds.
+    public func downscaled(maxWidth: Int, maxHeight: Int) -> DisplayFrame {
+        guard width > 0, height > 0, maxWidth > 0, maxHeight > 0 else { return self }
+        if width <= maxWidth && height <= maxHeight {
+            return self
+        }
+        let scale = min(Double(maxWidth) / Double(width), Double(maxHeight) / Double(height))
+        let outW = max(1, Int((Double(width) * scale).rounded()))
+        let outH = max(1, Int((Double(height) * scale).rounded()))
+        let srcRGBA = toTightRGBA8888()
+        let srcRowBytes = width * 4
+        let dstRowBytes = outW * 4
+        var dstRGBA = Data(count: dstRowBytes * outH)
+
+        srcRGBA.withUnsafeBytes { srcRaw in
+            dstRGBA.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                else { return }
+
+                let stepX = Double(width) / Double(outW)
+                let stepY = Double(height) / Double(outH)
+                for dy in 0..<outH {
+                    let y0 = min(height - 1, Int((Double(dy) + 0.25) * stepY))
+                    let y1 = min(height - 1, Int((Double(dy) + 0.75) * stepY))
+                    let row0 = y0 * srcRowBytes
+                    let row1 = y1 * srcRowBytes
+                    let dRow = dy * dstRowBytes
+                    for dx in 0..<outW {
+                        let x0 = min(width - 1, Int((Double(dx) + 0.25) * stepX)) * 4
+                        let x1 = min(width - 1, Int((Double(dx) + 0.75) * stepX)) * 4
+                        let p00 = row0 + x0
+                        let p10 = row0 + x1
+                        let p01 = row1 + x0
+                        let p11 = row1 + x1
+                        let dOff = dRow + dx * 4
+                        dst[dOff + 0] = UInt8((Int(src[p00 + 0]) + Int(src[p10 + 0]) + Int(src[p01 + 0]) + Int(src[p11 + 0]) + 2) >> 2)
+                        dst[dOff + 1] = UInt8((Int(src[p00 + 1]) + Int(src[p10 + 1]) + Int(src[p01 + 1]) + Int(src[p11 + 1]) + 2) >> 2)
+                        dst[dOff + 2] = UInt8((Int(src[p00 + 2]) + Int(src[p10 + 2]) + Int(src[p01 + 2]) + Int(src[p11 + 2]) + 2) >> 2)
+                        dst[dOff + 3] = UInt8((Int(src[p00 + 3]) + Int(src[p10 + 3]) + Int(src[p01 + 3]) + Int(src[p11 + 3]) + 2) >> 2)
+                    }
+                }
+            }
+        }
+
+        return DisplayFrame(
+            seq: seq,
+            width: outW,
+            height: outH,
+            stride: dstRowBytes,
+            format: .rgba8888,
+            flags: flags,
+            edrGain: edrGain,
+            pixels: dstRGBA,
+            logicalWidth: outW,
+            logicalHeight: outH
+        )
+    }
+
     /// Evaluates post-shader linear Display-P3 EDR luminance metrics across sampled pixels
     /// using the exact same EOTF, gamma-2.2 `edrGain` recovery, gamut matrix, and hue-preserving
     /// soft-clip knee as `DisplayMetalView`'s `.rgba16Float` fragment shader.
