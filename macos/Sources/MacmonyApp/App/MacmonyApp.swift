@@ -176,6 +176,33 @@ struct MacmonyApplication: App {
         }
         .restorationBehavior(.disabled)
 
+        // 4. Independent Standalone Liquid Glass App Center Window (singleton).
+        Window(L10n.tr("window.appCenter.title"), id: "app-center") {
+            AppCenterWindowView(store: store)
+                .frame(minWidth: 780, minHeight: 540)
+                .modifier(SceneRouterRegistrar(store: store, appDelegate: appDelegate))
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultWindowPlacement { _, context in
+            let visible = context.defaultDisplay.visibleRect
+            return WindowPlacement(
+                size: CGSize(
+                    width: min(960.0, max(780.0, visible.width - 60.0)),
+                    height: min(660.0, max(540.0, visible.height - 60.0))
+                )
+            )
+        }
+        .windowIdealPlacement { _, context in
+            let visible = context.defaultDisplay.visibleRect
+            return WindowPlacement(
+                size: CGSize(
+                    width: min(1180.0, max(780.0, visible.width - 80.0)),
+                    height: min(820.0, max(540.0, visible.height - 80.0))
+                )
+            )
+        }
+
         Window(L10n.tr("licenses.window.title"), id: "licenses") {
             LicensesView()
                 .frame(minWidth: 700, minHeight: 460)
@@ -210,6 +237,9 @@ private struct SceneRouterRegistrar: ViewModifier {
             }
             store.onRequestOpenSetupWindow = {
                 openWindow(id: "setup")
+            }
+            store.onRequestOpenAppCenterWindow = {
+                openWindow(id: "app-center")
             }
             store.onRequestDismissControlWindow = {
                 dismissWindow(id: "control")
@@ -278,6 +308,18 @@ private struct VirtualMachineCommands: Commands {
             .disabled(!store.runState.isActive && !store.isUpgradingRuntime)
 
             Divider()
+
+            Button(L10n.tr("menu.vm.appCenter")) {
+                openWindow(id: "app-center")
+            }
+            .keyboardShortcut("a", modifiers: [.command, .shift])
+            .disabled(!store.profile.isReadyToBoot)
+
+            Button(L10n.tr("menu.vm.refreshAppCenter")) {
+                Task { await store.refreshAppCenter() }
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(store.isRefreshingAppCenter || !store.profile.isReadyToBoot)
 
             Button(L10n.tr("menu.vm.installApp")) {
                 store.chooseHAPPackageToSideload()

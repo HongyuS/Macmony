@@ -35,19 +35,27 @@ public final class SideloadCoordinator: @unchecked Sendable {
         return try HAPSigner.writeTrustBundle(keys: keys, toSideloadDirectory: sideloadDirectory)
     }
 
-    /// Validates, stages, signs (when unsigned or untrusted), installs, verifies, and optionally launches
-    /// one or more HarmonyOS `.hap`, `.hsp`, or `.app` files over an active `SideloadSession`.
+    /// Validates, stages, optionally signs (when `allowLocalResign` is true and packages are
+    /// unsigned or rejected as untrusted), installs, verifies, and optionally launches one or
+    /// more HarmonyOS `.hap`, `.hsp`, or `.app` files over an active `SideloadSession`.
+    ///
+    /// Pass `allowLocalResign: false` for official pre-signed packages whose original signature
+    /// and validated filenames must be preserved untouched.
     public func installPackages(
         urls: [URL],
         session: SideloadSession,
         autoLaunch: Bool = true,
         explicitAbility: String? = nil,
         forceResign: Bool = false,
-        timeoutSeconds: Double = 180.0,
+        allowLocalResign: Bool = true,
+        timeoutSeconds: TimeInterval? = nil,
         onProgress: (@Sendable (SideloadProgress) -> Void)? = nil
     ) throws -> SideloadInstallResult {
         guard !urls.isEmpty else {
             throw SideloadError.unsupportedPackage("No package files provided")
+        }
+        if forceResign && !allowLocalResign {
+            throw SideloadError.signingFailed("Cannot force local re-signing when allowLocalResign is false")
         }
 
         let fm = FileManager.default
@@ -63,6 +71,7 @@ public final class SideloadCoordinator: @unchecked Sendable {
         // 1. Stage .hap / .hsp files (expanding .app archives if supplied).
         onProgress?(SideloadProgress(stage: .staging, fraction: 0.05, detail: "Staging package files"))
         var stagedFiles: [URL] = []
+        var usedOriginalNames: Set<String> = []
         var counter = 0
         for sourceURL in urls {
             guard fm.fileExists(atPath: sourceURL.path) else {
@@ -72,8 +81,15 @@ public final class SideloadCoordinator: @unchecked Sendable {
             if ext == "app" {
                 let archive = try HAPZipArchive(url: sourceURL)
                 for entry in archive.entries where entry.name.lowercased().hasSuffix(".hap") || entry.name.lowercased().hasSuffix(".hsp") {
-                    let safe = sanitizeFilename(URL(fileURLWithPath: entry.name).lastPathComponent)
-                    let dst = jobDir.appendingPathComponent("\(counter)-\(safe)")
+                    let rawName = URL(fileURLWithPath: entry.name).lastPathComponent
+                    let dstName: String
+                    if allowLocalResign {
+                        let safe = sanitizeFilename(rawName)
+                        dstName = "\(counter)-\(safe)"
+                    } else {
+                        dstName = try validatedOriginalFilename(rawName, seen: &usedOriginalNames)
+                    }
+                    let dst = jobDir.appendingPathComponent(dstName)
                     counter += 1
                     fm.createFile(atPath: dst.path, contents: nil)
                     let handle = try FileHandle(forWritingTo: dst)
@@ -85,9 +101,15 @@ public final class SideloadCoordinator: @unchecked Sendable {
                     stagedFiles.append(dst)
                 }
             } else {
-                let baseName = sanitizeFilename(sourceURL.lastPathComponent)
-                let finalName = (ext == "hap" || ext == "hsp") ? baseName : "\(baseName).hap"
-                let dst = jobDir.appendingPathComponent("\(counter)-\(finalName)")
+                let dstName: String
+                if allowLocalResign {
+                    let baseName = sanitizeFilename(sourceURL.lastPathComponent)
+                    let finalName = (ext == "hap" || ext == "hsp") ? baseName : "\(baseName).hap"
+                    dstName = "\(counter)-\(finalName)"
+                } else {
+                    dstName = try validatedOriginalFilename(sourceURL.lastPathComponent, seen: &usedOriginalNames)
+                }
+                let dst = jobDir.appendingPathComponent(dstName)
                 counter += 1
                 try fm.copyItem(at: sourceURL, to: dst)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dst.path)
@@ -154,7 +176,7 @@ public final class SideloadCoordinator: @unchecked Sendable {
         }
 
         var signedLocally = false
-        let needsInitialSign = forceResign || metas.contains(where: { !$0.isSigned })
+        let needsInitialSign = allowLocalResign && (forceResign || metas.contains(where: { !$0.isSigned }))
         if needsInitialSign {
             onProgress?(SideloadProgress(stage: .signing, fraction: 0.20, detail: "Signing package locally"))
             try signAllInPlace()
@@ -175,9 +197,10 @@ public final class SideloadCoordinator: @unchecked Sendable {
             onProgress: onProgress
         )
 
-        // 4. If an already-signed third-party package was rejected for an untrusted certificate,
-        //    re-sign it with our trusted local key and retry automatically.
-        if !result.ok && !signedLocally && result.signatureUntrusted {
+        // 4. If an already-signed third-party package was rejected for an untrusted certificate
+        //    (not a signature conflict with an existing installation), re-sign with our trusted
+        //    local key and retry when local re-signing is permitted.
+        if allowLocalResign && !result.ok && !signedLocally && result.signatureUntrusted && !result.signatureConflict {
             onProgress?(SideloadProgress(
                 stage: .signing,
                 fraction: 0.60,
@@ -205,6 +228,7 @@ public final class SideloadCoordinator: @unchecked Sendable {
             launched: result.launched,
             signedLocally: signedLocally,
             signatureUntrusted: result.signatureUntrusted,
+            signatureConflict: result.signatureConflict,
             bmOutput: result.bmOutput,
             aaOutput: result.aaOutput,
             error: result.error
@@ -225,7 +249,8 @@ public final class SideloadCoordinator: @unchecked Sendable {
         autoLaunch: Bool = true,
         explicitAbility: String? = nil,
         forceResign: Bool = false,
-        timeoutSeconds: Double = 180.0,
+        allowLocalResign: Bool = true,
+        timeoutSeconds: TimeInterval? = nil,
         onProgress: (@Sendable (SideloadProgress) -> Void)? = nil
     ) async throws -> SideloadInstallResult {
         try await withCheckedThrowingContinuation { continuation in
@@ -237,6 +262,7 @@ public final class SideloadCoordinator: @unchecked Sendable {
                         autoLaunch: autoLaunch,
                         explicitAbility: explicitAbility,
                         forceResign: forceResign,
+                        allowLocalResign: allowLocalResign,
                         timeoutSeconds: timeoutSeconds,
                         onProgress: onProgress
                     )
@@ -267,5 +293,23 @@ public final class SideloadCoordinator: @unchecked Sendable {
         let filtered = name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }
         let suffix = String(filtered.suffix(80))
         return suffix.isEmpty ? "package.hap" : suffix
+    }
+
+    private func validatedOriginalFilename(_ name: String, seen: inout Set<String>) throws -> String {
+        let lower = name.lowercased()
+        guard !name.isEmpty,
+              name.count <= 200,
+              let first = name.first,
+              first.isASCII && (first.isLetter || first.isNumber),
+              !name.contains(".."),
+              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }),
+              lower.hasSuffix(".hap") || lower.hasSuffix(".hsp")
+        else {
+            throw SideloadError.stagingFailed("Invalid original package filename: \(name)")
+        }
+        guard seen.insert(name).inserted else {
+            throw SideloadError.stagingFailed("Duplicate package filename in batch: \(name)")
+        }
+        return name
     }
 }

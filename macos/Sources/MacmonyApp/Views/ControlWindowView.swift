@@ -68,7 +68,17 @@ struct ControlWindowView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
             ToolbarSpacer(.flexible)
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if store.profile.isReadyToBoot {
+                    Button {
+                        openWindow(id: "app-center")
+                    } label: {
+                        Label(L10n.tr("control.toolbar.appCenter"), systemImage: "square.grid.2x2")
+                    }
+                    .badge(store.appCenterToolbarBadgeCount)
+                    .help(L10n.tr("control.toolbar.appCenter.help"))
+                }
+
                 SettingsLink {
                     Label(L10n.tr("control.toolbar.settings"), systemImage: "gearshape")
                 }
@@ -135,7 +145,7 @@ struct ControlWindowView: View {
             }
             .padding(.top, 12)
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 10)
 
             if let busyMsg = activeMaintenanceMessage {
                 HStack(spacing: 8) {

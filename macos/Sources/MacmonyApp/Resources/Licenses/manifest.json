@@ -15,7 +15,7 @@
     "license": "AGPL-3.0",
     "file": "AGPL-3.0.txt",
     "url": "https://github.com/NarYuki/Droidmony",
-    "notes": "Upstream HarmonyOS container runtime (msh), VDI driver foundations, software TEE glue, HPS frosted-glass Vulkan blur, and EROFS/ext4 image unpacker."
+    "notes": "Upstream HarmonyOS container runtime (msh), VDI driver foundations, software TEE glue, HPS frosted-glass Vulkan blur, EROFS/ext4 image unpacker, and Huawei preload catalog schema and HTTP Range partial-DEFLATE extraction protocol."
   },
   {
     "id": "linux-kernel",

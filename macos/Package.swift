@@ -67,8 +67,22 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MacmonyImageUnpacker",
+            dependencies: [],
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "MacmonyVMM",
-            dependencies: ["MacmonyDisplay", "MacmonyGPU", "MacmonyVideo", "MacmonySideload"],
+            dependencies: [
+                "MacmonyDisplay",
+                "MacmonyGPU",
+                "MacmonyVideo",
+                "MacmonySideload",
+                "MacmonyImageUnpacker",
+            ],
+            resources: [
+                .copy("Resources/preload.json"),
+            ],
             linkerSettings: [
                 .linkedFramework("AccessoryAccess"),
                 .linkedFramework("AppKit"),
@@ -82,6 +96,7 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
                 .linkedFramework("Virtualization"),
+                .linkedLibrary("z"),
             ]
         ),
         .executableTarget(
@@ -122,7 +137,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacmonySideloadTests",
-            dependencies: ["MacmonySideload"]
+            dependencies: ["MacmonySideload", "MacmonyImageUnpacker"]
         ),
         .testTarget(
             name: "MacmonyVMMTests",

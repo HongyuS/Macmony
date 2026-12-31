@@ -10,6 +10,7 @@ import Virtualization
 /// clean pane title alignment, airy grouped-form typography, and uniform bordered controls.
 struct ContainerSettingsView: View {
     @Bindable var store: MacmonyAppStore
+    @Environment(\.openWindow) private var openWindow
     @State private var selectedPane: SettingsPane = .general
     @State private var showAdvancedOptions = false
     @State private var showingExpandPopover = false
@@ -544,6 +545,24 @@ struct ContainerSettingsView: View {
                     isOn: $store.profile.enableSideload
                 )
                 .disabled(store.runState.isActive)
+
+                LabeledContent {
+                    Button(L10n.tr("settings.devices.appCenter.open")) {
+                        openWindow(id: "app-center")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(!store.profile.enableSideload || !store.profile.isReadyToBoot)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("settings.devices.appCenter.title"))
+                        Text(L10n.tr("settings.devices.appCenter.subtitle"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 3)
             } header: {
                 sectionHeader(L10n.tr("settings.devices.section.peripherals"))
             }

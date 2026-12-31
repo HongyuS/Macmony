@@ -22,7 +22,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#ifdef __linux__
 #include <linux/vm_sockets.h>
+#endif
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -42,8 +45,13 @@ enum {
     kDefaultSideloadPort = 5004,
     kProtocolVersion = 1,
     kMaxLineLen = 256 * 1024,
-    kMaxPaths = 32,
+    kMaxPaths = 128,
+    kMaxFilterBundles = 2048,
     kCmdBufSize = 64 * 1024,
+    kMaxDumpBufSize = 2 * 1024 * 1024,
+    kDefaultInstallTimeoutSec = 300,
+    kMinInstallTimeoutSec = 1,
+    kMaxInstallTimeoutSec = 600,
 };
 
 // MARK: - Dynamic string buffer
@@ -114,6 +122,44 @@ static void sb_free(StrBuf* sb) {
     sb->data = NULL;
     sb->len = 0;
     sb->cap = 0;
+}
+
+typedef struct {
+    char** items;
+    size_t count;
+    size_t cap;
+} StrList;
+
+static void sl_free(StrList* sl) {
+    for (size_t i = 0; i < sl->count; i++) {
+        free(sl->items[i]);
+    }
+    free(sl->items);
+    sl->items = NULL;
+    sl->count = 0;
+    sl->cap = 0;
+}
+
+static int sl_contains(const StrList* sl, const char* s) {
+    for (size_t i = 0; i < sl->count; i++) {
+        if (!strcmp(sl->items[i], s)) return 1;
+    }
+    return 0;
+}
+
+static int sl_push_unique(StrList* sl, const char* s) {
+    if (sl_contains(sl, s)) return 1;
+    if (sl->count == sl->cap) {
+        size_t ncap = sl->cap ? sl->cap * 2 : 32;
+        char** p = (char**)realloc(sl->items, ncap * sizeof(*p));
+        if (!p) return 0;
+        sl->items = p;
+        sl->cap = ncap;
+    }
+    char* dup = strdup(s);
+    if (!dup) return 0;
+    sl->items[sl->count++] = dup;
+    return 1;
 }
 
 // MARK: - File I/O helpers
@@ -257,6 +303,105 @@ static void mkdir_p(const char* path, mode_t mode) {
     mkdir(tmp, mode);
 }
 
+static void ensure_fd_owner_perm(int fd, mode_t need_bits) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return;
+    mode_t mode = st.st_mode & 07777;
+    if ((mode & need_bits) != need_bits) {
+        (void)fchmod(fd, mode | need_bits);
+    }
+}
+
+static void ensure_profile_tree_perms_fd(int dfd, int depth) {
+    if (dfd < 0) return;
+    ensure_fd_owner_perm(dfd, 0700);
+    if (depth > 2) {
+        close(dfd);
+        return;
+    }
+    DIR* d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        int child_fd = openat(dirfd(d), ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (child_fd < 0) continue;
+        struct stat st;
+        if (fstat(child_fd, &st) != 0) {
+            close(child_fd);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2) {
+                ensure_profile_tree_perms_fd(child_fd, depth + 1);
+            } else {
+                ensure_fd_owner_perm(child_fd, 0700);
+                close(child_fd);
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            ensure_fd_owner_perm(child_fd, 0600);
+            close(child_fd);
+        } else {
+            close(child_fd);
+        }
+    }
+    closedir(d);
+}
+
+// Ensures /data/service/el1/public/profiles/{debug,release} exist and stay owner-accessible
+// before invoking `bm install`, matching HarmonyOS code-sign expectations.
+static void ensure_profile_dirs(const char* ohos_root) {
+    char pub[1024];
+    int n = snprintf(pub, sizeof(pub), "%s/data/service/el1/public", ohos_root);
+    if (n <= 0 || (size_t)n >= sizeof(pub)) return;
+
+    int pub_fd = open(pub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pub_fd < 0) return;
+    ensure_fd_owner_perm(pub_fd, 0700);
+
+    if (mkdirat(pub_fd, "profiles", 0755) != 0 && errno != EEXIST) {
+        close(pub_fd);
+        return;
+    }
+    int prof_fd = openat(pub_fd, "profiles", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(pub_fd);
+    if (prof_fd < 0) return;
+    ensure_fd_owner_perm(prof_fd, 0700);
+
+    static const char* const kSubdirs[] = {"debug", "release"};
+    for (size_t i = 0; i < sizeof(kSubdirs) / sizeof(kSubdirs[0]); i++) {
+        if (mkdirat(prof_fd, kSubdirs[i], 0755) != 0 && errno != EEXIST) continue;
+        int sub_fd = openat(prof_fd, kSubdirs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub_fd < 0) continue;
+        ensure_profile_tree_perms_fd(sub_fd, 1);
+    }
+    close(prof_fd);
+}
+
+// Removes orphaned macmony-* staging directories left in /data/local/tmp after an abrupt shutdown.
+static void sweep_orphan_tmp_dirs(const char* ohos_root) {
+    char tmp_dir[1024];
+    int n = snprintf(tmp_dir, sizeof(tmp_dir), "%s/data/local/tmp", ohos_root);
+    if (n <= 0 || (size_t)n >= sizeof(tmp_dir)) return;
+
+    int dfd = open(tmp_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR* d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "macmony-", 8) != 0) continue;
+        rm_rf_at(dirfd(d), ent->d_name);
+    }
+    closedir(d);
+}
+
 // MARK: - Minimal JSON parser helpers (string/bool/array/object extraction)
 
 static const char* skip_ws(const char* p) {
@@ -370,20 +515,81 @@ static int json_get_bool(const char* obj, const char* key, int default_val) {
     return default_val;
 }
 
-static int json_get_string_array(const char* obj, const char* key, char out[][512], int max_items) {
+static int json_get_int(const char* obj, const char* key, int default_val, int* found) {
+    if (found) *found = 0;
     const char* v = find_json_key(obj, key);
-    if (!v || *v != '[') return 0;
+    if (!v) return default_val;
+    if (*v != '-' && !isdigit((unsigned char)*v)) return default_val;
+    char* end = NULL;
+    errno = 0;
+    long parsed = strtol(v, &end, 10);
+    if (end == v) return default_val;
+    if (found) *found = 1;
+    if (errno == ERANGE) return (parsed < 0) ? INT_MIN : INT_MAX;
+    if (parsed < INT_MIN) return INT_MIN;
+    if (parsed > INT_MAX) return INT_MAX;
+    return (int)parsed;
+}
+
+// Parses a JSON string array for `key`.
+// Returns element count (>= 0), -1 if array exceeds `max_items`, or -2 if malformed.
+static int json_get_string_array_checked(const char* obj, const char* key,
+                                         char (*out)[512], int max_items, int* present) {
+    if (present) *present = 0;
+    const char* v = find_json_key(obj, key);
+    if (!v) return 0;
+    if (*v != '[') return -2;
+    if (present) *present = 1;
     const char* p = skip_ws(v + 1);
     int count = 0;
-    while (*p && *p != ']' && count < max_items) {
-        if (*p != '"') break;
+    while (*p && *p != ']') {
+        if (*p != '"') return -2;
+        if (count >= max_items) return -1;
         p = parse_json_string(p, out[count], 512);
-        if (!p) break;
+        if (!p) return -2;
         count++;
         p = skip_ws(p);
-        if (*p == ',') p = skip_ws(p + 1);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+            if (*p == ']') return -2;
+        } else if (*p != ']') {
+            return -2;
+        }
     }
+    if (*p != ']') return -2;
     return count;
+}
+
+// Parses an optional JSON string array for `key` into a dynamic StrList.
+// Returns 0 on success (`*has_filter` = 0 if absent or null, 1 if array parsed),
+// -1 if malformed or exceeding `max_items`.
+static int json_get_string_list(const char* obj, const char* key, StrList* out,
+                                size_t max_items, int* has_filter) {
+    *has_filter = 0;
+    const char* v = find_json_key(obj, key);
+    if (!v || !strncmp(v, "null", 4)) return 0;
+    if (*v != '[') return -1;
+    *has_filter = 1;
+    const char* p = skip_ws(v + 1);
+    size_t count = 0;
+    while (*p && *p != ']') {
+        if (*p != '"') return -1;
+        if (count >= max_items) return -1;
+        char item[512] = {0};
+        p = parse_json_string(p, item, sizeof(item));
+        if (!p) return -1;
+        if (!sl_push_unique(out, item)) return -1;
+        count++;
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+            if (*p == ']') return -1;
+        } else if (*p != ']') {
+            return -1;
+        }
+    }
+    if (*p != ']') return -1;
+    return 0;
 }
 
 static int json_get_raw_object(const char* obj, const char* key, char* out, size_t out_cap) {
@@ -574,8 +780,11 @@ static int apply_trust_file(const char* ohos_root, const char* trust_json_path) 
 
 // MARK: - Subprocess execution through msh (no shell interpolation)
 
-static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size_t out_cap) {
-    if (out && out_cap > 0) out[0] = '\0';
+static int run_exec_capture_sb(char* const argv[], int timeout_sec, StrBuf* sb, size_t max_bytes) {
+    if (sb) {
+        sb->len = 0;
+        if (sb->data) sb->data[0] = '\0';
+    }
     int pfd[2];
     if (pipe(pfd) < 0) return -1;
 
@@ -603,7 +812,6 @@ static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size
     int flags = fcntl(pfd[0], F_GETFL, 0);
     if (flags >= 0) fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
 
-    size_t len = 0;
     struct timespec start_ts;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
     int timed_out = 0;
@@ -611,9 +819,9 @@ static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size
     for (;;) {
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        int elapsed_ms = (int)((now_ts.tv_sec - start_ts.tv_sec) * 1000 +
-                               (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000);
-        int rem_ms = timeout_sec * 1000 - elapsed_ms;
+        int64_t elapsed_ms = (int64_t)(now_ts.tv_sec - start_ts.tv_sec) * 1000 +
+                             (int64_t)(now_ts.tv_nsec - start_ts.tv_nsec) / 1000000;
+        int64_t rem_ms = (int64_t)timeout_sec * 1000 - elapsed_ms;
         if (rem_ms <= 0) {
             timed_out = 1;
             kill(pid, SIGKILL);
@@ -624,23 +832,31 @@ static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size
         pf.fd = pfd[0];
         pf.events = POLLIN;
         pf.revents = 0;
-        int pr = poll(&pf, 1, rem_ms > 500 ? 500 : rem_ms);
+        int pr = poll(&pf, 1, rem_ms > 500 ? 500 : (int)rem_ms);
         if (pr > 0) {
-            char chunk[4096];
-            ssize_t r = read(pfd[0], chunk, sizeof(chunk));
-            if (r > 0) {
-                if (out && out_cap > 1 && len + 1 < out_cap) {
-                    size_t take = (size_t)r;
-                    if (len + take >= out_cap) take = out_cap - 1 - len;
-                    memcpy(out + len, chunk, take);
-                    len += take;
-                    out[len] = '\0';
+            int eof = 0;
+            for (;;) {
+                char chunk[8192];
+                ssize_t r = read(pfd[0], chunk, sizeof(chunk));
+                if (r > 0) {
+                    if (sb && max_bytes > 0 && sb->len < max_bytes) {
+                        size_t take = (size_t)r;
+                        if (sb->len + take > max_bytes) take = max_bytes - sb->len;
+                        sb_append_n(sb, chunk, take);
+                    }
+                } else if (r == 0) {
+                    eof = 1;
+                    break;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    eof = 1;
+                    break;
                 }
-            } else if (r == 0) {
-                break;
-            } else if (errno != EAGAIN && errno != EINTR) {
-                break;
             }
+            if (eof) break;
         } else if (pr == 0) {
             int st = 0;
             if (waitpid(pid, &st, WNOHANG) == pid) {
@@ -655,6 +871,20 @@ static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size
     waitpid(pid, &status, 0);
     if (timed_out) return 124;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+static int run_exec_capture(char* const argv[], int timeout_sec, char* out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    StrBuf sb = {0};
+    size_t max_bytes = (out && out_cap > 1) ? (out_cap - 1) : 0;
+    int rc = run_exec_capture_sb(argv, timeout_sec, &sb, max_bytes);
+    if (out && out_cap > 0) {
+        size_t copy_len = sb.len < out_cap - 1 ? sb.len : out_cap - 1;
+        if (sb.data && copy_len > 0) memcpy(out, sb.data, copy_len);
+        out[copy_len] = '\0';
+    }
+    sb_free(&sb);
+    return rc;
 }
 
 // Reads HarmonyOS developer shell ("hdcd") AccessToken ID from
@@ -691,6 +921,30 @@ static uint64_t lookup_hdcd_token_id(const char* ohos_root) {
 
     free(text);
     return found;
+}
+
+static int run_msh_tool_sb(const char* msh_bin, const char* ohos_root, const char* tool,
+                           const char* const extra_args[], int extra_count,
+                           int timeout_sec, StrBuf* sb, size_t max_bytes) {
+    char root_arg[768];
+    uint64_t token = lookup_hdcd_token_id(ohos_root);
+    if (token != 0) {
+        snprintf(root_arg, sizeof(root_arg), "T%llu:%s", (unsigned long long)token, ohos_root);
+    } else {
+        snprintf(root_arg, sizeof(root_arg), "%s", ohos_root);
+    }
+
+    char* argv[32];
+    int argc = 0;
+    argv[argc++] = (char*)msh_bin;
+    argv[argc++] = root_arg;
+    argv[argc++] = (char*)tool;
+    argv[argc++] = (char*)tool;
+    for (int i = 0; i < extra_count && argc < 30; i++) {
+        argv[argc++] = (char*)extra_args[i];
+    }
+    argv[argc] = NULL;
+    return run_exec_capture_sb(argv, timeout_sec, sb, max_bytes);
 }
 
 static int run_msh_tool(const char* msh_bin, const char* ohos_root, const char* tool,
@@ -732,13 +986,25 @@ static int contains_icase(const char* haystack, const char* needle) {
     return 0;
 }
 
+static int is_signature_conflict(const char* bm_output) {
+    static const char* const kNeedles[] = {
+        "9568332", "sign info inconsistent", "signature inconsistent",
+    };
+    for (size_t i = 0; i < sizeof(kNeedles) / sizeof(kNeedles[0]); i++) {
+        if (contains_icase(bm_output, kNeedles[i])) return 1;
+    }
+    return 0;
+}
+
 static int is_signature_untrusted(const char* bm_output) {
+    if (is_signature_conflict(bm_output)) return 0;
     static const char* const kNeedles[] = {
         "signature", "not trusted", "pkcs7", "provision", "unauthorized", "certificate",
         "9568257", "9568258", "9568259", "9568260", "9568261", "9568262",
         "9568263", "9568264", "9568265", "9568266",
         "9568320", "9568321", "9568322", "9568323", "9568324",
         "9568325", "9568326", "9568327", "9568328", "9568329",
+        "9568404", "9568423",
     };
     for (size_t i = 0; i < sizeof(kNeedles) / sizeof(kNeedles[0]); i++) {
         if (contains_icase(bm_output, kNeedles[i])) return 1;
@@ -790,6 +1056,62 @@ static void extract_main_ability_from_dump(const char* dump, char* out, size_t o
     }
 }
 
+static int extract_version_fields_from_object(const char* obj, int64_t* out_code, int* has_code,
+                                              char* out_name, size_t out_name_cap) {
+    int found_any = 0;
+    const char* vc = find_json_key(obj, "versionCode");
+    if (vc) {
+        if (*vc == '"') {
+            char num_str[64] = {0};
+            if (parse_json_string(vc, num_str, sizeof(num_str)) &&
+                (num_str[0] == '-' || isdigit((unsigned char)num_str[0]))) {
+                *out_code = strtoll(num_str, NULL, 10);
+                *has_code = 1;
+                found_any = 1;
+            }
+        } else if (*vc == '-' || isdigit((unsigned char)*vc)) {
+            *out_code = strtoll(vc, NULL, 10);
+            *has_code = 1;
+            found_any = 1;
+        }
+    }
+    if (json_get_string(obj, "versionName", out_name, out_name_cap)) {
+        found_any = 1;
+    }
+    return found_any;
+}
+
+static int extract_bundle_version_from_dump(const char* dump, int64_t* out_code,
+                                            char* out_name, size_t out_name_cap) {
+    *out_code = 0;
+    if (out_name && out_name_cap > 0) out_name[0] = '\0';
+    if (!dump) return 0;
+
+    const char* root = strchr(dump, '{');
+    if (!root) return 0;
+
+    int has_code = 0;
+    extract_version_fields_from_object(root, out_code, &has_code, out_name, out_name_cap);
+
+    if (!has_code || !out_name[0]) {
+        const char* app_info = find_json_key(root, "applicationInfo");
+        if (app_info && *app_info == '{') {
+            int64_t sub_code = 0;
+            int sub_has_code = 0;
+            char sub_name[256] = {0};
+            extract_version_fields_from_object(app_info, &sub_code, &sub_has_code, sub_name, sizeof(sub_name));
+            if (!has_code && sub_has_code) {
+                *out_code = sub_code;
+                has_code = 1;
+            }
+            if (!out_name[0] && sub_name[0]) {
+                snprintf(out_name, out_name_cap, "%s", sub_name);
+            }
+        }
+    }
+    return has_code || out_name[0] != '\0';
+}
+
 // MARK: - Socket transport
 
 static int write_all_fd(int fd, const char* data, size_t len) {
@@ -807,7 +1129,9 @@ static int write_all_fd(int fd, const char* data, size_t len) {
 }
 
 static void send_json_line(int sock, const StrBuf* sb) {
-    write_all_fd(sock, sb->data, sb->len);
+    if (sb->data && sb->len > 0) {
+        write_all_fd(sock, sb->data, sb->len);
+    }
     write_all_fd(sock, "\n", 1);
 }
 
@@ -825,6 +1149,7 @@ static void send_progress(int sock, const char* id, const char* stage, const cha
 }
 
 static int connect_host_vsock(uint32_t port) {
+#ifdef __linux__
     int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return -1;
     struct sockaddr_vm sa;
@@ -837,11 +1162,18 @@ static int connect_host_vsock(uint32_t port) {
         return -1;
     }
     return s;
+#else
+    (void)port;
+    errno = EAFNOSUPPORT;
+    return -1;
+#endif
 }
 
 static int connect_unix_sock(const char* path) {
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) return -1;
+    int fdflags = fcntl(s, F_GETFD, 0);
+    if (fdflags >= 0) fcntl(s, F_SETFD, fdflags | FD_CLOEXEC);
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
@@ -863,6 +1195,113 @@ typedef struct {
     int trust_applied;
 } DaemonCtx;
 
+static int is_trimmed_one(const char* s) {
+    if (!s) return 0;
+    const char* p = skip_ws(s);
+    return p[0] == '1' && *skip_ws(p + 1) == '\0';
+}
+
+static int json_array_contains_string(const char* arr, const char* needle) {
+    if (!arr || *arr != '[') return 0;
+    const char* p = skip_ws(arr + 1);
+    while (*p && *p != ']') {
+        if (*p != '"') return 0;
+        char item[512] = {0};
+        p = parse_json_string(p, item, sizeof(item));
+        if (!p) return 0;
+        if (!strcmp(item, needle)) return 1;
+        p = skip_ws(p);
+        if (*p == ',') p = skip_ws(p + 1);
+    }
+    return 0;
+}
+
+static int check_oobe_disabled_in_bundle_user_info(const char* ohos_root) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path),
+                     "%s/data/service/el1/public/bms/bundle_manager_service/bundle_user_info.json",
+                     ohos_root);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return 0;
+
+    char* text = read_file_all(path, NULL);
+    if (!text) return 0;
+
+    int disabled = 0;
+    const char* key = "com.huawei.hmos.hwstartupguide_100";
+    const char* entry = find_json_key(text, key);
+    if (!entry) {
+        const char* quoted_key = "\"com.huawei.hmos.hwstartupguide_100\"";
+        const char* pos = strstr(text, quoted_key);
+        while (pos) {
+            const char* p = skip_ws(pos + strlen(quoted_key));
+            if (*p == ':') {
+                p = skip_ws(p + 1);
+                if (*p == '{') {
+                    entry = p;
+                    break;
+                }
+            }
+            pos = strstr(pos + 1, quoted_key);
+        }
+    }
+    if (entry && *entry == '{') {
+        const char* arr = find_json_key(entry, "disabledAbilities");
+        if (arr && json_array_contains_string(arr, "com.huawei.hmos.hwstartupguide.MainAbility")) {
+            disabled = 1;
+        }
+    }
+    free(text);
+    return disabled;
+}
+
+static int check_oobe_settings_db(const DaemonCtx* ctx) {
+    static const char* const kDbPath =
+        "/data/app/el1/0/database/com.ohos.settingsdata/entry/rdb/settingsdata.db";
+    char out1[128] = {0};
+    const char* args1[] = {
+        "-readonly", kDbPath,
+        "SELECT VALUE FROM SETTINGSDATA WHERE KEYWORD='device_provisioned';"
+    };
+    int rc1 = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/sqlite3",
+                           args1, 3, 3, out1, sizeof(out1));
+    if (rc1 != 0 || !is_trimmed_one(out1)) return 0;
+
+    char out2[128] = {0};
+    const char* args2[] = {
+        "-readonly", kDbPath,
+        "SELECT VALUE FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='user_setup_complete';"
+    };
+    int rc2 = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/sqlite3",
+                           args2, 3, 3, out2, sizeof(out2));
+    return rc2 == 0 && is_trimmed_one(out2);
+}
+
+// Determines whether HarmonyOS OOBE (HwStartupGuide) has completed:
+// 1. Not completed while boot_completed is false.
+// 2. Definitively false when persist.sys.abilityms.if_startup_ready == "false".
+// 3. True when /system/app/HwStartupGuide does not exist (non-OOBE image).
+// 4. Fast path: true if bundle_user_info.json disables HwStartupGuide MainAbility.
+// 5. Fallback: true if settingsdata.db reports device_provisioned=1 and user_setup_complete=1.
+// 6. Otherwise false.
+static int detect_oobe_completed(const DaemonCtx* ctx, int boot_ok) {
+    if (!boot_ok) return 0;
+
+    char out[256] = {0};
+    const char* args[] = {"get", "persist.sys.abilityms.if_startup_ready"};
+    run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/param", args, 2, 5, out, sizeof(out));
+    if (contains_icase(out, "false")) return 0;
+
+    char oobe_app[1024];
+    int n = snprintf(oobe_app, sizeof(oobe_app), "%s/system/app/HwStartupGuide", ctx->ohos_root);
+    if (n > 0 && (size_t)n < sizeof(oobe_app) && access(oobe_app, F_OK) != 0) {
+        return 1;
+    }
+
+    if (check_oobe_disabled_in_bundle_user_info(ctx->ohos_root)) return 1;
+    if (check_oobe_settings_db(ctx)) return 1;
+    return 0;
+}
+
 static void handle_ping(int sock, const DaemonCtx* ctx, const char* id) {
     char out[256] = {0};
     const char* args1[] = {"get", "bootevent.boot.completed"};
@@ -874,6 +1313,23 @@ static void handle_ping(int sock, const DaemonCtx* ctx, const char* id) {
     run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/param", args2, 2, 5, out, sizeof(out));
     int bms_ok = (strstr(out, "true") != NULL) || boot_ok;
 
+    out[0] = '\0';
+    const char* args3[] = {"get", "const.ohos.apiversion"};
+    int api_rc = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/param", args3, 2, 5, out, sizeof(out));
+    int api_version = 0;
+    if (api_rc == 0) {
+        const char* p = skip_ws(out);
+        if (isdigit((unsigned char)*p)) {
+            char* end = NULL;
+            long v = strtol(p, &end, 10);
+            if (end && *skip_ws(end) == '\0' && v > 0 && v < 10000) {
+                api_version = (int)v;
+            }
+        }
+    }
+
+    int oobe_ok = detect_oobe_completed(ctx, boot_ok);
+
     StrBuf sb = {0};
     sb_append(&sb, "{\"id\":");
     sb_append_json_str(&sb, id);
@@ -881,30 +1337,62 @@ static void handle_ping(int sock, const DaemonCtx* ctx, const char* id) {
     sb_append(&sb, boot_ok ? "true" : "false");
     sb_append(&sb, ",\"bms_ready\":");
     sb_append(&sb, bms_ok ? "true" : "false");
+    sb_append(&sb, ",\"api_version\":");
+    if (api_version > 0) {
+        char num[32];
+        snprintf(num, sizeof(num), "%d", api_version);
+        sb_append(&sb, num);
+    } else {
+        sb_append(&sb, "null");
+    }
+    sb_append(&sb, ",\"oobe_completed\":");
+    sb_append(&sb, oobe_ok ? "true" : "false");
     sb_append(&sb, ",\"error\":\"\"}");
     send_json_line(sock, &sb);
     sb_free(&sb);
 }
 
 static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const char* req) {
-    char paths[kMaxPaths][512];
-    int npaths = json_get_string_array(req, "paths", paths, kMaxPaths);
+    char (*paths)[512] = (char (*)[512])calloc(kMaxPaths, sizeof(*paths));
+    int paths_present = 0;
+    int npaths = paths ? json_get_string_array_checked(req, "paths", paths, kMaxPaths, &paths_present) : -2;
     int replace = json_get_bool(req, "replace", 1);
     int do_launch = json_get_bool(req, "launch", 0);
+    int timeout_found = 0;
+    int install_timeout = json_get_int(req, "timeout_sec", kDefaultInstallTimeoutSec, &timeout_found);
+    if (timeout_found) {
+        if (install_timeout < kMinInstallTimeoutSec) install_timeout = kMinInstallTimeoutSec;
+        if (install_timeout > kMaxInstallTimeoutSec) install_timeout = kMaxInstallTimeoutSec;
+    } else {
+        install_timeout = kDefaultInstallTimeoutSec;
+    }
     char bundle[256] = {0};
     char ability[256] = {0};
     json_get_string(req, "bundle", bundle, sizeof(bundle));
     json_get_string(req, "ability", ability, sizeof(ability));
 
     char* bm_out = (char*)calloc(1, kCmdBufSize);
-    char* dump_out = (char*)calloc(1, kCmdBufSize);
+    StrBuf dump_sb = {0};
     char* aa_out = (char*)calloc(1, 8192);
     char err_msg[512] = {0};
     int installed = 0;
     int verified = 0;
     int launched = 0;
     int untrusted = 0;
+    int sig_conflict = 0;
 
+    if (!paths || !bm_out || !aa_out) {
+        snprintf(err_msg, sizeof(err_msg), "out of memory");
+        goto respond;
+    }
+    if (npaths == -1) {
+        snprintf(err_msg, sizeof(err_msg), "too many staged paths (maximum %d)", kMaxPaths);
+        goto respond;
+    }
+    if (npaths == -2) {
+        snprintf(err_msg, sizeof(err_msg), "malformed paths array");
+        goto respond;
+    }
     if (npaths <= 0) {
         snprintf(err_msg, sizeof(err_msg), "no staged paths provided");
         goto respond;
@@ -967,6 +1455,8 @@ static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const
         }
     }
 
+    ensure_profile_dirs(ctx->ohos_root);
+
     send_progress(sock, id, "installing", "Running bm install");
     const char* target_arg = (npaths == 1) ? first_guest_file : guest_tmp_dir;
     const char* bm_args[5];
@@ -976,12 +1466,13 @@ static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const
     bm_args[bmc++] = "-p";
     bm_args[bmc++] = target_arg;
 
-    int bm_rc = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", bm_args, bmc, 180, bm_out, kCmdBufSize);
+    int bm_rc = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", bm_args, bmc, install_timeout, bm_out, kCmdBufSize);
     rm_rf(host_tmp_dir);
 
     installed = contains_icase(bm_out, "successfully");
     if (!installed) {
-        untrusted = is_signature_untrusted(bm_out);
+        sig_conflict = is_signature_conflict(bm_out);
+        untrusted = sig_conflict ? 0 : is_signature_untrusted(bm_out);
         char flat[384];
         size_t fi = 0;
         for (const char* p = bm_out; *p && fi + 1 < sizeof(flat); p++) {
@@ -990,7 +1481,8 @@ static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const
         }
         flat[fi] = '\0';
         snprintf(err_msg, sizeof(err_msg), "bm install failed (rc=%d): %s", bm_rc, flat);
-        printf("SIDELOAD_INSTALL=FAIL bundle=%s rc=%d untrusted=%d detail=%s\n", bundle, bm_rc, untrusted, flat);
+        printf("SIDELOAD_INSTALL=FAIL bundle=%s rc=%d untrusted=%d conflict=%d detail=%s\n",
+               bundle, bm_rc, untrusted, sig_conflict, flat);
         fflush(stdout);
         goto respond;
     }
@@ -1001,10 +1493,10 @@ static void handle_install(int sock, const DaemonCtx* ctx, const char* id, const
     if (bundle[0] && is_valid_identifier(bundle)) {
         send_progress(sock, id, "verifying", "Running bm dump");
         const char* dump_args[] = {"dump", "-n", bundle};
-        int dump_rc = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", dump_args, 3, 30, dump_out, kCmdBufSize);
-        verified = (dump_rc == 0 && strstr(dump_out, bundle) != NULL);
+        int dump_rc = run_msh_tool_sb(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", dump_args, 3, 30, &dump_sb, kMaxDumpBufSize);
+        verified = (dump_rc == 0 && dump_sb.data && strstr(dump_sb.data, bundle) != NULL);
         if (!ability[0] && verified) {
-            extract_main_ability_from_dump(dump_out, ability, sizeof(ability));
+            extract_main_ability_from_dump(dump_sb.data, ability, sizeof(ability));
         }
         printf("SIDELOAD_DUMP=%s bundle=%s ability=%s\n", verified ? "PASS" : "FAIL", bundle, ability);
         fflush(stdout);
@@ -1055,18 +1547,21 @@ respond:
         sb_append(&sb, launched ? "true" : "false");
         sb_append(&sb, ",\"signature_untrusted\":");
         sb_append(&sb, untrusted ? "true" : "false");
+        sb_append(&sb, ",\"signature_conflict\":");
+        sb_append(&sb, sig_conflict ? "true" : "false");
         sb_append(&sb, ",\"bm_output\":");
-        sb_append_json_str(&sb, bm_out);
+        sb_append_json_str(&sb, bm_out ? bm_out : "");
         sb_append(&sb, ",\"aa_output\":");
-        sb_append_json_str(&sb, aa_out);
+        sb_append_json_str(&sb, aa_out ? aa_out : "");
         sb_append(&sb, ",\"error\":");
         sb_append_json_str(&sb, err_msg);
         sb_append(&sb, "}");
         send_json_line(sock, &sb);
         sb_free(&sb);
     }
+    free(paths);
     free(bm_out);
-    free(dump_out);
+    sb_free(&dump_sb);
     free(aa_out);
 }
 
@@ -1125,9 +1620,9 @@ static void handle_launch(int sock, const DaemonCtx* ctx, const char* id, const 
 }
 
 static void handle_list(int sock, const DaemonCtx* ctx, const char* id) {
-    char* out = (char*)calloc(1, kCmdBufSize);
+    StrBuf out_sb = {0};
     const char* args[] = {"dump", "-a"};
-    int rc = run_msh_tool(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", args, 2, 20, out, kCmdBufSize);
+    int rc = run_msh_tool_sb(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", args, 2, 20, &out_sb, kMaxDumpBufSize);
 
     StrBuf sb = {0};
     sb_append(&sb, "{\"id\":");
@@ -1137,13 +1632,17 @@ static void handle_list(int sock, const DaemonCtx* ctx, const char* id) {
     sb_append(&sb, ",\"bundles\":[");
 
     int first = 1;
-    char* saveptr = NULL;
-    for (char* line = strtok_r(out, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
-        while (*line == ' ' || *line == '\t') line++;
-        if (strchr(line, '.') && isalpha((unsigned char)line[0]) && is_valid_identifier(line)) {
-            if (!first) sb_append_ch(&sb, ',');
-            first = 0;
-            sb_append_json_str(&sb, line);
+    if (rc == 0 && out_sb.data) {
+        char* saveptr = NULL;
+        for (char* line = strtok_r(out_sb.data, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
+            while (*line == ' ' || *line == '\t') line++;
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
+            if (strchr(line, '.') && isalpha((unsigned char)line[0]) && is_valid_identifier(line)) {
+                if (!first) sb_append_ch(&sb, ',');
+                first = 0;
+                sb_append_json_str(&sb, line);
+            }
         }
     }
     sb_append(&sb, "],\"error\":");
@@ -1151,7 +1650,94 @@ static void handle_list(int sock, const DaemonCtx* ctx, const char* id) {
     sb_append(&sb, "}");
     send_json_line(sock, &sb);
     sb_free(&sb);
-    free(out);
+    sb_free(&out_sb);
+}
+
+static void handle_versions(int sock, const DaemonCtx* ctx, const char* id, const char* req) {
+    StrList filter = {0};
+    StrList matched = {0};
+    StrBuf list_sb = {0};
+    int has_filter = 0;
+    int ok = 0;
+    char err_msg[256] = {0};
+
+    if (json_get_string_list(req, "bundles", &filter, kMaxFilterBundles, &has_filter) != 0) {
+        snprintf(err_msg, sizeof(err_msg), "malformed bundles filter");
+        goto respond;
+    }
+
+    {
+        const char* args[] = {"dump", "-a"};
+        int rc = run_msh_tool_sb(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm", args, 2, 20, &list_sb, kMaxDumpBufSize);
+        if (rc != 0) {
+            snprintf(err_msg, sizeof(err_msg), "bm dump -a failed (rc=%d)", rc);
+            goto respond;
+        }
+    }
+
+    if (list_sb.data) {
+        char* saveptr = NULL;
+        for (char* line = strtok_r(list_sb.data, "\r\n", &saveptr); line; line = strtok_r(NULL, "\r\n", &saveptr)) {
+            while (*line == ' ' || *line == '\t') line++;
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) line[--len] = '\0';
+            if (!(strchr(line, '.') && isalpha((unsigned char)line[0]) && is_valid_identifier(line))) continue;
+            if (!has_filter || sl_contains(&filter, line)) {
+                if (!sl_push_unique(&matched, line)) {
+                    snprintf(err_msg, sizeof(err_msg), "out of memory");
+                    goto respond;
+                }
+            }
+        }
+    }
+
+    ok = 1;
+
+respond:
+    {
+        StrBuf sb = {0};
+        sb_append(&sb, "{\"id\":");
+        sb_append_json_str(&sb, id);
+        sb_append(&sb, ",\"type\":\"result\",\"ok\":");
+        sb_append(&sb, ok ? "true" : "false");
+        sb_append(&sb, ",\"installed\":{");
+
+        if (ok) {
+            int first = 1;
+            for (size_t i = 0; i < matched.count; i++) {
+                StrBuf dump_sb = {0};
+                const char* dargs[] = {"dump", "-n", matched.items[i]};
+                int drc = run_msh_tool_sb(ctx->msh_bin, ctx->ohos_root, "/system/bin/bm",
+                                          dargs, 3, 20, &dump_sb, kMaxDumpBufSize);
+                if (drc == 0 && dump_sb.data) {
+                    int64_t vcode = 0;
+                    char vname[256] = {0};
+                    if (extract_bundle_version_from_dump(dump_sb.data, &vcode, vname, sizeof(vname))) {
+                        if (!first) sb_append_ch(&sb, ',');
+                        first = 0;
+                        sb_append_json_str(&sb, matched.items[i]);
+                        sb_append(&sb, ":{\"version_code\":");
+                        char num[64];
+                        snprintf(num, sizeof(num), "%lld", (long long)vcode);
+                        sb_append(&sb, num);
+                        sb_append(&sb, ",\"version_name\":");
+                        sb_append_json_str(&sb, vname);
+                        sb_append_ch(&sb, '}');
+                    }
+                }
+                sb_free(&dump_sb);
+            }
+        }
+
+        sb_append(&sb, "},\"error\":");
+        sb_append_json_str(&sb, err_msg);
+        sb_append(&sb, "}");
+        send_json_line(sock, &sb);
+        sb_free(&sb);
+    }
+    sl_free(&filter);
+    sl_free(&matched);
+    sb_free(&list_sb);
 }
 
 static void handle_dump(int sock, const DaemonCtx* ctx, const char* id, const char* req) {
@@ -1228,6 +1814,8 @@ static void dispatch_line(int sock, const DaemonCtx* ctx, const char* line) {
         handle_launch(sock, ctx, id, line);
     } else if (!strcmp(op, "list")) {
         handle_list(sock, ctx, id);
+    } else if (!strcmp(op, "versions")) {
+        handle_versions(sock, ctx, id, line);
     } else if (!strcmp(op, "dump")) {
         handle_dump(sock, ctx, id, line);
     } else if (!strcmp(op, "uninstall")) {
@@ -1328,6 +1916,8 @@ int main(int argc, char** argv) {
     if (access(trust_path, R_OK) == 0) {
         ctx.trust_applied = 1;
     }
+
+    sweep_orphan_tmp_dirs(ctx.ohos_root);
 
     int connected_once = 0;
     for (;;) {

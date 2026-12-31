@@ -4,6 +4,7 @@
 "window.control.title" = "Macmony";
 "window.display.title" = "MateBook Pro";
 "window.setup.title" = "Set Up Macmony";
+"window.appCenter.title" = "App Center";
 
 /* Common Actions */
 "common.cancel" = "Cancel";
@@ -19,7 +20,9 @@
 "menu.vm.pause" = "Pause";
 "menu.vm.resume" = "Resume";
 "menu.vm.stop" = "Stop";
-"menu.vm.installApp" = "Install App…";
+"menu.vm.appCenter" = "App Center…";
+"menu.vm.refreshAppCenter" = "Refresh App Center";
+"menu.vm.installApp" = "Install Local Package…";
 "menu.vm.openSharedFolder" = "Open Shared Folder";
 "menu.help.exportDiagnostics" = "Export Diagnostics…";
 "menu.help.showBootLog" = "Show Boot Log in Finder";
@@ -67,6 +70,8 @@
 "control.action.stop" = "Stop";
 "control.action.start" = "Start";
 "control.action.setup" = "Set Up…";
+"control.toolbar.appCenter" = "App Center";
+"control.toolbar.appCenter.help" = "Open App Center (⌘⇧A)";
 "control.toolbar.settings" = "Settings";
 "control.toolbar.settings.help" = "Open Settings (⌘,)";
 
@@ -96,6 +101,7 @@
 "setup.action.startInstall" = "Install";
 "setup.action.back" = "Back";
 "setup.action.startHarmonyOS" = "Start MateBook Pro";
+"setup.action.browseApps" = "Browse Preinstalled Apps…";
 "setup.action.finishLater" = "Start Later";
 "setup.progress.downloading" = "Downloading Official Firmware…";
 "setup.progress.verifying" = "Verifying Firmware Package…";
@@ -117,8 +123,8 @@
 "display.toolbar.pause" = "Pause";
 "display.toolbar.resume" = "Resume";
 "display.toolbar.stop" = "Stop";
-"display.toolbar.installApp" = "Install App";
-"display.toolbar.installApp.help" = "Install a .hap, .hsp, or .app package";
+"display.toolbar.appCenter" = "App Center";
+"display.toolbar.appCenter.help" = "Open App Center (⌘⇧A)";
 "display.toolbar.status" = "Status";
 "display.toolbar.status.help" = "Live MateBook Pro Status & Performance";
 "display.toolbar.settings" = "Settings";
@@ -260,6 +266,9 @@
 "settings.devices.clipboard.caption" = "Share text, images, rich content, and input method with MateBook Pro";
 "settings.devices.sideload" = "App Installation";
 "settings.devices.sideload.caption" = "Install official .hap, .hsp, and .app packages by dragging or double-clicking";
+"settings.devices.appCenter.title" = "App Center";
+"settings.devices.appCenter.subtitle" = "Browse and install official Huawei HarmonyOS PC apps";
+"settings.devices.appCenter.open" = "Open App Center…";
 "settings.devices.section.usb" = "USB Accessories";
 "settings.devices.usb.autoAttach" = "Auto-Attach Assigned USB Accessories";
 "settings.devices.usb.connectedBadge" = "Connected";
@@ -447,3 +456,154 @@
 "sideload.staged.title" = "Staged %@";
 "sideload.staged.detail" = "Start MateBook Pro to install via the sideload service.";
 "sideload.stagingFailed.title" = "App Staging Failed";
+
+/* App Center */
+"appCenter.sidebar.explore" = "Explore";
+"appCenter.sidebar.library" = "Library";
+"appCenter.sidebar.localArchiveChip" = "%@ · %d local";
+"appCenter.sidebar.detachLocalArchive.help" = "Detach local preload archive";
+"appCenter.sidebar.action.start" = "Start";
+"appCenter.sidebar.action.resume" = "Resume";
+"appCenter.sidebar.action.show" = "Show";
+"appCenter.sidebar.status.stopped.help" = "Start MateBook Pro to install and open apps.";
+"appCenter.sidebar.status.inOOBE.help" = "Show MateBook Pro to finish HarmonyOS setup before installing apps.";
+"appCenter.sidebar.status.paused.help" = "Resume MateBook Pro.";
+"appCenter.section.featured" = "Featured";
+"appCenter.section.pcNative" = "PC Native";
+"appCenter.section.universal" = "Universal";
+"appCenter.section.installed" = "Installed & Updates";
+"appCenter.section.pcNative.subtitle" = "Desktop-first HarmonyOS PC builds from Huawei MateBook Pro.";
+"appCenter.section.universal.subtitle" = "Official cross-device HarmonyOS apps declaring 2-in-1 desktop support.";
+"appCenter.status.desktopReady" = "Desktop Ready";
+"appCenter.status.inOOBE" = "Finish Setup";
+"appCenter.status.starting" = "Starting…";
+"appCenter.status.stopped" = "Stopped";
+"appCenter.status.paused" = "Paused";
+
+"appCenter.search.prompt" = "Search apps or bundle IDs";
+"appCenter.search.resultsTitle" = "Search Results (%d)";
+"appCenter.search.empty" = "No matching HarmonyOS apps found.";
+"appCenter.search.emptyDetail" = "Try searching by app name, English name, or bundle identifier.";
+"appCenter.catalog.empty" = "No compatible HarmonyOS apps available.";
+"appCenter.sort.label" = "Sort";
+"appCenter.sort.default" = "Default";
+"appCenter.sort.sizeAscending" = "Size: Small to Large";
+"appCenter.sort.sizeDescending" = "Size: Large to Small";
+"appCenter.sort.name" = "Name";
+
+"appCenter.toolbar.queue" = "Downloads";
+"appCenter.toolbar.queue.help" = "Show downloads and installation queue";
+"appCenter.toolbar.more" = "More Actions";
+"appCenter.menu.installLocal" = "Install Local Package (.hap / .hsp)…";
+"appCenter.menu.showQueue" = "Show Downloads Queue";
+"appCenter.menu.importPreloadZip" = "Import Local Preload Archive (.zip)…";
+"appCenter.menu.catalogInfo" = "Catalog Info";
+"appCenter.catalogInfo.updated" = "Catalog Date: %@";
+"appCenter.catalogInfo.source.bundled" = "Source: Built-in";
+"appCenter.catalogInfo.source.cached" = "Source: Local Cache";
+"appCenter.catalogInfo.source.synced" = "Source: Synced Online";
+
+"appCenter.pill.pcNative" = "PC Native";
+"appCenter.pill.universal" = "Universal";
+"appCenter.pill.localArchive" = "Local Archive";
+
+"appCenter.featured.seeAll" = "See All";
+
+"appCenter.action.get" = "Get";
+"appCenter.action.update" = "Update";
+"appCenter.action.open" = "Open";
+"appCenter.action.retry" = "Retry";
+"appCenter.action.cancel" = "Cancel";
+"appCenter.action.remove" = "Remove";
+"appCenter.action.details" = "Details…";
+"appCenter.action.uninstall" = "Uninstall";
+"appCenter.action.updateAll" = "Update All (%d)";
+"appCenter.action.copyBundleID" = "Copy Bundle ID";
+"appCenter.action.copied" = "Copied";
+
+"appCenter.unavailable.install.sideloadDisabled" = "Enable App Installation in Settings to install apps.";
+"appCenter.unavailable.install.vmStopped" = "Start MateBook Pro to install apps.";
+"appCenter.unavailable.install.vmPaused" = "Resume MateBook Pro to install apps.";
+"appCenter.unavailable.install.guestInOOBE" = "Finish HarmonyOS setup to install apps.";
+"appCenter.unavailable.open.sideloadDisabled" = "Enable App Installation in Settings to open apps.";
+"appCenter.unavailable.open.vmStopped" = "Start MateBook Pro to open this app.";
+"appCenter.unavailable.open.vmPaused" = "Resume MateBook Pro to open this app.";
+"appCenter.unavailable.open.guestInOOBE" = "Finish HarmonyOS setup to open this app.";
+"appCenter.unavailable.vmStarting" = "Waiting for MateBook Pro to finish starting…";
+
+"appCenter.state.queued" = "Queued";
+"appCenter.state.downloading" = "Downloading";
+"appCenter.state.verifying" = "Verifying";
+"appCenter.state.installing" = "Installing";
+"appCenter.state.failed" = "Failed";
+
+"appCenter.banner.sideloadDisabled.title" = "App Installation Is Disabled";
+"appCenter.banner.sideloadDisabled.body" = "Enable App Installation in Settings → Devices & Sharing and restart MateBook Pro to install apps.";
+"appCenter.banner.sideloadDisabled.action" = "Open Settings…";
+
+"appCenter.installed.section.updates" = "Updates Available";
+"appCenter.installed.section.queue" = "Active & Queued";
+"appCenter.installed.section.installed" = "Installed Apps";
+"appCenter.installed.cachedCaption" = "Showing last synced status while MateBook Pro was running.";
+"appCenter.installed.emptyTitle" = "No Installed Apps Yet";
+"appCenter.installed.emptyDetail" = "Browse Featured, PC Native, or Universal apps to install official HarmonyOS apps.";
+"appCenter.installed.versionTransition" = "%@ → %@";
+
+"appCenter.deviceType.2in1" = "2-in-1";
+"appCenter.deviceType.tablet" = "Tablet";
+"appCenter.deviceType.phone" = "Phone";
+"appCenter.deviceType.car" = "Car";
+
+"appCenter.detail.info.ratings" = "Ratings";
+"appCenter.detail.info.installs" = "Installs";
+"appCenter.detail.info.category" = "Category";
+"appCenter.detail.info.age" = "Age";
+"appCenter.detail.info.size" = "Size";
+"appCenter.detail.developer" = "Developer";
+"appCenter.inspector.packageInfo" = "Package Information";
+"appCenter.inspector.screenshots" = "Previews";
+"appCenter.inspector.screenshotPreview.help" = "Click to preview screenshot";
+"appCenter.inspector.screenshotCounter" = "%d / %d";
+"appCenter.inspector.previousScreenshot" = "Previous Screenshot";
+"appCenter.inspector.nextScreenshot" = "Next Screenshot";
+"appCenter.inspector.screenshotLoadFailed" = "Screenshot unavailable";
+"appCenter.inspector.about" = "About";
+"appCenter.inspector.showMore" = "Show More";
+"appCenter.inspector.showLess" = "Show Less";
+"appCenter.inspector.ratingCount.help" = "%@ ratings";
+"appCenter.inspector.ageRating" = "%d+";
+"appCenter.inspector.viewInAppGallery" = "View in AppGallery";
+"appCenter.inspector.privacyPolicy" = "Privacy Policy";
+"appCenter.inspector.icpFiling" = "ICP Filing";
+"appCenter.inspector.version" = "Version";
+"appCenter.inspector.installedFootprint" = "Installed Size";
+"appCenter.inspector.modules" = "Packages";
+"appCenter.inspector.modulesSummary" = "%d files (%d .hap, %d .hsp)";
+"appCenter.inspector.modulesHapOnly" = "%d .hap file(s)";
+"appCenter.inspector.compatibility" = "Compatibility";
+"appCenter.inspector.compatibilityValue" = "HarmonyOS API %d+ · %@";
+"appCenter.inspector.compatibilityAPIOnly" = "HarmonyOS API %d+";
+"appCenter.inspector.signature" = "Signature";
+"appCenter.inspector.signaturePending" = "Official Huawei signature · SHA-256 verified on download";
+"appCenter.inspector.signatureVerified" = "Official Huawei signature · SHA-256 verified";
+"appCenter.inspector.bundleID" = "Bundle ID";
+"appCenter.inspector.sourceArchive" = "Source Archive";
+"appCenter.inspector.uninstallDialog.title" = "Uninstall %@?";
+"appCenter.inspector.uninstallDialog.message" = "This removes %@ and its local app data from MateBook Pro.";
+"appCenter.inspector.uninstallDialog.confirm" = "Uninstall";
+
+"appCenter.queue.title" = "App Downloads & Queue";
+"appCenter.queue.empty" = "No active downloads or queued installs.";
+"appCenter.queue.retryAll" = "Retry All";
+"appCenter.queue.clearFailed" = "Clear Failed";
+
+"appCenter.panel.localZip.title" = "Import Local HarmonyOS Preload Archive";
+"appCenter.panel.localZip.message" = "Select an official Huawei update_full_preload_*.zip archive to install matching apps without downloading.";
+"appCenter.localZip.matchedBanner" = "Attached local archive (%@) — %d compatible app(s) ready without downloading.";
+"appCenter.localZip.unmatchedError" = "This .zip file does not match any supported official HarmonyOS preload archive.";
+"appCenter.notice.uninstalled" = "Uninstalled %@.";
+"appCenter.error.launchFailed" = "Failed to open %@: %@";
+"appCenter.error.uninstallFailed" = "Failed to uninstall %@: %@";
+"appCenter.oobeManualWarning.title" = "HarmonyOS Setup Not Finished";
+"appCenter.oobeManualWarning.message" = "Installing a package before reaching the desktop may trigger a system prompt over the setup wizard. Continue anyway?";
+"appCenter.oobeManualWarning.installNow" = "Install Anyway";
