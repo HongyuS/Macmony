@@ -256,6 +256,386 @@ public struct TrackpadScrollFilter: Sendable {
     private var lastPreciseScrollNs: UInt64 = 0
 }
 
+/// Gates indirect Mac trackpad multi-finger forwarding onto `MINPUT_DEV_TOUCHPAD` (`/dev/input/event4`)
+/// so stationary 2-finger taps and 2-finger physical clicks NEVER synthesize a duplicate `BTN_RIGHT`
+/// inside HarmonyOS `libinput` alongside macOS AppKit's `rightMouseDown`/`rightMouseUp` on `event3`,
+/// while real 2-finger scrolls/pinches and 3+/4-finger gestures engage seamlessly.
+public struct IndirectTouchpadRouter: @unchecked Sendable {
+    /// Minimum 2-finger travel (in `event4` `40 units/mm` space) before forwarding contacts to `event4`.
+    /// `80` units = `2.0 mm`, comfortably above `libinput`'s `1.3 mm` (`52` unit) tap-motion threshold so
+    /// once a 2-finger gesture enters `event4`, `libinput` immediately leaves tap state and can never
+    /// emit a spurious `BTN_RIGHT` on finger release (even on sloppy taps or trailing grazes).
+    public static let twoFingerMotionThresholdUnits: Int32 = 80
+
+    public struct TouchSample {
+        public let key: AnyHashable
+        public let x: Int32
+        public let y: Int32
+
+        public init(key: AnyHashable, x: Int32, y: Int32) {
+            self.key = key
+            self.x = x
+            self.y = y
+        }
+    }
+
+    private struct TrackedFinger {
+        let slot: Int32
+        var trackingID: Int32
+        var initialX: Int32
+        var initialY: Int32
+        var x: Int32
+        var y: Int32
+        var announced: Bool
+    }
+
+    private var contacts: [AnyHashable: TrackedFinger] = [:]
+    private var nextTrackingID: Int32 = 1
+    private var reportedFingerCount: Int = 0
+    private var twoFingerAnchorTimestamp: TimeInterval?
+    private var lastEmittedTimestamp: TimeInterval?
+    public private(set) var gestureEngaged: Bool = false
+    public private(set) var suppressedByMouseButton: Bool = false
+
+    public init() {}
+
+    public func isTracking(_ key: AnyHashable) -> Bool {
+        contacts[key] != nil
+    }
+
+    private func allocateSlot() -> Int32? {
+        let used = Set(contacts.values.map(\.slot))
+        for slot in 0..<LinuxInputCode.touchpadMaxSlots where !used.contains(slot) {
+            return slot
+        }
+        return nil
+    }
+
+    private mutating func allocateTrackingID() -> Int32 {
+        let id = nextTrackingID
+        nextTrackingID = (nextTrackingID >= 65_535) ? 1 : (nextTrackingID + 1)
+        return id
+    }
+
+    private mutating func computeDeltaTenthsMs(
+        for timestamp: TimeInterval,
+        resetAfter: Bool,
+        isGestureStart: Bool = false
+    ) -> UInt16 {
+        defer {
+            lastEmittedTimestamp = resetAfter ? nil : timestamp
+        }
+        guard !isGestureStart, let prev = lastEmittedTimestamp else {
+            return 0
+        }
+        return InputEventBuilder.encodeDeltaTenthsMs(timestamp - prev)
+    }
+
+    /// Suppresses 2-finger `event4` activation while a mouse button is pressed on `event3`
+    /// (preventing slight finger wiggle during a Force Touch 2-finger click from engaging `event4`),
+    /// and cleanly releases any already-engaged `event4` gesture.
+    public mutating func noteMouseButtonDown(scrollFilter: inout TrackpadScrollFilter) -> [InputPacket] {
+        if !contacts.isEmpty {
+            suppressedByMouseButton = true
+        }
+        guard gestureEngaged else { return [] }
+        return releaseEngagedGesture(timestamp: nil, scrollFilter: &scrollFilter, keepTrackedFingers: true)
+    }
+
+    /// Clears button-based suppression once no mouse buttons remain pressed and fewer than 2 fingers touch.
+    public mutating func noteAllMouseButtonsUp() {
+        if contacts.count < 2 {
+            suppressedByMouseButton = false
+        }
+    }
+
+    /// Releases all active `event4` contacts and resets router state.
+    public mutating func cancelAll(scrollFilter: inout TrackpadScrollFilter) -> [InputPacket] {
+        let packets = releaseEngagedGesture(timestamp: nil, scrollFilter: &scrollFilter, keepTrackedFingers: false)
+        contacts.removeAll()
+        twoFingerAnchorTimestamp = nil
+        lastEmittedTimestamp = nil
+        suppressedByMouseButton = false
+        scrollFilter.cancelGesture()
+        return packets
+    }
+
+    private mutating func releaseEngagedGesture(
+        timestamp: TimeInterval?,
+        scrollFilter: inout TrackpadScrollFilter,
+        keepTrackedFingers: Bool
+    ) -> [InputPacket] {
+        var releasedSlots: [Int32] = []
+        for key in contacts.keys {
+            if var state = contacts[key], state.announced {
+                releasedSlots.append(state.slot)
+                state.announced = false
+                state.trackingID = allocateTrackingID()
+                state.initialX = state.x
+                state.initialY = state.y
+                if keepTrackedFingers {
+                    contacts[key] = state
+                }
+            }
+        }
+        let wasEngaged = gestureEngaged
+        gestureEngaged = false
+        twoFingerAnchorTimestamp = nil
+        let prevCount = reportedFingerCount
+        reportedFingerCount = 0
+        scrollFilter.noteIndirectTouches(activeCount: keepTrackedFingers ? contacts.count : 0, gestureActive: false)
+        let delta: UInt16
+        if let ts = timestamp {
+            delta = computeDeltaTenthsMs(for: ts, resetAfter: true)
+        } else {
+            lastEmittedTimestamp = nil
+            delta = 0
+        }
+        guard wasEngaged || !releasedSlots.isEmpty || prevCount > 0 else { return [] }
+        return InputEventBuilder.touchpadFrame(
+            activeContacts: [],
+            releasedSlots: releasedSlots.sorted(),
+            previousFingerCount: prevCount,
+            deltaTenthsMs: delta
+        )
+    }
+
+    /// Processes a snapshot of active indirect trackpad touches and returns zero or more
+    /// `MINPUT_DEV_TOUCHPAD` MT Type-B packet frames to forward.
+    public mutating func processTouches(
+        _ activeTouches: [TouchSample],
+        timestamp: TimeInterval,
+        cancelled: Bool,
+        hasPressedMouseButton: Bool,
+        scrollFilter: inout TrackpadScrollFilter
+    ) -> [[InputPacket]] {
+        if cancelled || activeTouches.isEmpty {
+            let pkt = cancelAll(scrollFilter: &scrollFilter)
+            return pkt.isEmpty ? [] : [pkt]
+        }
+
+        let prevContactCount = contacts.count
+        var activeByKey: [AnyHashable: TouchSample] = [:]
+        activeByKey.reserveCapacity(activeTouches.count)
+        for sample in activeTouches {
+            activeByKey[sample.key] = sample
+        }
+
+        var releasedSlots: [Int32] = []
+        for (key, state) in contacts where activeByKey[key] == nil {
+            if state.announced {
+                releasedSlots.append(state.slot)
+            }
+            contacts.removeValue(forKey: key)
+        }
+
+        var anyPositionChanged = false
+        for (key, sample) in activeByKey {
+            if var existing = contacts[key] {
+                if existing.x != sample.x || existing.y != sample.y {
+                    anyPositionChanged = true
+                    existing.x = sample.x
+                    existing.y = sample.y
+                    contacts[key] = existing
+                }
+            } else if let slot = allocateSlot() {
+                anyPositionChanged = true
+                contacts[key] = TrackedFinger(
+                    slot: slot,
+                    trackingID: allocateTrackingID(),
+                    initialX: sample.x,
+                    initialY: sample.y,
+                    x: sample.x,
+                    y: sample.y,
+                    announced: false
+                )
+            }
+        }
+
+        // Keep 1-finger cursor motion pixel-exact on MINPUT_DEV_MOUSE; exit event4 immediately on 2->1 lift.
+        if contacts.count < 2 {
+            if !hasPressedMouseButton {
+                suppressedByMouseButton = false
+            }
+            twoFingerAnchorTimestamp = nil
+            guard gestureEngaged || !releasedSlots.isEmpty || reportedFingerCount > 0 else {
+                scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: false)
+                return []
+            }
+            for key in contacts.keys {
+                if var state = contacts[key], state.announced {
+                    releasedSlots.append(state.slot)
+                    state.announced = false
+                    state.trackingID = allocateTrackingID()
+                    state.initialX = state.x
+                    state.initialY = state.y
+                    contacts[key] = state
+                }
+            }
+            gestureEngaged = false
+            let prevCount = reportedFingerCount
+            reportedFingerCount = 0
+            scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: false)
+            let delta = computeDeltaTenthsMs(for: timestamp, resetAfter: true)
+            let packets = InputEventBuilder.touchpadFrame(
+                activeContacts: [],
+                releasedSlots: releasedSlots.sorted(),
+                previousFingerCount: prevCount,
+                deltaTenthsMs: delta
+            )
+            return packets.isEmpty ? [] : [packets]
+        }
+
+        if suppressedByMouseButton || hasPressedMouseButton {
+            suppressedByMouseButton = true
+            scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: false)
+            return []
+        }
+
+        // When transitioning from 0/1 finger into a 2-finger candidate set (e.g. cursor moved with
+        // 1 finger onto a Dock icon, then a 2nd finger landed to right-click), re-anchor BOTH
+        // fingers at displacement 0 so prior 1-finger travel cannot falsely trigger scroll mode.
+        if !gestureEngaged && contacts.count == 2 && (prevContactCount < 2 || twoFingerAnchorTimestamp == nil) {
+            for key in contacts.keys {
+                if var state = contacts[key] {
+                    state.initialX = state.x
+                    state.initialY = state.y
+                    contacts[key] = state
+                }
+            }
+            twoFingerAnchorTimestamp = timestamp
+            scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: false)
+            return []
+        }
+
+        // Gate 2-finger event4 activation behind a 2.0 mm motion threshold (> libinput's 1.3 mm
+        // tap threshold). Stationary 2-finger taps/clicks send 0 packets to event4, eliminating
+        // duplicate BTN_RIGHT synthesis. 3+ finger gestures engage immediately.
+        let thresholdSq = Int64(Self.twoFingerMotionThresholdUnits) * Int64(Self.twoFingerMotionThresholdUnits)
+        var justEngagedTwoFingerMotion = false
+        if !gestureEngaged {
+            if contacts.count >= 3 {
+                gestureEngaged = true
+            } else {
+                var exceeded = false
+                for state in contacts.values {
+                    let dx = Int64(state.x - state.initialX)
+                    let dy = Int64(state.y - state.initialY)
+                    if dx * dx + dy * dy >= thresholdSq {
+                        exceeded = true
+                        break
+                    }
+                }
+                guard exceeded else {
+                    scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: false)
+                    return []
+                }
+                gestureEngaged = true
+                justEngagedTwoFingerMotion = true
+            }
+        }
+
+        scrollFilter.noteIndirectTouches(activeCount: contacts.count, gestureActive: true)
+
+        let sortedKeys = contacts.keys.sorted {
+            (contacts[$0]?.slot ?? 0) < (contacts[$1]?.slot ?? 0)
+        }
+
+        if justEngagedTwoFingerMotion {
+            // Emit Frame 1 at initial anchor positions (isNew=true) followed immediately by
+            // Frame 2 at current moved positions (>= 2.0 mm away) so libinput exits tap state
+            // on the very first move and can never emit a spurious BTN_RIGHT on finger release.
+            var anchorContacts: [InputEventBuilder.TouchpadContact] = []
+            var movedContacts: [InputEventBuilder.TouchpadContact] = []
+            anchorContacts.reserveCapacity(sortedKeys.count)
+            movedContacts.reserveCapacity(sortedKeys.count)
+            for key in sortedKeys {
+                guard var state = contacts[key] else { continue }
+                state.announced = true
+                contacts[key] = state
+                anchorContacts.append(
+                    InputEventBuilder.TouchpadContact(
+                        slot: state.slot,
+                        trackingID: state.trackingID,
+                        x: state.initialX,
+                        y: state.initialY,
+                        isNew: true
+                    )
+                )
+                movedContacts.append(
+                    InputEventBuilder.TouchpadContact(
+                        slot: state.slot,
+                        trackingID: state.trackingID,
+                        x: state.x,
+                        y: state.y,
+                        isNew: false
+                    )
+                )
+            }
+            let anchorFrame = InputEventBuilder.touchpadFrame(
+                activeContacts: anchorContacts,
+                releasedSlots: releasedSlots.sorted(),
+                previousFingerCount: reportedFingerCount,
+                deltaTenthsMs: 0
+            )
+            let dtFromAnchor = twoFingerAnchorTimestamp.map { timestamp - $0 }
+            let moveDelta = InputEventBuilder.encodeDeltaTenthsMs(dtFromAnchor)
+            lastEmittedTimestamp = timestamp
+            reportedFingerCount = movedContacts.count
+            let moveFrame = InputEventBuilder.touchpadFrame(
+                activeContacts: movedContacts,
+                releasedSlots: [],
+                previousFingerCount: anchorContacts.count,
+                deltaTenthsMs: moveDelta
+            )
+            var frames: [[InputPacket]] = []
+            if !anchorFrame.isEmpty { frames.append(anchorFrame) }
+            if !moveFrame.isEmpty { frames.append(moveFrame) }
+            return frames
+        }
+
+        var frameContacts: [InputEventBuilder.TouchpadContact] = []
+        frameContacts.reserveCapacity(sortedKeys.count)
+        var anyNewContact = false
+        for key in sortedKeys {
+            guard var state = contacts[key] else { continue }
+            let isNew = !state.announced
+            if isNew { anyNewContact = true }
+            state.announced = true
+            contacts[key] = state
+            frameContacts.append(
+                InputEventBuilder.TouchpadContact(
+                    slot: state.slot,
+                    trackingID: state.trackingID,
+                    x: state.x,
+                    y: state.y,
+                    isNew: isNew
+                )
+            )
+        }
+
+        // Skip redundant zero-delta frames when finger set and quantized positions are unchanged
+        // so libinput never sees spurious dx=0/dy=0 velocity dips during slow 2-finger scrolling.
+        if !anyPositionChanged && !anyNewContact && releasedSlots.isEmpty && reportedFingerCount == frameContacts.count {
+            return []
+        }
+
+        let deltaTenthsMs = computeDeltaTenthsMs(
+            for: timestamp,
+            resetAfter: false,
+            isGestureStart: (reportedFingerCount == 0)
+        )
+        let packets = InputEventBuilder.touchpadFrame(
+            activeContacts: frameContacts,
+            releasedSlots: releasedSlots.sorted(),
+            previousFingerCount: reportedFingerCount,
+            deltaTenthsMs: deltaTenthsMs
+        )
+        reportedFingerCount = frameContacts.count
+        return packets.isEmpty ? [] : [packets]
+    }
+}
+
 /// Computes the host-to-guest VSync phase-lead schedule delay so the guest compositor wakes up
 /// `phaseLeadMs` before the next `CAMetalDisplayLink` frame rather than immediately after a
 /// missed deadline, reducing `presentDelayMs` while keeping steady-state cadence locked to host ProMotion.
@@ -1589,18 +1969,8 @@ public final class DisplayMetalView: NSView {
     private var pressedKeys: Set<UInt16> = []
 
     // Indirect Mac trackpad multi-touch state (forwarded to MINPUT_DEV_TOUCHPAD = event4)
-    private struct TrackedTouchpadFinger {
-        let slot: Int32
-        var trackingID: Int32
-        var x: Int32
-        var y: Int32
-        var announced: Bool
-    }
-    private var touchpadContacts: [AnyHashable: TrackedTouchpadFinger] = [:]
+    private var touchpadRouter = IndirectTouchpadRouter()
     private var scrollFilter = TrackpadScrollFilter()
-    private var touchpadReportedFingerCount: Int = 0
-    private var nextTouchpadTrackingID: Int32 = 1
-    private var lastTouchpadEventTimestamp: TimeInterval?
 
     private var trackingArea: NSTrackingArea?
     private let observerBag = WindowObserverBag()
@@ -2521,6 +2891,10 @@ public final class DisplayMetalView: NSView {
         let mapped = pointerPixelCoordinates(for: event)
         guard mapped.insideContent else { return }
         hideHostCursorIfNeeded(force: true)
+        let cancelPackets = touchpadRouter.noteMouseButtonDown(scrollFilter: &scrollFilter)
+        if !cancelPackets.isEmpty {
+            onInputPackets?(cancelPackets)
+        }
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
         pressedMouseButtons.insert(LinuxInputCode.btnLeft)
@@ -2545,6 +2919,9 @@ public final class DisplayMetalView: NSView {
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
         pressedMouseButtons.remove(LinuxInputCode.btnLeft)
+        if pressedMouseButtons.isEmpty {
+            touchpadRouter.noteAllMouseButtonsUp()
+        }
         onInputPackets?(InputEventBuilder.pointerButton(x: mapped.x, y: mapped.y, code: LinuxInputCode.btnLeft, pressed: false))
     }
 
@@ -2553,6 +2930,10 @@ public final class DisplayMetalView: NSView {
         let mapped = pointerPixelCoordinates(for: event)
         guard mapped.insideContent else { return }
         hideHostCursorIfNeeded(force: true)
+        let cancelPackets = touchpadRouter.noteMouseButtonDown(scrollFilter: &scrollFilter)
+        if !cancelPackets.isEmpty {
+            onInputPackets?(cancelPackets)
+        }
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
         pressedMouseButtons.insert(LinuxInputCode.btnRight)
@@ -2577,6 +2958,9 @@ public final class DisplayMetalView: NSView {
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
         pressedMouseButtons.remove(LinuxInputCode.btnRight)
+        if pressedMouseButtons.isEmpty {
+            touchpadRouter.noteAllMouseButtonsUp()
+        }
         onInputPackets?(InputEventBuilder.pointerButton(x: mapped.x, y: mapped.y, code: LinuxInputCode.btnRight, pressed: false))
     }
 
@@ -2594,6 +2978,10 @@ public final class DisplayMetalView: NSView {
         let mapped = pointerPixelCoordinates(for: event)
         guard mapped.insideContent else { return }
         hideHostCursorIfNeeded(force: true)
+        let cancelPackets = touchpadRouter.noteMouseButtonDown(scrollFilter: &scrollFilter)
+        if !cancelPackets.isEmpty {
+            onInputPackets?(cancelPackets)
+        }
         let code = linuxMouseCode(forButtonNumber: event.buttonNumber)
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
@@ -2620,6 +3008,9 @@ public final class DisplayMetalView: NSView {
         lastPointerLocation = (mapped.x, mapped.y)
         hasLastPointerLocation = true
         pressedMouseButtons.remove(code)
+        if pressedMouseButtons.isEmpty {
+            touchpadRouter.noteAllMouseButtonsUp()
+        }
         onInputPackets?(InputEventBuilder.pointerButton(x: mapped.x, y: mapped.y, code: code, pressed: false))
     }
 
@@ -2675,20 +3066,6 @@ public final class DisplayMetalView: NSView {
         handleIndirectTrackpadTouches(with: event, cancelled: true)
     }
 
-    private func allocateTouchpadSlot() -> Int32? {
-        let used = Set(touchpadContacts.values.map(\.slot))
-        for slot in 0..<LinuxInputCode.touchpadMaxSlots where !used.contains(slot) {
-            return slot
-        }
-        return nil
-    }
-
-    private func allocateTouchpadTrackingID() -> Int32 {
-        let id = nextTouchpadTrackingID
-        nextTouchpadTrackingID = (nextTouchpadTrackingID >= 65_535) ? 1 : (nextTouchpadTrackingID + 1)
-        return id
-    }
-
     private func handleIndirectTrackpadTouches(with event: NSEvent, cancelled: Bool) {
         if cancelled {
             cancelActiveTouchpadTouches()
@@ -2700,168 +3077,38 @@ public final class DisplayMetalView: NSView {
             guard touch.type == .indirect else { return false }
             if !touch.isResting { return true }
             if let obj = touch.identity as? NSObject {
-                return touchpadContacts[AnyHashable(obj)] != nil
+                return touchpadRouter.isTracking(AnyHashable(obj))
             }
             return false
         }
-        var activeByKey: [AnyHashable: NSTouch] = [:]
-        activeByKey.reserveCapacity(touching.count)
+        var samples: [IndirectTouchpadRouter.TouchSample] = []
+        samples.reserveCapacity(touching.count)
         for touch in touching {
             if let obj = touch.identity as? NSObject {
-                activeByKey[AnyHashable(obj)] = touch
-            }
-        }
-
-        if activeByKey.isEmpty {
-            cancelActiveTouchpadTouches()
-            return
-        }
-
-        var releasedSlots: [Int32] = []
-        for (key, state) in touchpadContacts where activeByKey[key] == nil {
-            if state.announced {
-                releasedSlots.append(state.slot)
-            }
-            touchpadContacts.removeValue(forKey: key)
-        }
-
-        var anyPositionChanged = false
-        for (key, touch) in activeByKey {
-            let pos = InputEventBuilder.normalizedToTouchpad(
-                x: Double(touch.normalizedPosition.x),
-                y: Double(touch.normalizedPosition.y)
-            )
-            if var existing = touchpadContacts[key] {
-                if existing.x != pos.x || existing.y != pos.y {
-                    anyPositionChanged = true
-                    existing.x = pos.x
-                    existing.y = pos.y
-                    touchpadContacts[key] = existing
-                }
-            } else if let slot = allocateTouchpadSlot() {
-                anyPositionChanged = true
-                touchpadContacts[key] = TrackedTouchpadFinger(
-                    slot: slot,
-                    trackingID: allocateTouchpadTrackingID(),
-                    x: pos.x,
-                    y: pos.y,
-                    announced: false
+                let pos = InputEventBuilder.normalizedToTouchpad(
+                    x: Double(touch.normalizedPosition.x),
+                    y: Double(touch.normalizedPosition.y)
                 )
+                samples.append(.init(key: AnyHashable(obj), x: pos.x, y: pos.y))
             }
         }
 
-        // Keep 1-finger cursor movement pixel-exact on MINPUT_DEV_MOUSE; enter native evdev
-        // touchpad gesture mode ONLY while 2+ fingers are down (scroll, pinch, 3/4-finger swipe).
-        // Immediately end the event4 gesture on a 2->1 finger lift so HarmonyOS libinput never
-        // receives 1-finger BTN_TOOL_FINGER touchpad pointer moves that would desync the cursor
-        // from MINPUT_DEV_MOUSE.
-        if touchpadContacts.count < 2 {
-            let wasGestureActive = scrollFilter.touchpadGestureActive
-            scrollFilter.noteIndirectTouches(activeCount: touchpadContacts.count, gestureActive: false)
-            guard wasGestureActive else { return }
-
-            for key in touchpadContacts.keys {
-                if var state = touchpadContacts[key], state.announced {
-                    releasedSlots.append(state.slot)
-                    state.announced = false
-                    state.trackingID = allocateTouchpadTrackingID()
-                    touchpadContacts[key] = state
-                }
-            }
-            let prevCount = touchpadReportedFingerCount
-            touchpadReportedFingerCount = 0
-            let deltaTenthsMs = computeTouchpadDeltaTenthsMs(for: event.timestamp, resetAfter: true)
-            let packets = InputEventBuilder.touchpadFrame(
-                activeContacts: [],
-                releasedSlots: releasedSlots.sorted(),
-                previousFingerCount: prevCount,
-                deltaTenthsMs: deltaTenthsMs
-            )
-            if !packets.isEmpty {
-                onInputPackets?(packets)
-            }
-            return
-        }
-
-        scrollFilter.noteIndirectTouches(activeCount: touchpadContacts.count, gestureActive: true)
-
-        var frameContacts: [InputEventBuilder.TouchpadContact] = []
-        frameContacts.reserveCapacity(touchpadContacts.count)
-        let sortedKeys = touchpadContacts.keys.sorted {
-            (touchpadContacts[$0]?.slot ?? 0) < (touchpadContacts[$1]?.slot ?? 0)
-        }
-        var anyNewContact = false
-        for key in sortedKeys {
-            guard var state = touchpadContacts[key] else { continue }
-            let isNew = !state.announced
-            if isNew { anyNewContact = true }
-            state.announced = true
-            touchpadContacts[key] = state
-            frameContacts.append(
-                InputEventBuilder.TouchpadContact(
-                    slot: state.slot,
-                    trackingID: state.trackingID,
-                    x: state.x,
-                    y: state.y,
-                    isNew: isNew
-                )
-            )
-        }
-
-        // Skip redundant zero-delta frames when finger set and quantized positions are unchanged
-        // so libinput never sees spurious dx=0/dy=0 velocity dips during slow 2-finger scrolling.
-        if !anyPositionChanged && !anyNewContact && releasedSlots.isEmpty && touchpadReportedFingerCount == frameContacts.count {
-            return
-        }
-
-        let deltaTenthsMs = computeTouchpadDeltaTenthsMs(
-            for: event.timestamp,
-            resetAfter: false,
-            isGestureStart: (touchpadReportedFingerCount == 0)
+        let frames = touchpadRouter.processTouches(
+            samples,
+            timestamp: event.timestamp,
+            cancelled: false,
+            hasPressedMouseButton: !pressedMouseButtons.isEmpty,
+            scrollFilter: &scrollFilter
         )
-        let packets = InputEventBuilder.touchpadFrame(
-            activeContacts: frameContacts,
-            releasedSlots: releasedSlots.sorted(),
-            previousFingerCount: touchpadReportedFingerCount,
-            deltaTenthsMs: deltaTenthsMs
-        )
-        touchpadReportedFingerCount = frameContacts.count
-        if !packets.isEmpty {
+        for packets in frames where !packets.isEmpty {
             onInputPackets?(packets)
         }
     }
 
-    private func computeTouchpadDeltaTenthsMs(
-        for timestamp: TimeInterval,
-        resetAfter: Bool,
-        isGestureStart: Bool = false
-    ) -> UInt16 {
-        defer {
-            lastTouchpadEventTimestamp = resetAfter ? nil : timestamp
-        }
-        guard !isGestureStart, let prev = lastTouchpadEventTimestamp else {
-            return 0
-        }
-        return InputEventBuilder.encodeDeltaTenthsMs(timestamp - prev)
-    }
-
     private func cancelActiveTouchpadTouches() {
-        let wasActive = scrollFilter.touchpadGestureActive
-        let releasedSlots = touchpadContacts.values.filter(\.announced).map(\.slot).sorted()
-        touchpadContacts.removeAll()
-        scrollFilter.cancelGesture()
-        lastTouchpadEventTimestamp = nil
-        let prevCount = touchpadReportedFingerCount
-        touchpadReportedFingerCount = 0
-        if wasActive {
-            let packets = InputEventBuilder.touchpadFrame(
-                activeContacts: [],
-                releasedSlots: releasedSlots,
-                previousFingerCount: prevCount
-            )
-            if !packets.isEmpty {
-                onInputPackets?(packets)
-            }
+        let packets = touchpadRouter.cancelAll(scrollFilter: &scrollFilter)
+        if !packets.isEmpty {
+            onInputPackets?(packets)
         }
     }
 

@@ -2057,6 +2057,117 @@ struct DisplayTests {
         let thumbSz = (try FileManager.default.attributesOfItem(atPath: thumbURL.path)[.size] as? NSNumber)?.intValue ?? 0
         #expect(thumbSz > 0 && thumbSz < fullSz)
     }
+
+    @Test("IndirectTouchpadRouter prevents duplicate 2-finger tap/click BTN_RIGHT while preserving 2-finger scroll and 3-finger gestures")
+    func indirectTouchpadRouterPreventsDoubleRightClick() {
+        var router = IndirectTouchpadRouter()
+        var filter = TrackpadScrollFilter()
+
+        // 1. Stationary 2-finger tap (Tap-to-Click right-click) -> ZERO packets emitted to event4!
+        let tapDown = router.processTouches(
+            [.init(key: "f1", x: 1000, y: 1000), .init(key: "f2", x: 1400, y: 1000)],
+            timestamp: 1.000,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(tapDown.isEmpty)
+        #expect(router.gestureEngaged == false)
+        // Small sub-threshold micro-jitter (0.5 mm = 20 units < 80 units) stays quiet
+        let tapJitter = router.processTouches(
+            [.init(key: "f1", x: 1015, y: 1010), .init(key: "f2", x: 1412, y: 1008)],
+            timestamp: 1.020,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(tapJitter.isEmpty)
+        #expect(router.gestureEngaged == false)
+        let tapUp = router.processTouches([], timestamp: 1.050, cancelled: false, hasPressedMouseButton: false, scrollFilter: &filter)
+        #expect(tapUp.isEmpty)
+        #expect(router.gestureEngaged == false)
+
+        // 2. 1-finger move onto Dock icon followed by 2nd finger landing + physical rightMouseDown click
+        //    -> re-anchors finger 1 at 2-finger entry and stays suppressed even if fingers wiggle > 2.0 mm during click!
+        _ = router.processTouches([.init(key: "f1", x: 500, y: 500)], timestamp: 2.000, cancelled: false, hasPressedMouseButton: false, scrollFilter: &filter)
+        _ = router.processTouches([.init(key: "f1", x: 2400, y: 2000)], timestamp: 2.050, cancelled: false, hasPressedMouseButton: false, scrollFilter: &filter)
+        let secondLands = router.processTouches(
+            [.init(key: "f1", x: 2400, y: 2000), .init(key: "f2", x: 2800, y: 2000)],
+            timestamp: 2.080,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(secondLands.isEmpty)
+        #expect(router.gestureEngaged == false)
+        let cancelOnClick = router.noteMouseButtonDown(scrollFilter: &filter)
+        #expect(cancelOnClick.isEmpty)
+        let wiggleWhileClicking = router.processTouches(
+            [.init(key: "f1", x: 2400, y: 2120), .init(key: "f2", x: 2800, y: 2120)],
+            timestamp: 2.110,
+            cancelled: false,
+            hasPressedMouseButton: true,
+            scrollFilter: &filter
+        )
+        #expect(wiggleWhileClicking.isEmpty)
+        #expect(router.gestureEngaged == false)
+        router.noteAllMouseButtonsUp()
+        let liftAfterClick = router.processTouches([], timestamp: 2.160, cancelled: false, hasPressedMouseButton: false, scrollFilter: &filter)
+        #expect(liftAfterClick.isEmpty)
+
+        // 3. Real 2-finger scroll crossing 2.0 mm (80 units) emits [anchorFrame, moveFrame] immediately
+        //    so libinput exits tap state cleanly and streams subsequent frames with hardware dt.
+        let scrollStart = router.processTouches(
+            [.init(key: "f1", x: 1000, y: 1500), .init(key: "f2", x: 1500, y: 1500)],
+            timestamp: 3.000,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(scrollStart.isEmpty)
+        let scrollCross = router.processTouches(
+            [.init(key: "f1", x: 1000, y: 1420), .init(key: "f2", x: 1500, y: 1420)],
+            timestamp: 3.012,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(scrollCross.count == 2)
+        #expect(router.gestureEngaged == true)
+        #expect(filter.touchpadGestureActive == true)
+        // Frame 1 announces anchor positions (1500), Frame 2 moves >= 80 units to 1420 with dt = 120 (12 ms)
+        #expect(scrollCross[0].contains { $0.evCode == LinuxInputCode.absMTPositionY && $0.evValue == 1500 })
+        #expect(scrollCross[1].contains { $0.evCode == LinuxInputCode.absMTPositionY && $0.evValue == 1420 })
+        #expect(scrollCross[1].last?.reserved == 120)
+
+        // Duplicate zero-delta frame while scrolling is skipped
+        let scrollDup = router.processTouches(
+            [.init(key: "f1", x: 1000, y: 1420), .init(key: "f2", x: 1500, y: 1420)],
+            timestamp: 3.020,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(scrollDup.isEmpty)
+
+        // Lifting fingers releases all slots cleanly
+        let scrollEnd = router.processTouches([], timestamp: 3.040, cancelled: false, hasPressedMouseButton: false, scrollFilter: &filter)
+        #expect(scrollEnd.count == 1)
+        #expect(router.gestureEngaged == false)
+        #expect(filter.touchpadGestureActive == false)
+
+        // 4. 3-finger gesture engages immediately without waiting for motion threshold
+        let threeFinger = router.processTouches(
+            [.init(key: "a", x: 800, y: 1000), .init(key: "b", x: 1200, y: 1000), .init(key: "c", x: 1600, y: 1000)],
+            timestamp: 4.000,
+            cancelled: false,
+            hasPressedMouseButton: false,
+            scrollFilter: &filter
+        )
+        #expect(threeFinger.count == 1)
+        #expect(router.gestureEngaged == true)
+        #expect(threeFinger[0].contains { $0.evCode == LinuxInputCode.btnToolTripletap && $0.evValue == 1 })
+    }
 }
 
 @MainActor
