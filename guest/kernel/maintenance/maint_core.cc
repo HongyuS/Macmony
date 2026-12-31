@@ -4461,4 +4461,87 @@ bool run_upgrade_runtime(const fs::path& mnt_dir,
     return true;
 }
 
+namespace {
+
+bool clear_directory_contents(const fs::path& dir, std::string& err) {
+    struct stat st {};
+    if (::lstat(dir.c_str(), &st) != 0) {
+        if (errno == ENOENT) {
+            return ensure_dirs(dir, err);
+        }
+        err = "lstat(" + dir.string() + "): " + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (::unlink(dir.c_str()) != 0 && errno != ENOENT) {
+            err = "unlink(" + dir.string() + "): " + std::strerror(errno);
+            return false;
+        }
+        return ensure_dirs(dir, err);
+    }
+
+    std::error_code ec;
+    std::vector<fs::path> children;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        children.push_back(entry.path());
+    }
+    if (ec) {
+        ::chmod(dir.c_str(), 0700);
+        ec.clear();
+        children.clear();
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            children.push_back(entry.path());
+        }
+        if (ec) {
+            err = "directory_iterator(" + dir.string() + "): " + ec.message();
+            return false;
+        }
+    }
+    for (const auto& child : children) {
+        if (!remove_tree_safe(child, err)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool run_rebuild_base(const fs::path& mnt_dir, std::string& err) {
+    fs::path root = mnt_dir / "root";
+    std::error_code ec;
+    if (!fs::is_directory(root / "system", ec) ||
+        !fs::is_directory(root / "vendor", ec) ||
+        !fs::is_regular_file(mnt_dir / "msh", ec)) {
+        err = "rebuild-base requires an existing provisioned HarmonyOS rootfs at " + mnt_dir.string();
+        return false;
+    }
+
+    emit_progress("rebuild_base", 25, "Resetting mutable user and runtime state on factory snapshot");
+    const std::array<fs::path, 8> clean_dirs = {
+        root / "data",
+        root / "tmp",
+        root / "log",
+        root / "storage",
+        root / "mnt" / "sandbox",
+        root / "mnt" / "data",
+        root / "dev" / "msh_shaders",
+        mnt_dir / "run",
+    };
+    for (const auto& dir : clean_dirs) {
+        if (!clear_directory_contents(dir, err)) return false;
+    }
+    if (!remove_tree_safe(mnt_dir / ".maint-tmp", err)) return false;
+
+    if (!prepare_rootfs_skeleton(root, mnt_dir, err)) return false;
+    if (!ensure_dirs(root / "data" / "log", err)) return false;
+    ::chmod((root / "tmp").c_str(), 01777);
+    ::chmod((root / "dev" / "msh_shaders").c_str(), 01777);
+    if (!provision_msh_tee(root, err)) return false;
+
+    emit_progress("rebuild_base", 50, "Verifying rebuilt factory snapshot");
+    bool has_llm = path_exists_no_follow(root / std::string(kDefaultLlmSkipPath.substr(1)));
+    if (!verify_provisioned_rootfs(mnt_dir, has_llm, err)) return false;
+
+    return true;
+}
+
 }  // namespace macmony::maint

@@ -172,6 +172,7 @@ case "$MAINT_OP" in
         fi
 
         emit_progress "verify_fsck" 95 "Unmounting and verifying ext4 filesystem"
+        sync
         /bin/fstrim /mnt/rootfs 2>/dev/null || true
         sync
         if ! umount /mnt/rootfs 2>/tmp/maint.err; then
@@ -216,6 +217,7 @@ case "$MAINT_OP" in
         fi
 
         emit_progress "verify_fsck" 95 "Unmounting and verifying ext4 filesystem"
+        sync
         /bin/fstrim /mnt/rootfs 2>/dev/null || true
         sync
         if ! umount /mnt/rootfs 2>/tmp/maint.err; then
@@ -238,6 +240,7 @@ case "$MAINT_OP" in
         ROOT_MOUNTED=1
 
         emit_progress "trim" 45 "Reclaiming unused disk blocks"
+        sync
         FSTRIM_OUT="$(/bin/fstrim -v /mnt/rootfs 2>&1)"
         FSTRIM_RC=$?
         if [ -n "$FSTRIM_OUT" ]; then
@@ -263,6 +266,45 @@ case "$MAINT_OP" in
         succeed_and_poweroff --trimmed-bytes "$TRIMMED_BYTES" --omit-runtime-version
         ;;
 
+    rebuild-base)
+        emit_progress "mount" 10 "Mounting factory snapshot clone"
+        if ! mount -t ext4 -o rw,user_xattr "$MAINT_DISK" /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "mount ext4 failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=1
+
+        if ! /bin/macmony_maint rebuild-base --mnt /mnt/rootfs 2>/tmp/maint.err; then
+            ERR_DETAIL="$(cat /tmp/maint.err 2>/dev/null | tr '\n' ' ')"
+            fail_and_poweroff "${ERR_DETAIL:-rebuild-base failed}"
+        fi
+
+        emit_progress "trim" 65 "Reclaiming unused blocks on factory snapshot"
+        sync
+        FSTRIM_OUT="$(/bin/fstrim -v /mnt/rootfs 2>&1)"
+        FSTRIM_RC=$?
+        if [ -n "$FSTRIM_OUT" ]; then
+            printf '%s\n' "$FSTRIM_OUT"
+        fi
+        if [ "$FSTRIM_RC" -ne 0 ]; then
+            LAST_LINE="$(printf '%s\n' "$FSTRIM_OUT" | tail -n 1)"
+            fail_and_poweroff "fstrim failed (rc=${FSTRIM_RC}): ${LAST_LINE}"
+        fi
+        TRIMMED_BYTES="$(printf '%s\n' "$FSTRIM_OUT" | /bin/macmony_maint parse-fstrim 2>/tmp/maint.err)" || \
+            fail_and_poweroff "$(cat /tmp/maint.err 2>/dev/null || echo 'failed to parse fstrim output')"
+
+        emit_progress "verify_fsck" 88 "Verifying factory snapshot integrity"
+        sync
+        if ! umount /mnt/rootfs 2>/tmp/maint.err; then
+            fail_and_poweroff "umount /mnt/rootfs failed: $(cat /tmp/maint.err 2>/dev/null)"
+        fi
+        ROOT_MOUNTED=0
+        blockdev --flushbufs "$MAINT_DISK" 2>/dev/null || true
+        sync
+        run_e2fsck_ro_strict
+        emit_progress "done" 100 "Factory snapshot rebuilt cleanly"
+        succeed_and_poweroff --trimmed-bytes "$TRIMMED_BYTES" --omit-runtime-version
+        ;;
+
     upgrade-runtime)
         if [ "$PAYLOAD_MOUNTED" -ne 1 ] || [ ! -f /mnt/payload/payload.tar.zst ]; then
             fail_and_poweroff "payload VirtioFS share or payload.tar.zst is missing"
@@ -285,6 +327,7 @@ case "$MAINT_OP" in
         fi
 
         emit_progress "verify_fsck" 90 "Unmounting and verifying ext4 filesystem"
+        sync
         /bin/fstrim /mnt/rootfs 2>/dev/null || true
         sync
         if ! umount /mnt/rootfs 2>/tmp/maint.err; then

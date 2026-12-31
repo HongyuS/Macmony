@@ -1422,6 +1422,122 @@ void test_upgrade_firmware_and_provision_end_to_end() {
     CHECK(err.find("2in1") != std::string::npos);
 }
 
+void test_rebuild_base_cleans_user_data_and_preserves_system_invariants() {
+    TempDirGuard tmp("maint-rebuild-base");
+    std::string err;
+
+    // 1. Must reject empty/unprovisioned mount directory before mutating anything.
+    fs::path empty_mnt = tmp.path / "empty_mnt";
+    fs::create_directories(empty_mnt);
+    CHECK(!run_rebuild_base(empty_mnt, err));
+    CHECK(err.find("rebuild-base requires") != std::string::npos);
+
+    // 2. Provision a full valid rootfs first, then populate user/runtime state.
+    fs::path mnt = tmp.path / "mnt";
+    fs::path fw_dir = tmp.path / "fw";
+    fs::create_directories(mnt);
+    fs::create_directories(fw_dir);
+
+    auto init_elf = build_minimal_elf64_aarch64({0xD503201Fu, 0xD65F03C0u});
+    auto musl_bytes = build_minimal_elf64_aarch64({
+        0xD2800008u | (56u << 5), 0xD4000001u,
+        0xD2800008u | (172u << 5), 0xD4000001u,
+    });
+    write_bytes(tmp.path / "musl.so", musl_bytes);
+    write_bytes(tmp.path / "init.elf", init_elf);
+    fs::path img = create_mock_image_script(
+        tmp.path / "image.sh", tmp.path / "musl.so", tmp.path / "init.elf", "2in1", "77", "FW_BASE");
+
+    std::string rec_body = "#!/bin/sh\necho REC_BASE\n";
+    auto cpio_raw = make_cpio_newc({
+        {"bin", 0040755u, {}},
+        {"bin/updater", 0100755u, std::vector<uint8_t>(rec_body.begin(), rec_body.end())},
+    });
+    auto gz = gzip_compress(cpio_raw);
+    std::vector<uint8_t> ramdisk(1024, 0);
+    ramdisk.insert(ramdisk.end(), gz.begin(), gz.end());
+
+    make_fake_hota_zip(fw_dir / "fw.zip",
+                       {
+                           {"system", {'S', '1'}, ""},
+                           {"vendor", {'V', '1'}, ""},
+                           {"sys_prod", {'P', '1'}, ""},
+                           {"chip_prod", {'C', '1'}, ""},
+                           {"cust", {'U', '1'}, ""},
+                           {"updater_ramdisk_a", ramdisk, ""},
+                       },
+                       true, "HAD-W24", "20700130");
+
+    fs::path pay, mf;
+    build_test_payload_zst(tmp.path, "aabbccdd11223344", "V1", pay, mf);
+
+    fs::path cfg_path = tmp.path / "maint_config.json";
+    write_text(cfg_path, R"({"zip_filename":"fw.zip","serial":"DRMYREBUILD001","zone":"Asia/Shanghai","include_llm":false})");
+
+    std::string rver;
+    OperationMetadata meta;
+    CHECK(run_provision(mnt, fw_dir, pay, mf, cfg_path, img, "/usr/bin/tar", rver, err, &meta));
+
+    fs::path root = mnt / "root";
+    // Simulate user data, read-only nested app files, shader caches, temp files, runtime sockets.
+    write_text(root / "data/user_app/account.db", "secret-user-account");
+    write_text(root / "data/log/hilog.txt", "stale-hilog");
+    ::chmod((root / "data/user_app").c_str(), 0555);
+    write_text(root / "tmp/scratch.tmp", "tmp-data");
+    write_text(root / "log/boot.log", "old-log");
+    write_text(root / "storage/doc.pdf", "user-doc");
+    write_text(root / "mnt/sandbox/app1/cache", "sandbox-cache");
+    write_text(root / "mnt/data/extra", "mnt-data");
+    write_text(root / "dev/msh_shaders/pipeline.bin", "shader-cache");
+    write_text(mnt / "run/net", "10.0.2.15");
+    write_text(mnt / ".maint-tmp/leftover", "stale-tmp");
+
+    // Capture inodes/hashes of read-only system partitions and container identity/TEE.
+    struct stat sys_before {}, tee_before {};
+    CHECK(::lstat((root / "system/bin/init").c_str(), &sys_before) == 0);
+    CHECK(::lstat((root / "dev/msh_tee/huks/root").c_str(), &tee_before) == 0);
+    std::string tee_sha_before, id_sha_before, cmd_sha_before, cjson_sha_before;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "cmdline", cmd_sha_before, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "container.json", cjson_sha_before, nullptr, err));
+
+    // 3. Execute rebuild-base!
+    CHECK(run_rebuild_base(mnt, err));
+
+    // Verify all user & transient state was completely removed.
+    CHECK(!fs::exists(root / "data/user_app"));
+    CHECK(!fs::exists(root / "data/log/hilog.txt"));
+    CHECK(fs::is_directory(root / "data/log"));
+    CHECK(fs::is_empty(root / "tmp"));
+    CHECK(fs::is_empty(root / "log"));
+    CHECK(fs::is_empty(root / "storage"));
+    CHECK(fs::is_empty(root / "mnt/sandbox"));
+    CHECK(fs::is_empty(root / "mnt/data"));
+    CHECK(fs::is_empty(root / "dev/msh_shaders"));
+    CHECK(fs::is_empty(mnt / "run"));
+    CHECK(!fs::exists(mnt / ".maint-tmp"));
+
+    // Verify permissions on tmp and msh_shaders.
+    struct stat tmp_st {}, shader_st {};
+    CHECK(::stat((root / "tmp").c_str(), &tmp_st) == 0 && (tmp_st.st_mode & 07777) == 01777);
+    CHECK(::stat((root / "dev/msh_shaders").c_str(), &shader_st) == 0 && (shader_st.st_mode & 07777) == 01777);
+
+    // Verify system partition inodes & TEE/identity/metadata are 100% untouched (APFS CoW intact).
+    struct stat sys_after {}, tee_after {};
+    CHECK(::lstat((root / "system/bin/init").c_str(), &sys_after) == 0 && sys_after.st_ino == sys_before.st_ino);
+    CHECK(::lstat((root / "dev/msh_tee/huks/root").c_str(), &tee_after) == 0 && tee_after.st_ino == tee_before.st_ino);
+    std::string tee_sha_after, id_sha_after, cmd_sha_after, cjson_sha_after;
+    CHECK(sha256_file_hex(root / "dev/msh_tee/huks/root", tee_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "identity.json", id_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "cmdline", cmd_sha_after, nullptr, err));
+    CHECK(sha256_file_hex(mnt / "container.json", cjson_sha_after, nullptr, err));
+    CHECK(tee_sha_after == tee_sha_before);
+    CHECK(id_sha_after == id_sha_before);
+    CHECK(cmd_sha_after == cmd_sha_before);
+    CHECK(cjson_sha_after == cjson_sha_before);
+}
+
 }  // namespace
 
 int main() {
@@ -1439,6 +1555,7 @@ int main() {
     RUN_TEST(test_fstrim_output_parsing_and_result_protocol);
     RUN_TEST(test_upgrade_firmware_model_mismatch_and_preflight_rejection);
     RUN_TEST(test_upgrade_firmware_and_provision_end_to_end);
+    RUN_TEST(test_rebuild_base_cleans_user_data_and_preserves_system_invariants);
     std::printf("Results: %d/%d passed (%d failed)\n",
                 g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

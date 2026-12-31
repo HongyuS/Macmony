@@ -125,6 +125,7 @@ SIDELOAD_OPT="auto"
 SHARED_TAG="shared"
 SHARED_OPT="auto"
 SHARED_RO=0
+AUTO_TRIM=1
 BOOT_ARG=""
 
 if [ -r /proc/cmdline ]; then
@@ -165,6 +166,13 @@ if [ -r /proc/cmdline ]; then
             macmony.shared_ro=*)
                 val="${arg#macmony.shared_ro=}"
                 [ "$val" = "1" ] && SHARED_RO=1
+                ;;
+            macmony.auto_trim=*)
+                val="${arg#macmony.auto_trim=}"
+                case "$val" in
+                    0|false|off|no) AUTO_TRIM=0 ;;
+                    1|true|on|yes) AUTO_TRIM=1 ;;
+                esac
                 ;;
             macmony.boot=*)
                 BOOT_ARG="${arg#macmony.boot=}"
@@ -380,6 +388,18 @@ echo "MACMONY_BOOT_EXIT=${BOOT_RC}"
 sync
 
 if [ "$ROOT_MOUNTED" -eq 1 ]; then
+    if [ "$AUTO_TRIM" -eq 1 ] && [ "$BOOT_RC" -eq 0 ] && [ -x /bin/fstrim ]; then
+        TRIM_OUT="$(/bin/fstrim -v /mnt/rootfs 2>&1)"
+        TRIM_RC=$?
+        if [ "$TRIM_RC" -eq 0 ]; then
+            TRIM_LINE="$(printf '%s\n' "$TRIM_OUT" | tail -n 1)"
+            echo "MACMONY_AUTO_TRIM_OK ${TRIM_LINE}"
+        else
+            TRIM_LINE="$(printf '%s\n' "$TRIM_OUT" | tail -n 1)"
+            echo "MACMONY_AUTO_TRIM_SKIP rc=${TRIM_RC} detail=${TRIM_LINE}"
+        fi
+        sync
+    fi
     umount /mnt/rootfs 2>/dev/null || umount -l /mnt/rootfs 2>/dev/null || true
 fi
 if [ "$SHARED_MOUNTED" -eq 1 ]; then

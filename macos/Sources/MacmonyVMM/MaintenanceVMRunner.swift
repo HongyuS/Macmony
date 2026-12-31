@@ -47,6 +47,14 @@ public struct MaintenanceResult: Equatable, Sendable {
     }
 }
 
+/// Outcome of automatic sibling `rootfs.base.ext4` factory snapshot synchronization.
+public enum BaseSnapshotSyncOutcome: String, Equatable, Sendable {
+    case skipped
+    case rebuiltCoW
+    case trimmedInPlace
+    case removedStale
+}
+
 /// Host-side and guest-side reclamation telemetry returned by `MaintenanceVMRunner.trimDisk`.
 public struct DiskTrimResult: Equatable, Sendable {
     public let beforeAllocatedBytes: UInt64
@@ -54,19 +62,25 @@ public struct DiskTrimResult: Equatable, Sendable {
     public let reclaimedBytes: UInt64
     public let guestTrimmedBytes: UInt64
     public let updatedUsage: DiskUsageInfo
+    public let baseReclaimedBytes: UInt64
+    public let baseSnapshotOutcome: BaseSnapshotSyncOutcome
 
     public init(
         beforeAllocatedBytes: UInt64,
         afterAllocatedBytes: UInt64,
         reclaimedBytes: UInt64,
         guestTrimmedBytes: UInt64,
-        updatedUsage: DiskUsageInfo
+        updatedUsage: DiskUsageInfo,
+        baseReclaimedBytes: UInt64 = 0,
+        baseSnapshotOutcome: BaseSnapshotSyncOutcome = .skipped
     ) {
         self.beforeAllocatedBytes = beforeAllocatedBytes
         self.afterAllocatedBytes = afterAllocatedBytes
         self.reclaimedBytes = reclaimedBytes
         self.guestTrimmedBytes = guestTrimmedBytes
         self.updatedUsage = updatedUsage
+        self.baseReclaimedBytes = baseReclaimedBytes
+        self.baseSnapshotOutcome = baseSnapshotOutcome
     }
 }
 
@@ -129,7 +143,21 @@ public enum MaintenanceVMRunner {
         case expand = "expand"
         case fsck = "fsck"
         case trim = "trim"
+        case rebuildBase = "rebuild-base"
     }
+
+    internal struct BaseSnapshotState: Codable, Equatable, Sendable {
+        let baseInode: UInt64
+        let baseLogicalBytes: UInt64
+        let baseMtimeSec: Int64
+        let baseMtimeNsec: Int32
+        let syncedRootfsLogicalBytes: UInt64
+        let firmwareVersionCode: String?
+        let runtimeVersion: String?
+        let syncedAt: String
+    }
+
+    internal static let baseSnapshotStateFilename = ".base-snapshot-state.json"
 
     internal struct MaintConfig: Codable, Equatable, Sendable {
         let zip_filename: String
@@ -281,9 +309,6 @@ public enum MaintenanceVMRunner {
             }
             promoted = true
 
-            // Create an APFS CoW factory base snapshot (`rootfs.base.ext4`) so factory reset works out-of-the-box.
-            createFactoryBaseSnapshotIfPossible(from: rootfsURL)
-
             if let firmwareInfo = InstalledFirmwareInfo.from(inspected: inspectedZip, result: result) {
                 try FirmwareCatalog.saveInstalledFirmware(firmwareInfo, for: containerDir)
             }
@@ -293,6 +318,10 @@ public enum MaintenanceVMRunner {
             {
                 try GuestRuntimeLocator.saveInstalledRuntimeVersion(version, for: containerDir)
             }
+
+            // Create an APFS CoW factory base snapshot (`rootfs.base.ext4`) so factory reset works out-of-the-box,
+            // and stamp its metadata after firmware/runtime versions are saved so future trims know it is compact.
+            createFactoryBaseSnapshotIfPossible(from: rootfsURL, containerDir: containerDir)
 
             if deleteZipAfter {
                 try? fm.removeItem(at: zipURL)
@@ -394,6 +423,20 @@ public enum MaintenanceVMRunner {
                 try GuestRuntimeLocator.saveInstalledRuntimeVersion(version, for: containerDir)
             }
 
+            // Keep sibling `rootfs.base.ext4` synchronized with the upgraded firmware via a zero-extra-space
+            // APFS CoW rebuild (or remove stale pre-upgrade base if CoW rebuild is unavailable/fails so an
+            // outdated 15-20 GB snapshot never lingers or silently downgrades on factory reset).
+            _ = try? await syncFactoryBaseSnapshotIfNeeded(
+                rootfsURL: rootfsURL,
+                containerDir: containerDir,
+                runtimeBundle: runtimeBundle,
+                forceRebuild: true,
+                allowInPlaceTrimFallback: false,
+                removeStaleOnFailure: true,
+                serialLogURL: serialLogURL,
+                onProgress: { _ in }
+            )
+
             if deleteZipAfter {
                 try? fm.removeItem(at: zipURL)
             }
@@ -455,15 +498,46 @@ public enum MaintenanceVMRunner {
             }
 
             let afterUsage = try DiskImageManager.inspect(at: diskURL)
-            let reclaimed = beforeUsage.allocatedBytes > afterUsage.allocatedBytes
+            let rootfsReclaimed = beforeUsage.allocatedBytes > afterUsage.allocatedBytes
                 ? (beforeUsage.allocatedBytes - afterUsage.allocatedBytes)
                 : 0
+
+            // Automatically synchronize or reclaim a stale/untrimmed sibling `rootfs.base.ext4`
+            // without exposing extra controls to the user. Already-synced APFS CoW snapshots are skipped.
+            var baseReclaimed: UInt64 = 0
+            var baseOutcome: BaseSnapshotSyncOutcome = .skipped
+            var guestTrimmedTotal = result.trimmedBytes ?? 0
+            let containerDir = diskURL.deletingLastPathComponent()
+            do {
+                let syncResult = try await syncFactoryBaseSnapshotIfNeeded(
+                    rootfsURL: diskURL,
+                    containerDir: containerDir,
+                    runtimeBundle: runtimeBundle,
+                    forceRebuild: false,
+                    allowInPlaceTrimFallback: true,
+                    removeStaleOnFailure: false,
+                    serialLogURL: serialLogURL,
+                    onProgress: onProgress
+                )
+                baseReclaimed = syncResult.reclaimedBytes
+                baseOutcome = syncResult.outcome
+                guestTrimmedTotal = guestTrimmedTotal &+ syncResult.guestTrimmedBytes
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let maintErr as MaintenanceError where maintErr == .cancelled {
+                throw maintErr
+            } catch {
+                // Best-effort base maintenance: never discard a successful active-disk trim.
+            }
+
             return DiskTrimResult(
                 beforeAllocatedBytes: beforeUsage.allocatedBytes,
                 afterAllocatedBytes: afterUsage.allocatedBytes,
-                reclaimedBytes: reclaimed,
-                guestTrimmedBytes: result.trimmedBytes ?? 0,
-                updatedUsage: afterUsage
+                reclaimedBytes: rootfsReclaimed &+ baseReclaimed,
+                guestTrimmedBytes: guestTrimmedTotal,
+                updatedUsage: afterUsage,
+                baseReclaimedBytes: baseReclaimed,
+                baseSnapshotOutcome: baseOutcome
             )
         }
     }
@@ -518,6 +592,17 @@ public enum MaintenanceVMRunner {
             {
                 try GuestRuntimeLocator.saveInstalledRuntimeVersion(version, for: containerDir)
             }
+
+            _ = try? await syncFactoryBaseSnapshotIfNeeded(
+                rootfsURL: rootfsURL,
+                containerDir: containerDir,
+                runtimeBundle: runtimeBundle,
+                forceRebuild: true,
+                allowInPlaceTrimFallback: false,
+                removeStaleOnFailure: false,
+                serialLogURL: serialLogURL,
+                onProgress: { _ in }
+            )
 
             return result
         }
@@ -587,7 +672,20 @@ public enum MaintenanceVMRunner {
                 )
             }
 
-            return try DiskImageManager.inspect(at: diskURL)
+            let expandedUsage = try DiskImageManager.inspect(at: diskURL)
+            let containerDir = diskURL.deletingLastPathComponent()
+            _ = try? await syncFactoryBaseSnapshotIfNeeded(
+                rootfsURL: diskURL,
+                containerDir: containerDir,
+                runtimeBundle: runtimeBundle,
+                forceRebuild: true,
+                allowInPlaceTrimFallback: false,
+                removeStaleOnFailure: false,
+                serialLogURL: serialLogURL,
+                onProgress: { _ in }
+            )
+
+            return expandedUsage
         }
     }
 
@@ -838,7 +936,7 @@ public enum MaintenanceVMRunner {
         }
     }
 
-    private static func createFactoryBaseSnapshotIfPossible(from rootfsURL: URL) {
+    private static func createFactoryBaseSnapshotIfPossible(from rootfsURL: URL, containerDir: URL) {
         let baseURL = DiskImageManager.factoryBaseURL(for: rootfsURL)
         let tmpBase = rootfsURL.deletingLastPathComponent()
             .appendingPathComponent(".base-\(UUID().uuidString.prefix(8)).ext4")
@@ -849,7 +947,235 @@ public enum MaintenanceVMRunner {
             }
         }
         if rc == 0 {
-            _ = Darwin.rename(tmpBase.path, baseURL.path)
+            if Darwin.rename(tmpBase.path, baseURL.path) == 0 {
+                try? saveBaseSnapshotState(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: containerDir)
+            }
+        }
+    }
+
+    internal static func baseSnapshotStateURL(for containerDir: URL) -> URL {
+        containerDir.appendingPathComponent(baseSnapshotStateFilename)
+    }
+
+    internal static func baseRebuildStagingURL(for rootfsURL: URL) -> URL {
+        rootfsURL.deletingLastPathComponent()
+            .appendingPathComponent(".base-rebuild-\(UUID().uuidString.prefix(8)).ext4")
+    }
+
+    private static func readFileStat(_ url: URL) -> stat? {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return nil }
+        return st
+    }
+
+    internal static func loadBaseSnapshotState(for containerDir: URL) -> BaseSnapshotState? {
+        let url = baseSnapshotStateURL(for: containerDir)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(BaseSnapshotState.self, from: data)
+    }
+
+    internal static func saveBaseSnapshotState(
+        baseURL: URL,
+        rootfsURL: URL,
+        containerDir: URL
+    ) throws {
+        guard let baseSt = readFileStat(baseURL),
+              let rootfsSt = readFileStat(rootfsURL)
+        else {
+            return
+        }
+        let installedFWCode = FirmwareCatalog.installedFirmware(for: containerDir)?.versionCode
+        let installedRT = GuestRuntimeLocator.installedRuntimeVersion(for: containerDir)
+        let state = BaseSnapshotState(
+            baseInode: UInt64(baseSt.st_ino),
+            baseLogicalBytes: UInt64(max(0, baseSt.st_size)),
+            baseMtimeSec: Int64(baseSt.st_mtimespec.tv_sec),
+            baseMtimeNsec: Int32(baseSt.st_mtimespec.tv_nsec),
+            syncedRootfsLogicalBytes: UInt64(max(0, rootfsSt.st_size)),
+            firmwareVersionCode: (installedFWCode?.isEmpty == false) ? installedFWCode : nil,
+            runtimeVersion: (installedRT?.isEmpty == false) ? installedRT : nil,
+            syncedAt: ISO8601DateFormatter().string(from: Date())
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(state)
+        try data.write(to: baseSnapshotStateURL(for: containerDir), options: .atomic)
+    }
+
+    internal static func removeBaseSnapshotAndState(baseURL: URL, containerDir: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: baseURL)
+        try? fm.removeItem(at: baseSnapshotStateURL(for: containerDir))
+    }
+
+    /// Returns `true` when `rootfs.base.ext4` matches the recorded CoW-synced/trimmed state for the
+    /// current `rootfs.ext4` capacity, firmware version, and guest runtime version.
+    internal static func isBaseSnapshotInSync(
+        baseURL: URL,
+        rootfsURL: URL,
+        containerDir: URL
+    ) -> Bool {
+        guard let state = loadBaseSnapshotState(for: containerDir),
+              let baseSt = readFileStat(baseURL),
+              let rootfsSt = readFileStat(rootfsURL)
+        else {
+            return false
+        }
+        guard state.baseInode == UInt64(baseSt.st_ino),
+              state.baseLogicalBytes == UInt64(max(0, baseSt.st_size)),
+              state.baseMtimeSec == Int64(baseSt.st_mtimespec.tv_sec),
+              state.baseMtimeNsec == Int32(baseSt.st_mtimespec.tv_nsec),
+              state.syncedRootfsLogicalBytes == UInt64(max(0, rootfsSt.st_size))
+        else {
+            return false
+        }
+        if let fwCode = FirmwareCatalog.installedFirmware(for: containerDir)?.versionCode,
+           !fwCode.isEmpty,
+           state.firmwareVersionCode != fwCode
+        {
+            return false
+        }
+        if let rtVer = GuestRuntimeLocator.installedRuntimeVersion(for: containerDir),
+           !rtVer.isEmpty,
+           state.runtimeVersion != rtVer
+        {
+            return false
+        }
+        return true
+    }
+
+    private struct BaseSyncResult {
+        let outcome: BaseSnapshotSyncOutcome
+        let reclaimedBytes: UInt64
+        let guestTrimmedBytes: UInt64
+    }
+
+    /// Rebuilds or trims a sibling `rootfs.base.ext4` while the caller ALREADY holds the exclusive
+    /// lock on `rootfsURL`. Uses APFS `clonefile(rootfs.ext4 -> staging)` + `macmony.maint=rebuild-base`
+    /// so the rebuilt factory snapshot shares 100% of read-only HarmonyOS system partitions via APFS CoW.
+    private static func syncFactoryBaseSnapshotIfNeeded(
+        rootfsURL: URL,
+        containerDir: URL,
+        runtimeBundle: GuestRuntimeBundle,
+        forceRebuild: Bool,
+        allowInPlaceTrimFallback: Bool,
+        removeStaleOnFailure: Bool,
+        serialLogURL: URL,
+        onProgress: @escaping @Sendable (MaintenanceProgress) -> Void
+    ) async throws -> BaseSyncResult {
+        let fm = FileManager.default
+        let baseURL = DiskImageManager.factoryBaseURL(for: rootfsURL)
+        guard fm.fileExists(atPath: baseURL.path),
+              baseURL.standardizedFileURL.path != rootfsURL.standardizedFileURL.path
+        else {
+            return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+        }
+        guard runtimeBundle.maintenanceInitramfsURL != nil else {
+            if removeStaleOnFailure {
+                try? DiskImageManager.withExclusiveDiskLock(for: baseURL) {
+                    removeBaseSnapshotAndState(baseURL: baseURL, containerDir: containerDir)
+                }
+                return BaseSyncResult(outcome: .removedStale, reclaimedBytes: 0, guestTrimmedBytes: 0)
+            }
+            return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+        }
+
+        if !forceRebuild && isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: containerDir) {
+            return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+        }
+
+        return try await DiskImageManager.withExclusiveDiskLock(for: baseURL) {
+            let beforeBaseUsage = try? DiskImageManager.inspect(at: baseURL)
+            let beforeBaseAlloc = beforeBaseUsage?.allocatedBytes ?? 0
+
+            // Attempt zero-extra-cost APFS CoW clone of active rootfs first.
+            let stagingURL = baseRebuildStagingURL(for: rootfsURL)
+            var promoted = false
+            defer {
+                if !promoted {
+                    try? fm.removeItem(at: stagingURL)
+                }
+            }
+
+            let cloneRC = rootfsURL.path.withCString { src in
+                stagingURL.path.withCString { dst in
+                    Darwin.clonefile(src, dst, 0)
+                }
+            }
+
+            if cloneRC == 0 {
+                do {
+                    let result = try await runMaintenanceVM(
+                        operation: .rebuildBase,
+                        diskURL: stagingURL,
+                        runtimeBundle: runtimeBundle,
+                        firmwareDirectoryURL: nil,
+                        payloadDirectoryURL: nil,
+                        maintConfig: nil,
+                        serialLogURL: serialLogURL,
+                        onProgress: onProgress
+                    )
+                    if result.ok {
+                        if Darwin.rename(stagingURL.path, baseURL.path) == 0 {
+                            promoted = true
+                            try? saveBaseSnapshotState(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: containerDir)
+                            let afterBaseAlloc = (try? DiskImageManager.inspect(at: baseURL))?.allocatedBytes ?? beforeBaseAlloc
+                            let delta = beforeBaseAlloc > afterBaseAlloc ? (beforeBaseAlloc - afterBaseAlloc) : 0
+                            return BaseSyncResult(
+                                outcome: .rebuiltCoW,
+                                reclaimedBytes: delta,
+                                guestTrimmedBytes: result.trimmedBytes ?? 0
+                            )
+                        }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let maintErr as MaintenanceError where maintErr == .cancelled {
+                    throw maintErr
+                } catch {
+                    // Fall through to failure policy below.
+                }
+
+                if removeStaleOnFailure {
+                    removeBaseSnapshotAndState(baseURL: baseURL, containerDir: containerDir)
+                    return BaseSyncResult(outcome: .removedStale, reclaimedBytes: beforeBaseAlloc, guestTrimmedBytes: 0)
+                }
+                return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+            }
+
+            // Non-APFS volume where `clonefile` is unsupported:
+            // - For firmware upgrades (`removeStaleOnFailure == true`), never keep an outdated 15-20 GB snapshot.
+            // - For manual trim (`allowInPlaceTrimFallback == true`), trim `rootfs.base.ext4` in-place once.
+            try? fm.removeItem(at: stagingURL)
+            if removeStaleOnFailure {
+                removeBaseSnapshotAndState(baseURL: baseURL, containerDir: containerDir)
+                return BaseSyncResult(outcome: .removedStale, reclaimedBytes: beforeBaseAlloc, guestTrimmedBytes: 0)
+            }
+            guard allowInPlaceTrimFallback else {
+                return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+            }
+
+            let trimRes = try await runMaintenanceVM(
+                operation: .trim,
+                diskURL: baseURL,
+                runtimeBundle: runtimeBundle,
+                firmwareDirectoryURL: nil,
+                payloadDirectoryURL: nil,
+                maintConfig: nil,
+                serialLogURL: serialLogURL,
+                onProgress: onProgress
+            )
+            guard trimRes.ok else {
+                return BaseSyncResult(outcome: .skipped, reclaimedBytes: 0, guestTrimmedBytes: 0)
+            }
+            try? saveBaseSnapshotState(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: containerDir)
+            let afterBaseAlloc = (try? DiskImageManager.inspect(at: baseURL))?.allocatedBytes ?? beforeBaseAlloc
+            let delta = beforeBaseAlloc > afterBaseAlloc ? (beforeBaseAlloc - afterBaseAlloc) : 0
+            return BaseSyncResult(
+                outcome: .trimmedInPlace,
+                reclaimedBytes: delta,
+                guestTrimmedBytes: trimRes.trimmedBytes ?? 0
+            )
         }
     }
 

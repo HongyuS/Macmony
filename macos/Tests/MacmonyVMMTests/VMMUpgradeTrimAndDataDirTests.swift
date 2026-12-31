@@ -126,6 +126,74 @@ struct MaintenanceTrimAndUpgradeTests {
             .compactMap { $0 as? VZVirtioFileSystemDeviceConfiguration }
             .map(\.tag)
         #expect(tags == ["firmware", "payload", "config"])
+
+        // rebuild-base: no VirtioFS shares, single RW disk
+        let rebuildCfg = try MaintenanceVMRunner.assembleConfiguration(
+            operation: .rebuildBase,
+            diskURL: disk,
+            runtimeBundle: bundle,
+            firmwareDirectoryURL: nil,
+            payloadDirectoryURL: nil,
+            configDirectoryURL: nil,
+            consoleInputReadHandle: nil,
+            consoleOutputWriteHandle: nil
+        )
+        let rebuildBoot = try #require(rebuildCfg.bootLoader as? VZLinuxBootLoader)
+        #expect(rebuildBoot.commandLine == "console=hvc0 rdinit=/init macmony.maint=rebuild-base macmony.maint_disk=/dev/vda")
+        #expect(rebuildCfg.storageDevices.count == 1)
+        #expect(rebuildCfg.directorySharingDevices.isEmpty)
+    }
+
+    @Test("Tracks base snapshot sync state across inode, capacity, firmware version, and runtime version changes")
+    func tracksBaseSnapshotSyncStateAccurately() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("macmony-base-state-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let rootfsURL = tmpDir.appendingPathComponent("rootfs.ext4")
+        let baseURL = tmpDir.appendingPathComponent("rootfs.base.ext4")
+        try Data(repeating: 0x11, count: 64 * 1024).write(to: rootfsURL)
+        try Data(repeating: 0x11, count: 64 * 1024).write(to: baseURL)
+
+        let fw1 = InstalledFirmwareInfo(model: "HAD-W24", version: "7.0.0.105", versionCode: "20700105", updatedAt: "2026-12-31T00:00:00Z")
+        try FirmwareCatalog.saveInstalledFirmware(fw1, for: tmpDir)
+        try GuestRuntimeLocator.saveInstalledRuntimeVersion("rt-1", for: tmpDir)
+
+        // Legacy container without .base-snapshot-state.json must be treated as out-of-sync.
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == false)
+
+        // Saving state marks it in-sync.
+        try MaintenanceVMRunner.saveBaseSnapshotState(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == true)
+
+        // Firmware upgrade invalidates sync state.
+        let fw2 = InstalledFirmwareInfo(model: "HAD-W24", version: "7.0.0.130", versionCode: "20700130", updatedAt: "2026-12-31T01:00:00Z")
+        try FirmwareCatalog.saveInstalledFirmware(fw2, for: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == false)
+        try FirmwareCatalog.saveInstalledFirmware(fw1, for: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == true)
+
+        // Runtime upgrade invalidates sync state.
+        try GuestRuntimeLocator.saveInstalledRuntimeVersion("rt-2", for: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == false)
+        try GuestRuntimeLocator.saveInstalledRuntimeVersion("rt-1", for: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == true)
+
+        // Expanding rootfs.ext4 logical capacity invalidates sync state.
+        #expect(Darwin.truncate(rootfsURL.path, off_t(128 * 1024)) == 0)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == false)
+
+        // Re-syncing after rebuild updates logical capacity and passes again.
+        #expect(Darwin.truncate(baseURL.path, off_t(128 * 1024)) == 0)
+        try MaintenanceVMRunner.saveBaseSnapshotState(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir)
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == true)
+
+        // Removing base snapshot cleans both file and state sidecar.
+        MaintenanceVMRunner.removeBaseSnapshotAndState(baseURL: baseURL, containerDir: tmpDir)
+        #expect(!fm.fileExists(atPath: baseURL.path))
+        #expect(!fm.fileExists(atPath: MaintenanceVMRunner.baseSnapshotStateURL(for: tmpDir).path))
+        #expect(MaintenanceVMRunner.isBaseSnapshotInSync(baseURL: baseURL, rootfsURL: rootfsURL, containerDir: tmpDir) == false)
     }
 
     @Test("upgradeFirmware rejects non-HAD-W24 phone firmware and cleans up CoW staging clone on failure")

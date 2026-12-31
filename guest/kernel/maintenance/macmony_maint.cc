@@ -34,7 +34,8 @@ void print_usage() {
         "            [--manifest <file>] [--config <file>] [--image-bin <path>] [--tar-bin <path>] [--meta-out <file>]\n"
         "  upgrade-firmware --mnt <dir> --firmware-dir <dir> --payload-file <file> \\\n"
         "                   [--manifest <file>] [--config <file>] [--image-bin <path>] [--tar-bin <path>] [--meta-out <file>]\n"
-        "  upgrade-runtime --mnt <dir> --payload-file <file> [--manifest <file>] [--tar-bin <path>]\n",
+        "  upgrade-runtime --mnt <dir> --payload-file <file> [--manifest <file>] [--tar-bin <path>]\n"
+        "  rebuild-base --mnt <dir>\n",
         stderr);
 }
 
@@ -309,6 +310,24 @@ int main(int argc, char** argv) {
         }
         std::string rver, err;
         if (!run_upgrade_runtime(mnt_dir, payload_file, manifest_file, tar_bin, rver, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    if (cmd == "rebuild-base") {
+        fs::path mnt_dir = "/mnt/rootfs";
+        for (int i = 2; i < argc; ++i) {
+            std::string_view a = argv[i];
+            if (a == "--mnt") mnt_dir = require_arg(argc, argv, i, "--mnt");
+            else {
+                std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        std::string err;
+        if (!run_rebuild_base(mnt_dir, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
         }
