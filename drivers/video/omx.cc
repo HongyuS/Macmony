@@ -760,6 +760,7 @@ static u32 c_set(Comp*c,u32 i,const void*v){ auto*u=(const u32*)v; if(!ours(c)||
   case 0x6fa0000a: return OK;
   case 0x6fa00010: return OK;                                               // low latency: the stream itself says how many pictures have to wait, nothing else is held back
   case 0x6fa00020: if(u[0]>=12)c->packed_input=(u[2]!=0); return OK;        // SetPackedInputFlag (HEIF/HCodec)
+  case 0x6fa00028: if(!c->k->enc)break; LOG(4,"B-frame encoding requested (%{public}u): encoding without B-frames",u[0]>=12?u[2]:0u); return OK; // HarmonyOS requests B-frames when the codec capability list advertises them and aborts recording if rejected; a stream without B-frames plays normally
   case 0x08000003: return OK; }                                             // OperatingRate
   LOG(4,"set %{public}x size %{public}u: not supported",i,u[0]);
   if(c->k->enc){

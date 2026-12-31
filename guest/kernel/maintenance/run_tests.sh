@@ -55,3 +55,5 @@ export TEST_REAL_CALLS="$REPO_ROOT/runtime/calls.h"
 export TEST_REAL_INIT_CFG="$REPO_ROOT/overlay/vendor_etc/init.msh.cfg"
 
 "$BIN"
+
+python3 "$REPO_ROOT/guest/runtime/tests/test_staging_parity.py" -v

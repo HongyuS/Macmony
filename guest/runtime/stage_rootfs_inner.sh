@@ -61,6 +61,8 @@ backup_orig "system/etc/init/resource_schedule_service.cfg"
 backup_orig "sys_prod/etc/graphic/hgm_policy_config.xml"
 backup_orig "system/etc/storage_daemon/disk_config"
 backup_orig "system/etc/disk_manager/disk_config"
+backup_orig "system/etc/drm/drm_plugin_lazyloding.cfg"
+backup_orig "vendor/lib64/hw/vendorGnssAdapter.so"
 
 # 2. Move hardware vendor/etc/init aside (Firmware.kt::adjust for kind=pc)
 if [ -d "$ROOT/vendor/etc/init" ] && [ ! -e "$ROOT/vendor/etc/init.hw" ]; then
@@ -168,16 +170,28 @@ mkdir -p "$ROOT/sys_prod/etc/oobe"
 printf '[{"key":"activation_lock","action":"delete"},{"key":"activation_lock_fail","action":"delete"},{"key":"recover_key","action":"delete"},{"key":"recovery_key_cloud","action":"delete"}]\n' \
     > "$ROOT/sys_prod/etc/oobe/oobe_page.json"
 
+# Disable DRM lazy-load service lookup so browser copy-protection checks do not stall waiting for absent DRM drivers
+mkdir -p "$ROOT/system/etc/drm"
+printf '{"plugin_services":{"lazy_load_service":[]}}\n' \
+    > "$ROOT/system/etc/drm/drm_plugin_lazyloding.cfg"
+chmod 0644 "$ROOT/system/etc/drm/drm_plugin_lazyloding.cfg"
+
 if [ -f "$ROOT/sys_prod/etc/xml/compose_package_content.xml" ]; then
     backup_orig "sys_prod/etc/xml/compose_package_content.xml"
-    sed -i 's/>yes</>no</g' "$ROOT/sys_prod/etc/xml/compose_package_content.xml"
+    sed 's/>yes</>no</g' "$ORIG/sys_prod/etc/xml/compose_package_content.xml" \
+        > "$ROOT/sys_prod/etc/xml/compose_package_content.xml"
+    chmod 0644 "$ROOT/sys_prod/etc/xml/compose_package_content.xml"
 fi
 if [ -f "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml" ]; then
     backup_orig "sys_prod/etc/window/resources/display_manager_config.xml"
-    sed -i 's|<dpi>[0-9][0-9]*</dpi>|<dpi>0</dpi>|' "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml"
+    sed 's|<dpi>[0-9][0-9]*</dpi>|<dpi>0</dpi>|' "$ORIG/sys_prod/etc/window/resources/display_manager_config.xml" \
+        > "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml"
+    chmod 0644 "$ROOT/sys_prod/etc/window/resources/display_manager_config.xml"
 fi
 
-printf 'UTC\n' > "$ROOT/dev/msh/zone"
+if [ "$UPDATE_IN_PLACE" != "1" ] || [ ! -e "$ROOT/dev/msh/zone" ]; then
+    printf 'UTC\n' > "$ROOT/dev/msh/zone"
+fi
 
 # Virtual battery + AC supply so powermgr sees healthy 100% power
 mkdir -p "$ROOT/sys/class/power_supply/battery" "$ROOT/sys/class/power_supply/usb"
@@ -236,8 +250,10 @@ make_input_dev() {
     chmod "$(printf '166%d' "$n")" "$ROOT/dev/input/event$n"
 }
 make_input_dev 0 "msh touch screen" "$(printf 'PROP=2\nEV=b\nKEY=400 0 0 0 0 0\nABS=260800000000003')"
-printf '1280 800' > "$ROOT/sys/devices/virtual/input/input0/size"
-chmod 0666 "$ROOT/sys/devices/virtual/input/input0/size"
+if [ "$UPDATE_IN_PLACE" != "1" ] || [ ! -e "$ROOT/sys/devices/virtual/input/input0/size" ]; then
+    printf '1280 800' > "$ROOT/sys/devices/virtual/input/input0/size"
+    chmod 0666 "$ROOT/sys/devices/virtual/input/input0/size"
+fi
 make_input_dev 1 "msh keys" "$(printf 'PROP=0\nEV=3\nKEY=40000000 1e000000000000 0')"
 make_input_dev 2 "msh keyboard" "$(printf 'PROP=0\nEV=100003\nKEY=1ffffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe')"
 make_input_dev 3 "msh mouse" "$(printf 'PROP=0\nEV=7\nKEY=1f0000 0 0 0 0\nREL=1943')"
@@ -358,6 +374,8 @@ if [ -f /stage/drivers/bin/macmony_sideloadd ]; then
     chmod 0755 "$MNT/macmony_sideloadd"
 fi
 cp -a /stage/drivers/vendor/lib64/. "$ROOT/vendor/lib64/"
+# Remove legacy top-level vendorGnssAdapter.so from older staged images (now installed under hw/).
+rm -f "$ROOT/vendor/lib64/vendorGnssAdapter.so"
 if [ -f /stage/drivers/system/lib64/libluminance_ext.z.so ]; then
     cp -f /stage/drivers/system/lib64/libluminance_ext.z.so "$ROOT/system/lib64/libluminance_ext.z.so"
     chmod 0644 "$ROOT/system/lib64/libluminance_ext.z.so"
@@ -417,7 +435,7 @@ ls -lh "$MNT/msh" "$MNT/macmony-boot.sh" \
     "$ROOT/vendor/lib64/libaudio_primary_impl.z.so" \
     "$ROOT/vendor/lib64/passthrough/indirect/libOMX_Core.z.so" \
     "$ROOT/vendor/lib64/passthrough/libgralloc_priv.z.so" \
-    "$ROOT/vendor/lib64/vendorGnssAdapter.so" \
+    "$ROOT/vendor/lib64/hw/vendorGnssAdapter.so" \
     "$ROOT/vendor/bin/macmony_clipd" \
     "$ROOT/vendor/bin/macmony_pointerd" \
     "$ROOT/vendor/bin/macmony_sysd" \
