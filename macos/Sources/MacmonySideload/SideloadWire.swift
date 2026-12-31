@@ -9,6 +9,15 @@ public enum SideloadWire {
     public static let trustRelativePath: String = "trust/sideload_trust.json"
     public static let stagedDirectoryName: String = "staged"
     public static let maxLineBytes: Int = 256 * 1024
+
+    /// Returns true when HarmonyOS `bm install` output reports an existing installation
+    /// signed with a different certificate (for example, error code `9568332`).
+    public static func isSignatureConflict(_ output: String) -> Bool {
+        let lowered = output.lowercased()
+        return lowered.contains("9568332")
+            || lowered.contains("sign info inconsistent")
+            || lowered.contains("signature inconsistent")
+    }
 }
 
 /// Errors produced by package inspection, local signing, staging, or guest RPC.
@@ -22,6 +31,7 @@ public enum SideloadError: Error, LocalizedError, Sendable, Equatable {
     case notConnected
     case protocolError(String)
     case timeout(String)
+    case signatureConflict(bundle: String?, output: String)
     case installFailed(bundle: String?, output: String, untrustedSignature: Bool)
     case launchFailed(bundle: String, ability: String, output: String)
 
@@ -45,6 +55,9 @@ public enum SideloadError: Error, LocalizedError, Sendable, Equatable {
             return "Sideload protocol error: \(detail)"
         case .timeout(let detail):
             return "Sideload operation timed out: \(detail)"
+        case .signatureConflict(let bundle, let output):
+            let tag = bundle ?? "package"
+            return "Failed to install \(tag): an existing version is installed with a different signature (\(output))"
         case .installFailed(let bundle, let output, let untrusted):
             let tag = bundle ?? "package"
             let suffix = untrusted ? " (untrusted signature)" : ""
@@ -202,13 +215,40 @@ public struct SideloadPingResult: Sendable, Equatable {
     public let ok: Bool
     public let bootCompleted: Bool
     public let bmsReady: Bool
+    public let apiVersion: Int?
+    public let oobeCompleted: Bool?
     public let error: String
 
-    public init(ok: Bool, bootCompleted: Bool, bmsReady: Bool, error: String = "") {
+    public init(
+        ok: Bool,
+        bootCompleted: Bool,
+        bmsReady: Bool,
+        apiVersion: Int? = nil,
+        oobeCompleted: Bool? = nil,
+        error: String = ""
+    ) {
         self.ok = ok
         self.bootCompleted = bootCompleted
         self.bmsReady = bmsReady
+        self.apiVersion = apiVersion
+        self.oobeCompleted = oobeCompleted
         self.error = error
+    }
+}
+
+/// Version metadata for an installed HarmonyOS bundle reported by `op: "versions"`.
+public struct InstalledBundleVersion: Sendable, Equatable, Codable {
+    public let versionCode: Int
+    public let versionName: String
+
+    enum CodingKeys: String, CodingKey {
+        case versionCode = "version_code"
+        case versionName = "version_name"
+    }
+
+    public init(versionCode: Int, versionName: String) {
+        self.versionCode = versionCode
+        self.versionName = versionName
     }
 }
 
@@ -222,6 +262,7 @@ public struct SideloadInstallResult: Sendable, Equatable {
     public let launched: Bool
     public let signedLocally: Bool
     public let signatureUntrusted: Bool
+    public let signatureConflict: Bool
     public let bmOutput: String
     public let aaOutput: String
     public let error: String
@@ -235,6 +276,7 @@ public struct SideloadInstallResult: Sendable, Equatable {
         launched: Bool = false,
         signedLocally: Bool = false,
         signatureUntrusted: Bool = false,
+        signatureConflict: Bool = false,
         bmOutput: String = "",
         aaOutput: String = "",
         error: String = ""
@@ -247,6 +289,7 @@ public struct SideloadInstallResult: Sendable, Equatable {
         self.launched = launched
         self.signedLocally = signedLocally
         self.signatureUntrusted = signatureUntrusted
+        self.signatureConflict = signatureConflict
         self.bmOutput = bmOutput
         self.aaOutput = aaOutput
         self.error = error

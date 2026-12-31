@@ -1,0 +1,2063 @@
+import CryptoKit
+import Darwin
+import Foundation
+import MacmonySideload
+import Testing
+import zlib
+@testable import MacmonyVMM
+
+// MARK: - Test Fixtures & Synthetic Builders
+
+private enum PreloadTestFixtures {
+    static let validHOTAURL = "https://update.dbankcdn.com/download/data/pub_13/HWHOTA_hota_900_9/test/update_full_preload_HAD-W24_test.zip"
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func makeMinimalHAPZip(
+        bundleName: String,
+        versionName: String = "1.0.0",
+        versionCode: Int = 1000000,
+        moduleName: String = "entry",
+        moduleType: String = "entry",
+        paddingBytes: Int = 1024
+    ) -> Data {
+        let moduleJSON = """
+        {
+          "app": {
+            "bundleName": "\(bundleName)",
+            "versionName": "\(versionName)",
+            "versionCode": \(versionCode)
+          },
+          "module": {
+            "name": "\(moduleName)",
+            "type": "\(moduleType)",
+            "mainElement": "EntryAbility",
+            "deviceTypes": ["2in1"]
+          }
+        }
+        """
+        var entries: [(name: String, content: Data)] = [
+            ("module.json", Data(moduleJSON.utf8)),
+        ]
+        if paddingBytes > 0 {
+            // Deterministic high-entropy bytes (SplitMix64) so DEFLATE cannot collapse the payload
+            // into a tiny block, accurately modeling compressed `.hap`/`.hsp` contents.
+            var payload = Data(count: paddingBytes)
+            var state: UInt64 = 0x9E37_79B9_7F4A_7C15 ^ UInt64(bundleName.utf8.reduce(0) { ($0 &* 131) &+ UInt64($1) })
+            for i in 0..<paddingBytes {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                payload[i] = UInt8(truncatingIfNeeded: z ^ (z >> 31))
+            }
+            entries.append(("resources/payload.bin", payload))
+        }
+        return makeStoredZip(entries: entries)
+    }
+
+    static func makeStoredZip(entries: [(name: String, content: Data)]) -> Data {
+        var zip = Data()
+        var centralDirectory = Data()
+
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            d.append(contentsOf: withUnsafeBytes(of: &le) { Array($0) })
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            d.append(contentsOf: withUnsafeBytes(of: &le) { Array($0) })
+        }
+
+        for entry in entries {
+            let nameBytes = Data(entry.name.utf8)
+            let localHeaderOffset = UInt32(zip.count)
+            let crc = entry.content.withUnsafeBytes { raw -> UInt32 in
+                let ptr = raw.baseAddress?.assumingMemoryBound(to: Bytef.self)
+                return UInt32(zlib.crc32(0, ptr, uInt(raw.count)))
+            }
+            let size = UInt32(entry.content.count)
+
+            // Local file header
+            appendU32(&zip, 0x04034B50)
+            appendU16(&zip, 20) // version needed
+            appendU16(&zip, 0)  // flags
+            appendU16(&zip, 0)  // method = STORE
+            appendU16(&zip, 0)  // time
+            appendU16(&zip, 0)  // date
+            appendU32(&zip, crc)
+            appendU32(&zip, size)
+            appendU32(&zip, size)
+            appendU16(&zip, UInt16(nameBytes.count))
+            appendU16(&zip, 0)  // extra len
+            zip.append(nameBytes)
+            zip.append(entry.content)
+
+            // Central directory header
+            appendU32(&centralDirectory, 0x02014B50)
+            appendU16(&centralDirectory, 20) // version made by
+            appendU16(&centralDirectory, 20) // version needed
+            appendU16(&centralDirectory, 0)  // flags
+            appendU16(&centralDirectory, 0)  // method = STORE
+            appendU16(&centralDirectory, 0)  // time
+            appendU16(&centralDirectory, 0)  // date
+            appendU32(&centralDirectory, crc)
+            appendU32(&centralDirectory, size)
+            appendU32(&centralDirectory, size)
+            appendU16(&centralDirectory, UInt16(nameBytes.count))
+            appendU16(&centralDirectory, 0)  // extra len
+            appendU16(&centralDirectory, 0)  // comment len
+            appendU16(&centralDirectory, 0)  // disk start
+            appendU16(&centralDirectory, 0)  // internal attr
+            appendU32(&centralDirectory, 0)  // external attr
+            appendU32(&centralDirectory, localHeaderOffset)
+            centralDirectory.append(nameBytes)
+        }
+
+        let cdOffset = UInt32(zip.count)
+        let cdSize = UInt32(centralDirectory.count)
+        zip.append(centralDirectory)
+
+        // End of Central Directory record
+        appendU32(&zip, 0x06054B50)
+        appendU16(&zip, 0)
+        appendU16(&zip, 0)
+        appendU16(&zip, UInt16(entries.count))
+        appendU16(&zip, UInt16(entries.count))
+        appendU32(&zip, cdSize)
+        appendU32(&zip, cdOffset)
+        appendU16(&zip, 0)
+        return zip
+    }
+
+    /// Builds a valid uncompressed EROFS image containing `app/<folder>/<files...>` with an intentional
+    /// sparse hole between metadata blocks and file payload blocks.
+    static func makeSyntheticEROFSImage(
+        folderName: String,
+        files: [(name: String, content: Data)],
+        sparseGapBlocks: Int = 20
+    ) -> (image: Data, metadataEndOffset: Int, payloadStartOffset: Int) {
+        let blockSize = 4096
+
+        func writeU16(_ buf: inout Data, at offset: Int, _ val: UInt16) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                buf.replaceSubrange(offset..<(offset + 2), with: raw)
+            }
+        }
+        func writeU32(_ buf: inout Data, at offset: Int, _ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                buf.replaceSubrange(offset..<(offset + 4), with: raw)
+            }
+        }
+        func writeU64(_ buf: inout Data, at offset: Int, _ val: UInt64) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                buf.replaceSubrange(offset..<(offset + 8), with: raw)
+            }
+        }
+
+        func makeDirectoryBlock(entries: [(nid: UInt64, name: String, fileType: UInt8)]) -> Data {
+            var block = Data(count: blockSize)
+            let nameBase = entries.count * 12
+            var cursor = nameBase
+            for (idx, entry) in entries.enumerated() {
+                let nameBytes = Array(entry.name.utf8)
+                writeU64(&block, at: idx * 12, entry.nid)
+                writeU16(&block, at: idx * 12 + 8, UInt16(cursor))
+                block[idx * 12 + 10] = entry.fileType
+                block[idx * 12 + 11] = 0
+                block.replaceSubrange(cursor..<(cursor + nameBytes.count), with: nameBytes)
+                cursor += nameBytes.count
+            }
+            return block
+        }
+
+        // Block allocation:
+        // 0: superblock (at byte 1024)
+        // 1: metadata block (inodes at nid 0, 1, 2, 3...)
+        // 2: root dir (/)
+        // 3: /app dir
+        // 4: /app/<folderName> dir
+        // 5 ..< 5 + sparseGapBlocks: unreferenced zero gap (tests sparse APFS holes & mid-stream DEFLATE)
+        // payloadStartBlock...: regular file payloads
+        let payloadStartBlock = 5 + sparseGapBlocks
+        var fileBlocks: [(startBlock: Int, content: Data)] = []
+        var nextBlock = payloadStartBlock
+        for file in files {
+            fileBlocks.append((startBlock: nextBlock, content: file.content))
+            let blocksNeeded = max(1, (file.content.count + blockSize - 1) / blockSize)
+            nextBlock += blocksNeeded
+        }
+
+        let totalBlocks = nextBlock + 2 // extra tail gap to verify final ftruncate
+        var image = Data(count: totalBlocks * blockSize)
+
+        // Superblock at offset 1024
+        writeU32(&image, at: 1024 + 0, 0xE0F5_E1E2) // magic
+        image[1024 + 12] = 12 // blkszbits = 12 (4096)
+        writeU16(&image, at: 1024 + 14, 0) // root_nid = 0
+        writeU32(&image, at: 1024 + 40, 1) // meta_blkaddr = 1
+        writeU32(&image, at: 1024 + 80, 0) // feature_incompat = 0
+
+        func writeCompactInode(nid: Int, mode: UInt16, size: UInt32, rawBlkAddr: UInt32) {
+            let base = blockSize + nid * 32
+            writeU16(&image, at: base + 0, 0) // compact 32B, layout 0 (flat plain)
+            writeU16(&image, at: base + 2, 0) // xattr_icount = 0
+            writeU16(&image, at: base + 4, mode)
+            writeU16(&image, at: base + 6, 1) // nlink = 1
+            writeU32(&image, at: base + 8, size)
+            writeU32(&image, at: base + 16, rawBlkAddr)
+        }
+
+        // Directory blocks & inodes
+        let rootDir = makeDirectoryBlock(entries: [(nid: 1, name: "app", fileType: 2)])
+        let appDir = makeDirectoryBlock(entries: [(nid: 2, name: folderName, fileType: 2)])
+        let folderEntries = files.enumerated().map { idx, file in
+            (nid: UInt64(3 + idx), name: file.name, fileType: UInt8(1))
+        }
+        let folderDir = makeDirectoryBlock(entries: folderEntries)
+
+        writeCompactInode(nid: 0, mode: 0o040755, size: UInt32(blockSize), rawBlkAddr: 2)
+        writeCompactInode(nid: 1, mode: 0o040755, size: UInt32(blockSize), rawBlkAddr: 3)
+        writeCompactInode(nid: 2, mode: 0o040755, size: UInt32(blockSize), rawBlkAddr: 4)
+
+        image.replaceSubrange((2 * blockSize)..<(3 * blockSize), with: rootDir)
+        image.replaceSubrange((3 * blockSize)..<(4 * blockSize), with: appDir)
+        image.replaceSubrange((4 * blockSize)..<(5 * blockSize), with: folderDir)
+
+        for (idx, fb) in fileBlocks.enumerated() {
+            writeCompactInode(
+                nid: 3 + idx,
+                mode: 0o100644,
+                size: UInt32(fb.content.count),
+                rawBlkAddr: UInt32(fb.startBlock)
+            )
+            let startOffset = fb.startBlock * blockSize
+            image.replaceSubrange(startOffset..<(startOffset + fb.content.count), with: fb.content)
+        }
+
+        return (
+            image: image,
+            metadataEndOffset: 5 * blockSize,
+            payloadStartOffset: payloadStartBlock * blockSize
+        )
+    }
+
+    struct SyntheticArchiveBundle {
+        let zipBytes: Data
+        let descriptor: PreloadAppDescriptor
+        let expectedFiles: [String: Data]
+        let midStreamPartCompressed: Data
+    }
+
+    /// Creates a synthetic `.zip` containing a multi-block raw-DEFLATE `update.bin` whose second
+    /// block explicitly requires a 32 KiB zero dictionary (`inflateSetDictionary`) to decode mid-stream!
+    static func makeSyntheticPreloadArchive(
+        bundle: String = "com.example.synthetic",
+        folder: String = "SyntheticApp",
+        url: String = PreloadTestFixtures.validHOTAURL,
+        entryPayloadSize: Int = 14_000,
+        hspPayloadSize: Int = 10_000
+    ) throws -> SyntheticArchiveBundle {
+        let entryData = makeMinimalHAPZip(
+            bundleName: bundle,
+            versionName: "2.1.0",
+            versionCode: 2010000,
+            moduleName: "entry",
+            moduleType: "entry",
+            paddingBytes: entryPayloadSize
+        )
+        let hspData = makeMinimalHAPZip(
+            bundleName: bundle,
+            versionName: "2.1.0",
+            versionCode: 2010000,
+            moduleName: "shared",
+            moduleType: "shared",
+            paddingBytes: hspPayloadSize
+        )
+        let extraConfig = Data(#"{"ignored":true}"#.utf8)
+
+        let erofs = makeSyntheticEROFSImage(
+            folderName: folder,
+            files: [
+                ("entry.hap", entryData),
+                ("shared.hsp", hspData),
+                ("ag_config.json", extraConfig),
+            ],
+            sparseGapBlocks: 20 // 80 KiB zero gap between metadata and file payloads
+        )
+
+        let headerSize = 3013
+        var updateBin = Data(repeating: 0x5A, count: headerSize)
+        updateBin.append(erofs.image)
+
+        // Split update.bin into 3 raw DEFLATE chunks using Z_SYNC_FLUSH on chunk 0 and chunk 1:
+        // - Chunk 0: header + EROFS metadata + 36 KiB of zeros (fills the 32 KiB LZ77 sliding window with zeros!)
+        // - Chunk 1: remaining 44 KiB of zeros (compiles into LZ77 back-references into the 32 KiB zero window!)
+        //            + all file payloads -> starting raw inflate at Chunk 1 REQUIRES inflateSetDictionary(zeros, 32768)!
+        let metaSpanEnd = headerSize + erofs.metadataEndOffset
+        let zeroWindowWarmupEnd = metaSpanEnd + 36_864 // 36 KiB of zeros inside the sparse gap
+        let payloadSpanStart = headerSize + erofs.payloadStartOffset
+
+        let chunk0Plain = Data(updateBin[0..<zeroWindowWarmupEnd])
+        let chunk1Plain = Data(updateBin[zeroWindowWarmupEnd..<updateBin.count])
+
+        var dStream = z_stream()
+        let initRC = deflateInit2_(
+            &dStream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            -15,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        try #require(initRC == Z_OK)
+        defer { _ = deflateEnd(&dStream) }
+
+        func compressChunk(_ input: Data, flush: Int32) throws -> Data {
+            var output = Data()
+            var outBuf = [UInt8](repeating: 0, count: 65_536)
+            try input.withUnsafeBytes { rawIn in
+                let baseIn = rawIn.baseAddress?.assumingMemoryBound(to: Bytef.self)
+                dStream.next_in = UnsafeMutablePointer(mutating: baseIn)
+                dStream.avail_in = uInt(rawIn.count)
+
+                while true {
+                    let rc: Int32 = outBuf.withUnsafeMutableBufferPointer { outPtr in
+                        dStream.next_out = outPtr.baseAddress
+                        dStream.avail_out = uInt(outPtr.count)
+                        let r = deflate(&dStream, flush)
+                        let produced = outPtr.count - Int(dStream.avail_out)
+                        if produced > 0, let base = outPtr.baseAddress {
+                            output.append(base, count: produced)
+                        }
+                        return r
+                    }
+                    if flush == Z_FINISH {
+                        if rc == Z_STREAM_END { break }
+                        try #require(rc == Z_OK || rc == Z_BUF_ERROR)
+                    } else {
+                        try #require(rc == Z_OK || rc == Z_BUF_ERROR)
+                        if dStream.avail_in == 0 && dStream.avail_out > 0 { break }
+                    }
+                }
+            }
+            return output
+        }
+
+        let comp0 = try compressChunk(chunk0Plain, flush: Z_SYNC_FLUSH)
+        let comp1 = try compressChunk(chunk1Plain, flush: Z_FINISH)
+
+        // Wrap raw DEFLATE stream inside a synthetic zip prefix + trailing footer
+        let zipPrefix = Data(repeating: 0xAB, count: 128)
+        let zipSuffix = Data(repeating: 0xCD, count: 64)
+        var zipBytes = Data()
+        zipBytes.append(zipPrefix)
+        let part0CompStart = Int64(zipBytes.count)
+        zipBytes.append(comp0)
+        let part0CompEnd = Int64(zipBytes.count)
+        let part1CompStart = Int64(zipBytes.count)
+        zipBytes.append(comp1)
+        let part1CompEnd = Int64(zipBytes.count)
+        zipBytes.append(zipSuffix)
+
+        let pkg = PreloadPackage(
+            url: url,
+            size: Int64(zipBytes.count),
+            image: Int64(headerSize),
+            length: Int64(updateBin.count)
+        )
+
+        let part0 = PreloadPart(
+            compStart: part0CompStart,
+            compEnd: part0CompEnd,
+            outOffset: 0,
+            plainStart: Int64(headerSize),
+            plainEnd: Int64(metaSpanEnd)
+        )
+        let part1 = PreloadPart(
+            compStart: part1CompStart,
+            compEnd: part1CompEnd,
+            outOffset: Int64(zeroWindowWarmupEnd),
+            plainStart: Int64(payloadSpanStart),
+            plainEnd: Int64(updateBin.count)
+        )
+
+        let entry = PreloadAppEntry(
+            bundle: bundle,
+            name: "Synthetic App",
+            version: "2.1.0",
+            code: 2010000,
+            min: 50000012,
+            types: ["2in1"],
+            folder: folder,
+            size: Int64(entryData.count + hspData.count),
+            files: [
+                "entry.hap": sha256Hex(entryData),
+                "shared.hsp": sha256Hex(hspData),
+            ],
+            parts: [part0, part1],
+            package: 0
+        )
+
+        let descriptor = PreloadAppDescriptor(
+            entry: entry,
+            package: pkg,
+            packageIndex: 0,
+            isPCNative: true,
+            englishAlias: "Synthetic App"
+        )
+
+        return SyntheticArchiveBundle(
+            zipBytes: zipBytes,
+            descriptor: descriptor,
+            expectedFiles: [
+                "entry.hap": entryData,
+                "shared.hsp": hspData,
+            ],
+            midStreamPartCompressed: comp1
+        )
+    }
+}
+
+// MARK: - Thread-Safe Mock URLProtocol
+
+private final class PreloadMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data, URLRequest?)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlersByPath: [String: Handler] = [:]
+
+    static func register(path: String, handler: @escaping Handler) {
+        lock.lock()
+        handlersByPath[path] = handler
+        lock.unlock()
+    }
+
+    static func unregister(path: String) {
+        lock.lock()
+        handlersByPath.removeValue(forKey: path)
+        lock.unlock()
+    }
+
+    static func makeSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PreloadMockURLProtocol.self]
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return config
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+
+        let handler: Handler?
+        Self.lock.lock()
+        handler = Self.handlersByPath[url.path]
+        Self.lock.unlock()
+
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+
+        do {
+            let (response, data, redirectRequest) = try handler(request)
+            if let redirectRequest {
+                client?.urlProtocol(self, wasRedirectedTo: redirectRequest, redirectResponse: response)
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+// MARK: - PreloadTests Root Suite
+
+@Suite("Preload Backend Tests")
+struct PreloadTests {
+
+// MARK: - Suite 1: PreloadCatalog Tests
+
+@Suite("PreloadCatalog Validation, Filtering & Refresh Tests")
+struct CatalogTests {
+    @Test("Bundled preload.json loads cleanly with 37 PC apps (15 PC-native + 22 universal) and resolves all 6 duplicates")
+    func bundledCatalogLoadsAndValidatesAll37PCApps() throws {
+        let doc = try PreloadCatalog.loadBundled()
+        #expect(doc.format == 1)
+        #expect(doc.packages.count == 6)
+        #expect(doc.apps.count == 60)
+
+        for pkg in doc.packages {
+            let validated = try FirmwareDownloader.validateHOTAURL(pkg.url)
+            #expect(validated.scheme == "https")
+            #expect(pkg.validatedURL == validated)
+        }
+
+        let pcApps = PreloadCatalog.compatibleApps(
+            from: doc,
+            deviceType: "2in1",
+            firmwareVersion: "7.0.0.105 SP10",
+            guestAPIVersion: 26
+        )
+        #expect(pcApps.count == 37)
+
+        let pcNative = pcApps.filter(\.isPCNative)
+        let universal = pcApps.filter { !$0.isPCNative }
+        #expect(pcNative.count == 15)
+        #expect(universal.count == 22)
+
+        // All 37 apps have curated English aliases for `en` locale & search.
+        for app in pcApps {
+            #expect(app.englishAlias?.isEmpty == false)
+            #expect(app.displayName(for: Locale(identifier: "zh-Hans")) == app.name)
+            #expect(app.displayName(for: Locale(identifier: "en")) == app.englishAlias)
+        }
+
+        let byBundle = Dictionary(uniqueKeysWithValues: pcApps.map { ($0.bundle, $0) })
+
+        // Verify all 6 duplicate 2in1 bundles cleanly resolved to their newer versions.
+        #expect(byBundle["cn.wps.mobileoffice.hap"]?.versionCode == 1_001_201)
+        #expect(byBundle["cn.wps.mobileoffice.hap"]?.fileCount == 46)
+        #expect(byBundle["com.amap.hmapp"]?.versionCode == 160_620)
+        #expect(byBundle["com.edrawsoft.mindmaster.pc"]?.versionCode == 1_000_053)
+        #expect(byBundle["com.kuaishou.hmapp"]?.versionCode == 102)
+        #expect(byBundle["com.meitu.mtxxpro"]?.versionCode == 700_600_900)
+        #expect(byBundle["com.meitu.mtxxpro"]?.isPCNative == true)
+        #expect(byBundle["com.vip.hosapp"]?.versionCode == 600_610)
+
+        // Verify strict guest API level filtering: on API 15, API-20 apps drop or fall back.
+        let api15Apps = PreloadCatalog.compatibleApps(
+            from: doc,
+            deviceType: "2in1",
+            firmwareVersion: "7.0.0.105 SP10",
+            guestAPIVersion: 15
+        )
+        let api15ByBundle = Dictionary(uniqueKeysWithValues: api15Apps.map { ($0.bundle, $0) })
+        #expect(api15ByBundle["com.haozip2345.app"] == nil) // requires API 20
+        #expect(api15ByBundle["cn.wps.mobileoffice.hap"]?.versionCode == 1_000_800) // API 15 fallback
+        #expect(api15ByBundle["cn.wps.mobileoffice.hap"]?.fileCount == 53)
+
+        // Verify tie-breaking by smallest loadBytes when bundle + versionCode match.
+        let pkg = doc.packages[0]
+        let heavy = PreloadAppEntry(
+            bundle: "com.tie.test",
+            name: "Tie",
+            version: "1.0",
+            code: 10,
+            min: 50000012,
+            types: ["2in1"],
+            folder: "TieA",
+            size: 1000,
+            files: ["a.hap": String(repeating: "a", count: 64)],
+            parts: [PreloadPart(compStart: 0, compEnd: 500, outOffset: 0, plainStart: 0, plainEnd: 500)],
+            package: 0
+        )
+        let light = PreloadAppEntry(
+            bundle: "com.tie.test",
+            name: "Tie",
+            version: "1.0",
+            code: 10,
+            min: 50000012,
+            types: ["2in1"],
+            folder: "TieB",
+            size: 1000,
+            files: ["a.hap": String(repeating: "a", count: 64)],
+            parts: [PreloadPart(compStart: 0, compEnd: 200, outOffset: 0, plainStart: 0, plainEnd: 500)],
+            package: 0
+        )
+        let tieDoc = PreloadCatalogDocument(format: 1, made: 1, packages: [pkg], apps: [heavy, light])
+        try PreloadCatalog.validate(tieDoc)
+        let chosen = try #require(PreloadCatalog.compatibleApps(from: tieDoc).first)
+        #expect(chosen.loadBytes == 200)
+        #expect(chosen.folder == "TieB")
+    }
+
+    @Test("Strict validator rejects unsupported format, bad URLs, traversal names, invalid SHA-256, and out-of-bounds parts")
+    func strictValidatorRejectsMalformedAndUnsafeCatalogs() {
+        let validSHA = String(repeating: "0", count: 64)
+        let validPkg = PreloadPackage(url: PreloadTestFixtures.validHOTAURL, size: 10_000, image: 1024, length: 20_000)
+        let validPart = PreloadPart(compStart: 100, compEnd: 500, outOffset: 0, plainStart: 1024, plainEnd: 4096)
+        let validApp = PreloadAppEntry(
+            bundle: "com.valid.app",
+            name: "Valid",
+            version: "1.0",
+            code: 1,
+            min: 50000012,
+            types: ["2in1"],
+            folder: "ValidApp",
+            size: 1024,
+            files: ["entry.hap": validSHA],
+            parts: [validPart],
+            package: 0
+        )
+
+        // 1. Bad format
+        let badFormat = PreloadCatalogDocument(format: 2, made: 100, packages: [validPkg], apps: [validApp])
+        #expect(throws: PreloadCatalogError.unsupportedFormat(2)) {
+            try PreloadCatalog.validate(badFormat)
+        }
+
+        // 2. Disallowed URL
+        let evilPkg = PreloadPackage(url: "https://evil.example.com/update.zip", size: 10_000, image: 1024, length: 20_000)
+        #expect(throws: PreloadCatalogError.invalidPackageURL(index: 0, url: evilPkg.url)) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [evilPkg], apps: [validApp]))
+        }
+
+        // 3. Path traversal in bundle, folder, and filename
+        let badBundle = PreloadAppEntry(
+            bundle: "../etc/passwd", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["a.hap": validSHA], parts: [validPart], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [badBundle]))
+        }
+
+        let badFolder = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "app/../../escape", size: 1, files: ["a.hap": validSHA], parts: [validPart], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [badFolder]))
+        }
+
+        let badFileExt = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["script.sh": validSHA], parts: [validPart], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [badFileExt]))
+        }
+
+        let badFileTraversal = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["a..b.hap": validSHA], parts: [validPart], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [badFileTraversal]))
+        }
+
+        // 4. Invalid SHA-256 (uppercase or wrong length)
+        let badSHA = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["a.hap": String(repeating: "A", count: 64)], parts: [validPart], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [badSHA]))
+        }
+
+        // 5. Out-of-bounds parts (compEnd > zipSize and plainEnd > length)
+        let oobComp = PreloadPart(compStart: 100, compEnd: 10_001, outOffset: 0, plainStart: 1024, plainEnd: 4096)
+        let appOOBComp = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["a.hap": validSHA], parts: [oobComp], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [appOOBComp]))
+        }
+
+        let oobPlain = PreloadPart(compStart: 100, compEnd: 500, outOffset: 0, plainStart: 1024, plainEnd: 20_001)
+        let appOOBPlain = PreloadAppEntry(
+            bundle: "com.ok.app", name: "X", version: "1", code: 1, min: 1, types: ["2in1"],
+            folder: "Ok", size: 1, files: ["a.hap": validSHA], parts: [oobPlain], package: 0
+        )
+        #expect(throws: PreloadCatalogError.self) {
+            try PreloadCatalog.validate(PreloadCatalogDocument(format: 1, made: 100, packages: [validPkg], apps: [appOOBPlain]))
+        }
+    }
+
+    @Test("Remote ETag 304 refresh and monotonic made timestamp guard prevent stale downgrades")
+    func remoteETagRefresh304AndMonotonicMadeGuard() async throws {
+        let fm = FileManager.default
+        let cacheDir = fm.temporaryDirectory.appendingPathComponent("macmony-preload-cat-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: cacheDir) }
+
+        let bundled = try PreloadCatalog.loadBundled()
+        let testPath = "/preload-catalog-refresh-\(UUID().uuidString).json"
+        let remoteURL = URL(string: "https://raw.githubusercontent.com\(testPath)")!
+        defer { PreloadMockURLProtocol.unregister(path: testPath) }
+
+        let newerDoc = PreloadCatalogDocument(
+            format: 1,
+            made: bundled.made + 3600,
+            packages: bundled.packages,
+            apps: bundled.apps
+        )
+        let newerData = try JSONEncoder().encode(newerDoc)
+
+        let olderDoc = PreloadCatalogDocument(
+            format: 1,
+            made: bundled.made - 3600,
+            packages: bundled.packages,
+            apps: bundled.apps
+        )
+        let olderData = try JSONEncoder().encode(olderDoc)
+
+        final class RequestRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var mode: Int = 0
+            var observedIfNoneMatch: [String?] = []
+
+            func nextMode(ifNoneMatch: String?) -> Int {
+                lock.lock(); defer { lock.unlock() }
+                observedIfNoneMatch.append(ifNoneMatch)
+                return mode
+            }
+
+            func setMode(_ m: Int) {
+                lock.lock(); defer { lock.unlock() }
+                mode = m
+            }
+        }
+
+        let recorder = RequestRecorder()
+        PreloadMockURLProtocol.register(path: testPath) { req in
+            let mode = recorder.nextMode(ifNoneMatch: req.value(forHTTPHeaderField: "If-None-Match"))
+            switch mode {
+            case 0:
+                let resp = HTTPURLResponse(
+                    url: remoteURL, statusCode: 200, httpVersion: nil,
+                    headerFields: ["ETag": "\"catalog-v2\""]
+                )!
+                return (resp, newerData, nil)
+            case 1:
+                let resp = HTTPURLResponse(
+                    url: remoteURL, statusCode: 304, httpVersion: nil,
+                    headerFields: ["ETag": "\"catalog-v2\""]
+                )!
+                return (resp, Data(), nil)
+            default:
+                let resp = HTTPURLResponse(
+                    url: remoteURL, statusCode: 200, httpVersion: nil,
+                    headerFields: ["ETag": "\"catalog-old\""]
+                )!
+                return (resp, olderData, nil)
+            }
+        }
+
+        let config = PreloadMockURLProtocol.makeSessionConfiguration()
+
+        // 1. Initial refresh receives newer catalog + ETag -> cached atomically.
+        let r1 = try await PreloadCatalog.refreshCatalog(
+            catalogURL: remoteURL,
+            cacheDir: cacheDir,
+            sessionConfiguration: config
+        )
+        #expect(r1.source == .remoteUpdated)
+        #expect(r1.document.made == bundled.made + 3600)
+
+        // 2. Subsequent refresh sends If-None-Match and handles 304 Not Modified cleanly.
+        recorder.setMode(1)
+        let r2 = try await PreloadCatalog.refreshCatalog(
+            catalogURL: remoteURL,
+            cacheDir: cacheDir,
+            sessionConfiguration: config
+        )
+        #expect(r2.source == .remoteNotModified)
+        #expect(r2.document.made == bundled.made + 3600)
+        #expect(recorder.observedIfNoneMatch.count == 2)
+        #expect(recorder.observedIfNoneMatch[1] == "\"catalog-v2\"")
+
+        // 3. Stale remote response (older `made`) is rejected by monotonic guard.
+        recorder.setMode(2)
+        let r3 = try await PreloadCatalog.refreshCatalog(
+            catalogURL: remoteURL,
+            cacheDir: cacheDir,
+            sessionConfiguration: config
+        )
+        #expect(r3.source == .cached)
+        #expect(r3.document.made == bundled.made + 3600)
+        #expect(r3.errorDescription != nil)
+
+        // 4. Stale on-disk cache older than bundled never downgrades bundled catalog.
+        let staleCacheDir = fm.temporaryDirectory.appendingPathComponent("macmony-preload-stale-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staleCacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staleCacheDir) }
+        try olderData.write(to: staleCacheDir.appendingPathComponent("preload-catalog.cache.json"))
+        let newest = try PreloadCatalog.loadNewestAvailable(cacheDir: staleCacheDir)
+        #expect(newest.source == .bundled)
+        #expect(newest.document.made == bundled.made)
+    }
+
+    @Test("Matches local preload zip files by exact regular file byte size")
+    func localPackageMatcherByFileSize() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("macmony-local-match-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let doc = PreloadCatalogDocument(
+            format: 1,
+            made: 100,
+            packages: [
+                PreloadPackage(url: PreloadTestFixtures.validHOTAURL, size: 1234, image: 100, length: 2000),
+                PreloadPackage(url: PreloadTestFixtures.validHOTAURL, size: 5678, image: 100, length: 8000),
+            ],
+            apps: []
+        )
+
+        let zip0 = dir.appendingPathComponent("update_full_preload_HAD-W24.zip")
+        let other = dir.appendingPathComponent("unrelated.zip")
+        try Data(repeating: 0x11, count: 1234).write(to: zip0)
+        try Data(repeating: 0x22, count: 999).write(to: other)
+
+        #expect(PreloadCatalog.matchLocalPackage(at: zip0, in: doc) == 0)
+        #expect(PreloadCatalog.matchLocalPackage(at: other, in: doc) == nil)
+
+        let matched = PreloadCatalog.matchLocalPackages(at: [dir], in: doc)
+        #expect(matched.count == 1)
+        #expect(matched[0]?.standardizedFileURL == zip0.standardizedFileURL)
+    }
+}
+
+// MARK: - Suite 2: PreloadRangeFetcher (libz + MacmonyImageUnpacker + HTTP Range) Tests
+
+@Suite("PreloadRangeFetcher libz, EROFS & HTTP Range Tests", .serialized)
+struct RangeFetcherTests {
+    @Test("Inflates mid-stream raw DEFLATE via libz 32 KiB zero dictionary, unpacks real EROFS via MacmonyImageUnpacker, verifies SHA-256, and cleans up temp files")
+    func midStreamDeflateZeroDictionaryAndRealEROFSUnpackOverHTTP() async throws {
+        let testPath = "/download/data/pub_13/test-midstream-\(UUID().uuidString).zip"
+        let testURL = "https://update.dbankcdn.com\(testPath)"
+        defer { PreloadMockURLProtocol.unregister(path: testPath) }
+
+        let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive(url: testURL)
+
+        // Prove that part 1 genuinely requires a 32 KiB zero dictionary: raw inflate WITHOUT
+        // inflateSetDictionary MUST fail with Z_DATA_ERROR!
+        do {
+            var rawStream = z_stream()
+            try #require(inflateInit2_(&rawStream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK)
+            defer { _ = inflateEnd(&rawStream) }
+            var out = [UInt8](repeating: 0, count: 128 * 1024)
+            let rc: Int32 = archive.midStreamPartCompressed.withUnsafeBytes { inRaw in
+                rawStream.next_in = UnsafeMutablePointer(mutating: inRaw.baseAddress?.assumingMemoryBound(to: Bytef.self))
+                rawStream.avail_in = uInt(inRaw.count)
+                return out.withUnsafeMutableBufferPointer { outBuf in
+                    rawStream.next_out = outBuf.baseAddress
+                    rawStream.avail_out = uInt(outBuf.count)
+                    return inflate(&rawStream, Z_NO_FLUSH)
+                }
+            }
+            #expect(rc == Z_DATA_ERROR)
+        }
+
+        final class HTTPStats: @unchecked Sendable {
+            private let lock = NSLock()
+            var ranges: [String] = []
+            var acceptEncodings: [String?] = []
+
+            func record(range: String, encoding: String?) {
+                lock.lock()
+                ranges.append(range)
+                acceptEncodings.append(encoding)
+                lock.unlock()
+            }
+        }
+
+        let stats = HTTPStats()
+        let zipBytes = archive.zipBytes
+        let etag = "\"synthetic-etag-1\""
+
+        PreloadMockURLProtocol.register(path: testPath) { req in
+            let rangeHeader = req.value(forHTTPHeaderField: "Range") ?? ""
+            stats.record(range: rangeHeader, encoding: req.value(forHTTPHeaderField: "Accept-Encoding"))
+            guard rangeHeader.hasPrefix("bytes=") else {
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(), nil)
+            }
+            let bounds = rangeHeader.dropFirst(6).split(separator: "-")
+            let start = Int(bounds[0])!
+            let end = Int(bounds[1])!
+            let slice = zipBytes[start...end]
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                    "ETag": etag,
+                ]
+            )!
+            return (resp, Data(slice), nil)
+        }
+
+        let fm = FileManager.default
+        let dstDir = fm.temporaryDirectory.appendingPathComponent("macmony-extract-dst-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dstDir) }
+
+        let beforeTmp = Set((try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? [])
+
+        // Use 4 KiB chunkSize so multi-chunk parallel HTTP fetching + `.z.part` path is also exercised.
+        let fetcher = PreloadRangeFetcher(
+            sessionConfiguration: PreloadMockURLProtocol.makeSessionConfiguration(),
+            chunkSizeBytes: 4096,
+            maxConcurrentChunks: 4,
+            freeSpaceMarginBytes: 1024 * 1024
+        )
+
+        let extracted = try await fetcher.extract(app: archive.descriptor, to: dstDir)
+        #expect(extracted.map(\.lastPathComponent) == ["entry.hap", "shared.hsp"])
+
+        // Extra non-catalog file (`ag_config.json`) must NOT be staged into destination.
+        #expect(!fm.fileExists(atPath: dstDir.appendingPathComponent("ag_config.json").path))
+
+        // Bit-exact verification of extracted `.hap` and `.hsp` files.
+        for (name, expectedData) in archive.expectedFiles {
+            let actualData = try Data(contentsOf: dstDir.appendingPathComponent(name))
+            #expect(actualData == expectedData)
+        }
+
+        // Verify Range probe + identity encoding headers.
+        #expect(stats.ranges.first == "bytes=0-0")
+        #expect(stats.ranges.count >= 3)
+        #expect(stats.acceptEncodings.allSatisfy { $0 == "identity" })
+
+        // Verify zero temp `.image` or `.z.part` files leaked in temporaryDirectory.
+        let afterTmp = Set((try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? [])
+        let leaked = afterTmp.subtracting(beforeTmp).filter {
+            $0.hasPrefix("macmony-preload-") || $0.hasPrefix("mp-")
+        }
+        #expect(leaked.isEmpty)
+    }
+
+    @Test("Local zip pread extraction bypasses network completely and unpacks bit-identical files")
+    func localZipPreadExtractionBypassesNetwork() async throws {
+        let testPath = "/download/data/pub_13/test-local-\(UUID().uuidString).zip"
+        let testURL = "https://update.dbankcdn.com\(testPath)"
+        defer { PreloadMockURLProtocol.unregister(path: testPath) }
+
+        let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive(url: testURL)
+
+        PreloadMockURLProtocol.register(path: testPath) { _ in
+            Issue.record("Network request was issued despite matching local .zip")
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("macmony-local-extract-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let localZip = workDir.appendingPathComponent("update_full_preload_local.zip")
+        try archive.zipBytes.write(to: localZip)
+
+        let dstDir = workDir.appendingPathComponent("out", isDirectory: true)
+        let fetcher = PreloadRangeFetcher(
+            sessionConfiguration: PreloadMockURLProtocol.makeSessionConfiguration(),
+            freeSpaceMarginBytes: 1024 * 1024
+        )
+
+        let extracted = try await fetcher.extract(
+            app: archive.descriptor,
+            to: dstDir,
+            localPackageURL: localZip
+        )
+        #expect(extracted.map(\.lastPathComponent) == ["entry.hap", "shared.hsp"])
+        for (name, expectedData) in archive.expectedFiles {
+            #expect(try Data(contentsOf: dstDir.appendingPathComponent(name)) == expectedData)
+        }
+    }
+
+    @Test("Rejects HTTP redirects, mid-transfer ETag mismatches, package size mismatches, and SHA-256 tampering")
+    func rejectsRedirectETagMismatchSizeMismatchAndChecksumTampering() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("macmony-sec-fetch-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let fetcher = PreloadRangeFetcher(
+            sessionConfiguration: PreloadMockURLProtocol.makeSessionConfiguration(),
+            chunkSizeBytes: 4096,
+            maxConcurrentChunks: 2,
+            freeSpaceMarginBytes: 1024 * 1024
+        )
+
+        // 1. HTTP 302 redirect rejection
+        do {
+            let redirPath = "/download/data/pub_13/test-redir-\(UUID().uuidString).zip"
+            let redirURL = "https://update.dbankcdn.com\(redirPath)"
+            defer { PreloadMockURLProtocol.unregister(path: redirPath) }
+            let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive(url: redirURL)
+
+            PreloadMockURLProtocol.register(path: redirPath) { req in
+                let target = URL(string: "https://evil.example.com/hijacked.zip")!
+                let resp = HTTPURLResponse(
+                    url: req.url!, statusCode: 302, httpVersion: nil,
+                    headerFields: ["Location": target.absoluteString]
+                )!
+                return (resp, Data(), URLRequest(url: target))
+            }
+
+            await #expect(throws: PreloadExtractionError.redirectRejected(
+                url: redirURL,
+                location: "https://evil.example.com/hijacked.zip"
+            )) {
+                _ = try await fetcher.extract(app: archive.descriptor, to: workDir.appendingPathComponent("redir"))
+            }
+        }
+
+        // 2. Mid-transfer ETag mismatch
+        do {
+            let etagPath = "/download/data/pub_13/test-etag-\(UUID().uuidString).zip"
+            let etagURL = "https://update.dbankcdn.com\(etagPath)"
+            defer { PreloadMockURLProtocol.unregister(path: etagPath) }
+            let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive(url: etagURL)
+            let zipBytes = archive.zipBytes
+
+            PreloadMockURLProtocol.register(path: etagPath) { req in
+                let rangeHeader = req.value(forHTTPHeaderField: "Range") ?? ""
+                let bounds = rangeHeader.dropFirst(6).split(separator: "-")
+                let start = Int(bounds[0])!
+                let end = Int(bounds[1])!
+                let isProbe = (start == 0 && end == 0)
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 206,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                        "ETag": isProbe ? "\"v1\"" : "\"v2\"",
+                    ]
+                )!
+                return (resp, Data(zipBytes[start...end]), nil)
+            }
+
+            await #expect(throws: PreloadExtractionError.etagMismatch(expected: "\"v1\"", actual: "\"v2\"")) {
+                _ = try await fetcher.extract(app: archive.descriptor, to: workDir.appendingPathComponent("etag"))
+            }
+        }
+
+        // 3. SHA-256 mismatch leaves destination untouched
+        do {
+            let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive()
+            let localZip = workDir.appendingPathComponent("tamper.zip")
+            try archive.zipBytes.write(to: localZip)
+
+            var tamperedFiles = archive.descriptor.entry.files
+            tamperedFiles["entry.hap"] = String(repeating: "f", count: 64)
+            let tamperedEntry = PreloadAppEntry(
+                bundle: archive.descriptor.bundle,
+                name: archive.descriptor.name,
+                version: archive.descriptor.version,
+                code: archive.descriptor.versionCode,
+                min: archive.descriptor.entry.min,
+                types: archive.descriptor.entry.types,
+                folder: archive.descriptor.folder,
+                size: archive.descriptor.size,
+                files: tamperedFiles,
+                parts: archive.descriptor.parts,
+                package: archive.descriptor.packageIndex
+            )
+            let tamperedDesc = PreloadAppDescriptor(
+                entry: tamperedEntry,
+                package: archive.descriptor.package,
+                packageIndex: 0,
+                isPCNative: true,
+                englishAlias: nil
+            )
+
+            let outDir = workDir.appendingPathComponent("tamper-out")
+            do {
+                _ = try await fetcher.extract(app: tamperedDesc, to: outDir, localPackageURL: localZip)
+                Issue.record("Expected checksumMismatch error")
+            } catch let err as PreloadExtractionError {
+                if case .checksumMismatch(let file, _, _) = err {
+                    #expect(file == "entry.hap")
+                } else {
+                    Issue.record("Unexpected error: \(err)")
+                }
+            }
+            #expect(!fm.fileExists(atPath: outDir.path))
+        }
+
+        // 4. Host disk-space pre-flight check rejects impossible required space
+        do {
+            let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive()
+            let strictDiskFetcher = PreloadRangeFetcher(
+                sessionConfiguration: PreloadMockURLProtocol.makeSessionConfiguration(),
+                freeSpaceMarginBytes: Int64.max / 2
+            )
+            do {
+                _ = try await strictDiskFetcher.extract(app: archive.descriptor, to: workDir.appendingPathComponent("nospace"))
+                Issue.record("Expected insufficientDiskSpace error")
+            } catch let err as PreloadExtractionError {
+                if case .insufficientDiskSpace = err {
+                    // expected
+                } else {
+                    Issue.record("Unexpected error: \(err)")
+                }
+            }
+        }
+    }
+
+    @Test("Resumable .z.part sidecar skips completed chunks on retry and cleans up after completion")
+    func resumableSidecarReusesCompletedChunks() async throws {
+        let testPath = "/download/data/pub_13/test-resume-\(UUID().uuidString).zip"
+        let testURL = "https://update.dbankcdn.com\(testPath)"
+        defer { PreloadMockURLProtocol.unregister(path: testPath) }
+
+        let archive = try PreloadTestFixtures.makeSyntheticPreloadArchive(
+            url: testURL,
+            entryPayloadSize: 20_000,
+            hspPayloadSize: 16_000
+        )
+        let zipBytes = archive.zipBytes
+        let part1 = archive.descriptor.parts[1]
+        try #require(part1.compressedLength > 4096)
+
+        final class ResumeMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var failSecondChunk = true
+            var secondPassRanges: [String] = []
+            var recordingSecondPass = false
+
+            func shouldFail(start: Int64) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if recordingSecondPass {
+                    secondPassRanges.append("\(start)")
+                }
+                return failSecondChunk && start >= part1Start + 4096
+            }
+
+            let part1Start: Int64
+            init(part1Start: Int64) { self.part1Start = part1Start }
+
+            func switchToSecondPass() {
+                lock.lock(); defer { lock.unlock() }
+                failSecondChunk = false
+                recordingSecondPass = true
+            }
+
+            func recordedSecondPassStarts() -> [String] {
+                lock.lock(); defer { lock.unlock() }
+                return secondPassRanges
+            }
+        }
+
+        let state = ResumeMockState(part1Start: part1.compStart)
+        PreloadMockURLProtocol.register(path: testPath) { req in
+            let rangeHeader = req.value(forHTTPHeaderField: "Range") ?? ""
+            let bounds = rangeHeader.dropFirst(6).split(separator: "-")
+            let start = Int64(bounds[0])!
+            let end = Int64(bounds[1])!
+            if state.shouldFail(start: start) {
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(), nil)
+            }
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 206,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(zipBytes.count)",
+                    "ETag": "\"resume-etag\"",
+                ]
+            )!
+            return (resp, Data(zipBytes[Int(start)...Int(end)]), nil)
+        }
+
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("macmony-resume-\(UUID().uuidString)", isDirectory: true)
+        let resumeDir = workDir.appendingPathComponent("parts", isDirectory: true)
+        let dstDir = workDir.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: resumeDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        // Serial chunks (concurrency 1) ensure chunk 0 finishes deterministically before chunk 1 fails.
+        let fetcher = PreloadRangeFetcher(
+            sessionConfiguration: PreloadMockURLProtocol.makeSessionConfiguration(),
+            chunkSizeBytes: 4096,
+            maxConcurrentChunks: 1,
+            freeSpaceMarginBytes: 1024 * 1024
+        )
+
+        do {
+            _ = try await fetcher.extract(
+                app: archive.descriptor,
+                to: dstDir,
+                resumeDirectory: resumeDir,
+                keepResumeSidecarsOnInterruption: true
+            )
+            Issue.record("Expected HTTP 503 on first pass")
+        } catch let err as PreloadExtractionError {
+            #expect(err.isResumableInterruption)
+        }
+
+        // Verify `.z.part` and `.z.meta` sidecar persisted for part 1!
+        let sidecarData = resumeDir.appendingPathComponent("\(archive.descriptor.bundle).part1.z.part")
+        let sidecarMeta = resumeDir.appendingPathComponent("\(archive.descriptor.bundle).part1.z.meta")
+        #expect(fm.fileExists(atPath: sidecarData.path))
+        #expect(fm.fileExists(atPath: sidecarMeta.path))
+
+        // Second pass resumes: chunk 0 of part 1 must NOT be re-requested!
+        state.switchToSecondPass()
+        let extracted = try await fetcher.extract(
+            app: archive.descriptor,
+            to: dstDir,
+            resumeDirectory: resumeDir,
+            keepResumeSidecarsOnInterruption: true
+        )
+        #expect(extracted.map(\.lastPathComponent) == ["entry.hap", "shared.hsp"])
+        #expect(!state.recordedSecondPassStarts().contains("\(part1.compStart)"))
+
+        // Sidecars must be deleted cleanly after successful extraction!
+        #expect(!fm.fileExists(atPath: sidecarData.path))
+        #expect(!fm.fileExists(atPath: sidecarMeta.path))
+    }
+}
+
+// MARK: - Suite 3: PreloadInstallManager Tests
+
+@Suite("PreloadInstallManager Queue, OOBE Gating & Wire Integration Tests")
+struct InstallManagerTests {
+    private final class StubExtractor: PreloadPackageExtracting, @unchecked Sendable {
+        private let lock = NSLock()
+        private var extractCounts: [String: Int] = [:]
+        private let handler: @Sendable (PreloadAppDescriptor, URL) throws -> [URL]
+
+        init(handler: @escaping @Sendable (PreloadAppDescriptor, URL) throws -> [URL]) {
+            self.handler = handler
+        }
+
+        func count(for bundle: String) -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return extractCounts[bundle] ?? 0
+        }
+
+        func extract(
+            app: PreloadAppDescriptor,
+            to destinationDirectory: URL,
+            localPackageURL: URL?,
+            resumeDirectory: URL?,
+            keepResumeSidecarsOnInterruption: Bool,
+            onProgress: (@Sendable (PreloadFetchProgress) -> Void)?
+        ) async throws -> [URL] {
+            lock.withLock {
+                extractCounts[app.bundle, default: 0] += 1
+            }
+
+            onProgress?(PreloadFetchProgress(phase: .downloading, bytesCompleted: app.loadBytes / 2, totalBytes: app.loadBytes))
+            onProgress?(PreloadFetchProgress(phase: .verifying, bytesCompleted: app.loadBytes, totalBytes: app.loadBytes))
+            return try handler(app, destinationDirectory)
+        }
+    }
+
+    private final class StubDriver: PreloadSideloadDriver, @unchecked Sendable {
+        private let lock = NSLock()
+        private var status: PreloadGuestStatus
+        private var installed: [String: PreloadInstalledRecord] = [:]
+        private var installHandler: @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult
+        private var recordedInstalls: [(bundle: String, files: [String], timeout: TimeInterval)] = []
+
+        init(
+            status: PreloadGuestStatus,
+            installed: [String: PreloadInstalledRecord] = [:],
+            installHandler: @escaping @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult
+        ) {
+            self.status = status
+            self.installed = installed
+            self.installHandler = installHandler
+        }
+
+        func setStatus(_ newStatus: PreloadGuestStatus) {
+            lock.withLock { self.status = newStatus }
+        }
+
+        func setInstallHandler(_ handler: @escaping @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult) {
+            lock.withLock { self.installHandler = handler }
+        }
+
+        func installs() -> [(bundle: String, files: [String], timeout: TimeInterval)] {
+            lock.withLock { recordedInstalls }
+        }
+
+        func ping(timeoutSeconds: TimeInterval) async throws -> PreloadGuestStatus {
+            lock.withLock { status }
+        }
+
+        func listInstalledVersions(
+            bundles: [String],
+            timeoutSeconds: TimeInterval
+        ) async throws -> [String: PreloadInstalledRecord] {
+            lock.withLock { installed.filter { bundles.contains($0.key) } }
+        }
+
+        func installPackages(
+            urls: [URL],
+            bundleName: String,
+            timeoutSeconds: TimeInterval,
+            onProgress: (@Sendable (SideloadProgress) -> Void)?
+        ) async throws -> SideloadInstallResult {
+            let handler: @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult = lock.withLock {
+                recordedInstalls.append((bundle: bundleName, files: urls.map(\.lastPathComponent), timeout: timeoutSeconds))
+                return installHandler
+            }
+
+            let res = try handler(bundleName, urls, timeoutSeconds)
+            if res.ok && res.installed {
+                let installedMeta = urls.first.flatMap { try? HAPSigner.inspect(hapURL: $0) }
+                lock.withLock {
+                    if let meta = installedMeta, meta.versionCode > 0 {
+                        installed[bundleName] = PreloadInstalledRecord(
+                            versionCode: Int64(meta.versionCode),
+                            versionName: meta.versionName
+                        )
+                    } else if installed[bundleName] == nil {
+                        installed[bundleName] = PreloadInstalledRecord(versionCode: 2_000_000, versionName: "2.0.0")
+                    }
+                }
+            }
+            return res
+        }
+    }
+
+    private func makeSyntheticCatalog(bundles: [(id: String, name: String, version: String, code: Int64, payload: Data)]) throws -> PreloadCatalogDocument {
+        let pkg = PreloadPackage(url: PreloadTestFixtures.validHOTAURL, size: 100_000, image: 1024, length: 200_000)
+        let part = PreloadPart(compStart: 0, compEnd: 4096, outOffset: 0, plainStart: 1024, plainEnd: 8192)
+        let apps = bundles.map { item in
+            PreloadAppEntry(
+                bundle: item.id,
+                name: item.name,
+                version: item.version,
+                code: item.code,
+                min: 50000012,
+                types: ["2in1"],
+                folder: item.id.replacingOccurrences(of: ".", with: "_"),
+                size: Int64(item.payload.count),
+                files: ["entry.hap": PreloadTestFixtures.sha256Hex(item.payload)],
+                parts: [part],
+                package: 0
+            )
+        }
+        let doc = PreloadCatalogDocument(format: 1, made: 1_800_000_000, packages: [pkg], apps: apps)
+        try PreloadCatalog.validate(doc)
+        return doc
+    }
+
+    @MainActor
+    @Test("VM-stopped enqueue downloads to readyForBoot cache and persists cleanly across manager reload")
+    func persistsQueueAndCachesPackagesWhileVMStopped() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-stopped-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapA = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.alpha")
+        let hapB = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.beta")
+        let payloads = ["com.test.alpha": hapA, "com.test.beta": hapB]
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.alpha", "Alpha", "1.0.0", 100, hapA),
+            ("com.test.beta", "Beta", "1.0.0", 100, hapB),
+        ])
+
+        let extractor = StubExtractor { app, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try payloads[app.bundle]!.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let manager1 = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        manager1.enqueue(bundles: ["com.test.alpha", "com.test.beta"])
+        await manager1.waitUntilIdle()
+
+        #expect(manager1.state(for: "com.test.alpha") == .readyForBoot)
+        #expect(manager1.state(for: "com.test.beta") == .readyForBoot)
+        #expect(manager1.readyForBootCount == 2)
+        #expect(fm.fileExists(atPath: manager1.queueFileURL.path))
+        #expect(fm.fileExists(atPath: manager1.packageCacheDirectory(for: "com.test.alpha").appendingPathComponent("entry.hap").path))
+
+        // Reload a fresh manager from the same containerDir & sideloadDir: both items stay readyForBoot!
+        let manager2 = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        #expect(manager2.state(for: "com.test.alpha") == .readyForBoot)
+        #expect(manager2.state(for: "com.test.beta") == .readyForBoot)
+        #expect(manager2.queuedBundles == ["com.test.alpha", "com.test.beta"])
+    }
+
+    @MainActor
+    @Test("Pre-OOBE gating holds verified downloads in waitingForOOBE and auto-installs once oobeCompleted becomes true")
+    func waitingForOOBEGatingTransitionsToAutoInstallAndCleansCache() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-oobe-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapData = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.oobe", versionName: "2.0.0", versionCode: 2_000_000)
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.oobe", "OOBE App", "2.0.0", 2_000_000, hapData),
+        ])
+
+        let extractor = StubExtractor { _, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try hapData.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: false)
+        ) { bundle, _, _ in
+            SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+        #expect(manager.isWaitingForGuestOOBE == true)
+        #expect(manager.canInstallNow == false)
+        #expect(manager.guestAPIVersion == 26)
+
+        // Enqueue during OOBE: downloads & verifies into cache, holds in waitingForOOBE, never runs bm install!
+        manager.enqueue(bundle: "com.test.oobe")
+        await manager.waitUntilIdle()
+
+        #expect(manager.state(for: "com.test.oobe") == .waitingForOOBE)
+        #expect(manager.waitingForOOBECount == 1)
+        #expect(driver.installs().isEmpty)
+        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.oobe").appendingPathComponent("entry.hap").path))
+
+        // User completes HarmonyOS OOBE -> readiness poller detects oobeCompleted=true and auto-installs!
+        driver.setStatus(PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true))
+
+        // Wait deterministically for poller + worker to complete installation (up to 2s).
+        for _ in 0..<100 {
+            if case .installed = manager.state(for: "com.test.oobe") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await manager.waitUntilIdle()
+
+        #expect(manager.state(for: "com.test.oobe") == .installed(versionName: "2.0.0", versionCode: 2_000_000))
+        #expect(driver.installs().count == 1)
+        #expect(driver.installs()[0].timeout == 300.0)
+        #expect(extractor.count(for: "com.test.oobe") == 1) // reused verified cache without re-downloading!
+
+        // Confirmed install must clean up `<sideloadDir>/preload-cache/<bundle>/` and persist installed cache!
+        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.oobe").path))
+        #expect(fm.fileExists(atPath: manager.installedCacheFileURL.path))
+        #expect(manager.queuedBundles.isEmpty)
+    }
+
+    @MainActor
+    @Test("Single-app failures and signatureConflict never stall remaining queued apps, and retry reuses cache")
+    func singleAppFailureIsolationAndSignatureConflict() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-iso-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapConflict = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.conflict", versionName: "1.0.0", versionCode: 100)
+        let hapNetFail = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.netfail", versionName: "1.0.0", versionCode: 100)
+        let hapGood = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.good", versionName: "2.0.0", versionCode: 2_000_000)
+        let payloads = [
+            "com.test.conflict": hapConflict,
+            "com.test.netfail": hapNetFail,
+            "com.test.good": hapGood,
+        ]
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.conflict", "Conflict", "1.0.0", 100, hapConflict),
+            ("com.test.netfail", "NetFail", "1.0.0", 100, hapNetFail),
+            ("com.test.good", "Good", "1.0.0", 2_000_000, hapGood),
+        ])
+
+        let extractor = StubExtractor { app, dst in
+            if app.bundle == "com.test.netfail" {
+                throw PreloadExtractionError.networkError("simulated timeout")
+            }
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try payloads[app.bundle]!.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true)
+        ) { bundle, _, _ in
+            if bundle == "com.test.conflict" {
+                return SideloadInstallResult(
+                    ok: false,
+                    bundleName: bundle,
+                    installed: false,
+                    signatureConflict: true,
+                    bmOutput: "error: failed to install bundle. code:9568332 error: install sign info inconsistent."
+                )
+            }
+            return SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+
+        manager.enqueue(bundles: ["com.test.conflict", "com.test.netfail", "com.test.good"])
+        await manager.waitUntilIdle()
+
+        // App 1 failed with signatureConflict error message
+        if case .failed(let reason) = manager.state(for: "com.test.conflict") {
+            #expect(reason.localizedCaseInsensitiveContains("signature"))
+            #expect(reason.contains("9568332"))
+        } else {
+            Issue.record("Expected com.test.conflict to be .failed, got \(manager.state(for: "com.test.conflict"))")
+        }
+
+        // App 2 failed download
+        if case .failed(let reason) = manager.state(for: "com.test.netfail") {
+            #expect(reason.contains("simulated timeout"))
+        } else {
+            Issue.record("Expected com.test.netfail to be .failed, got \(manager.state(for: "com.test.netfail"))")
+        }
+
+        // App 3 still installed cleanly despite prior two failures!
+        if case .installed(_, let code) = manager.state(for: "com.test.good") {
+            #expect(code == 2_000_000)
+        } else {
+            Issue.record("Expected com.test.good to be .installed, got \(manager.state(for: "com.test.good"))")
+        }
+        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.good").path))
+
+        // Retry conflict app after user uninstalls conflicting copy -> installs from existing cache without re-download!
+        driver.setInstallHandler { bundle, _, _ in
+            SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+        manager.retry(bundle: "com.test.conflict")
+        await manager.waitUntilIdle()
+
+        if case .installed = manager.state(for: "com.test.conflict") {
+            // expected
+        } else {
+            Issue.record("Expected retried app to be .installed, got \(manager.state(for: "com.test.conflict"))")
+        }
+        #expect(extractor.count(for: "com.test.conflict") == 1)
+    }
+
+    @MainActor
+    @Test("VM disconnect mid-install preserves readyForBoot cache and clearForFactoryReset wipes all state and files")
+    func vmDisconnectRecoveryAndFactoryResetCleanup() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-reset-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapA = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.recover")
+        let hapB = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.installed")
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.recover", "Recover", "1.0.0", 100, hapA),
+            ("com.test.installed", "Installed", "1.0.0", 100, hapB),
+        ])
+
+        let extractor = StubExtractor { _, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try hapA.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true),
+            installed: ["com.test.installed": PreloadInstalledRecord(versionCode: 100, versionName: "1.0.0")]
+        ) { _, _, _ in
+            throw SideloadError.notConnected
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+        await manager.refreshInstalledVersions()
+
+        manager.enqueue(bundle: "com.test.recover")
+        await manager.waitUntilIdle()
+
+        // Mid-install disconnect preserves verified cache and returns item to readyForBoot.
+        #expect(manager.isVMConnected == false)
+        #expect(manager.state(for: "com.test.recover") == .readyForBoot)
+        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.recover").appendingPathComponent("entry.hap").path))
+        #expect(fm.fileExists(atPath: manager.queueFileURL.path))
+        #expect(fm.fileExists(atPath: manager.installedCacheFileURL.path))
+
+        // Add a stray `.z.part` sidecar to ensure clearForFactoryReset wipes it too.
+        try fm.createDirectory(at: manager.resumePartsRootURL, withIntermediateDirectories: true)
+        try Data("partial".utf8).write(to: manager.resumePartsRootURL.appendingPathComponent("com.test.recover.part0.z.part"))
+
+        // Factory reset must wipe queue, installed cache, cached packages, and sidecars.
+        manager.clearForFactoryReset()
+
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(manager.installedVersions.isEmpty)
+        #expect(manager.state(for: "com.test.recover") == .notInstalled)
+        #expect(manager.state(for: "com.test.installed") == .notInstalled)
+        #expect(!fm.fileExists(atPath: manager.queueFileURL.path))
+        #expect(!fm.fileExists(atPath: manager.installedCacheFileURL.path))
+        #expect(!fm.fileExists(atPath: manager.packageCacheRootURL.path))
+    }
+
+    @MainActor
+    @Test("LivePreloadSideloadDriver integrates end-to-end with SideloadCoordinator and SideloadSession over socketpair")
+    func liveSideloadWireIntegrationOverSocketPair() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-wire-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        try fm.createDirectory(at: containerDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sideloadDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapData = PreloadTestFixtures.makeMinimalHAPZip(
+            bundleName: "com.test.wire",
+            versionName: "3.2.1",
+            versionCode: 3020100
+        )
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.wire", "WireApp", "3.2.1", 3_020_100, hapData),
+        ])
+
+        // Spin up a real local socketpair speaking the macmony_sideloadd NDJSON wire protocol.
+        var fds: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let hostFD = fds[0]
+        let guestFD = fds[1]
+
+        final class WireAudit: @unchecked Sendable {
+            private let lock = NSLock()
+            var receivedPaths: [String] = []
+            var receivedTimeoutSec: Int?
+            var installedMap: [String: [String: Any]] = [:]
+
+            func recordInstall(paths: [String], timeoutSec: Int?) {
+                lock.lock()
+                receivedPaths = paths
+                receivedTimeoutSec = timeoutSec
+                installedMap["com.test.wire"] = ["version_code": 3_020_100, "version_name": "3.2.1"]
+                lock.unlock()
+            }
+
+            func currentInstalled() -> [String: [String: Any]] {
+                lock.lock(); defer { lock.unlock() }
+                return installedMap
+            }
+        }
+
+        let audit = WireAudit()
+        let guestThread = Thread {
+            defer { _ = Darwin.close(guestFD) }
+
+            func sendJSON(_ obj: [String: Any]) {
+                guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+                data.append(0x0A)
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var sent = 0
+                    while sent < raw.count {
+                        let n = Darwin.write(guestFD, base.advanced(by: sent), raw.count - sent)
+                        if n <= 0 { break }
+                        sent += n
+                    }
+                }
+            }
+
+            sendJSON(["type": "ready", "version": 1, "sideload_dir": "/mnt/sideload", "trust_applied": true])
+
+            var buf = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(guestFD, &chunk, chunk.count)
+                if n <= 0 { break }
+                buf.append(contentsOf: chunk[0..<n])
+                while let nl = buf.firstIndex(of: 0x0A) {
+                    let line = buf.subdata(in: 0..<nl)
+                    buf.removeSubrange(0...nl)
+                    guard let req = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          let id = req["id"] as? String,
+                          let op = req["op"] as? String
+                    else { continue }
+
+                    switch op {
+                    case "ping":
+                        sendJSON([
+                            "id": id,
+                            "type": "result",
+                            "ok": true,
+                            "boot_completed": true,
+                            "bms_ready": true,
+                            "api_version": 26,
+                            "oobe_completed": true,
+                            "error": "",
+                        ])
+                    case "versions":
+                        sendJSON([
+                            "id": id,
+                            "type": "result",
+                            "ok": true,
+                            "installed": audit.currentInstalled(),
+                            "error": "",
+                        ])
+                    case "install":
+                        let paths = req["paths"] as? [String] ?? []
+                        let timeoutSec = (req["timeout_sec"] as? NSNumber)?.intValue
+                        audit.recordInstall(paths: paths, timeoutSec: timeoutSec)
+                        sendJSON([
+                            "id": id,
+                            "type": "result",
+                            "ok": true,
+                            "bundle": req["bundle"] as? String ?? "",
+                            "ability": "EntryAbility",
+                            "installed": true,
+                            "verified": true,
+                            "launched": false,
+                            "signature_untrusted": false,
+                            "signature_conflict": false,
+                            "bm_output": "install bundle successfully.",
+                            "error": "",
+                        ])
+                    default:
+                        sendJSON(["id": id, "type": "result", "ok": false, "error": "unknown op"])
+                    }
+                }
+            }
+        }
+        guestThread.start()
+
+        let session = SideloadSession(fileDescriptor: hostFD)
+        session.start()
+        defer { session.stop() }
+        _ = try session.waitUntilReady(timeoutSeconds: 5.0)
+
+        let coordinator = SideloadCoordinator(sideloadDirectory: sideloadDir)
+        let extractor = StubExtractor { _, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try hapData.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        manager.attachSideloadSession(coordinator: coordinator, session: session)
+        _ = await manager.pollGuestStatusNow()
+
+        manager.enqueue(bundle: "com.test.wire")
+        await manager.waitUntilIdle()
+
+        #expect(manager.state(for: "com.test.wire") == .installed(versionName: "3.2.1", versionCode: 3_020_100))
+        #expect(audit.receivedTimeoutSec == 300)
+        // Because allowLocalResign == false, original validated filename (`entry.hap`, no `0-` prefix) is preserved!
+        #expect(audit.receivedPaths.count == 1)
+        #expect(audit.receivedPaths[0].hasSuffix("/entry.hap"))
+        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.wire").path))
+    }
+
+    @MainActor
+    @Test("Supports updateAvailable detection, pause/resume, and cancel cache cleanup")
+    func updateAvailablePauseResumeAndCancelCleanup() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-ctrl-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let hapUpd = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.upd", versionName: "2.0.0", versionCode: 200)
+        let hapCancel = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.cancel", versionName: "1.0.0", versionCode: 100)
+        let payloads = ["com.test.upd": hapUpd, "com.test.cancel": hapCancel]
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.upd", "Updater", "2.0.0", 200, hapUpd),
+            ("com.test.cancel", "Cancelable", "1.0.0", 100, hapCancel),
+        ])
+
+        let extractor = StubExtractor { app, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try payloads[app.bundle]!.write(to: fileURL)
+            return [fileURL]
+        }
+
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true),
+            installed: ["com.test.upd": PreloadInstalledRecord(versionCode: 100, versionName: "1.0.0")]
+        ) { bundle, _, _ in
+            SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+
+        // 1. Pause prevents immediate download on enqueue; resume triggers download into readyForBoot.
+        manager.pause()
+        #expect(manager.isPaused == true)
+        manager.enqueue(bundle: "com.test.cancel")
+        await manager.waitUntilIdle()
+        #expect(manager.state(for: "com.test.cancel") == .pendingDownload)
+        #expect(extractor.count(for: "com.test.cancel") == 0)
+
+        manager.resume()
+        #expect(manager.isPaused == false)
+        await manager.waitUntilIdle()
+        #expect(manager.state(for: "com.test.cancel") == .readyForBoot)
+        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.cancel").path))
+
+        // 2. Cancel removes bundle from queue and cleans up cached package directory.
+        manager.cancel(bundle: "com.test.cancel")
+        #expect(manager.state(for: "com.test.cancel") == .notInstalled)
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.cancel").path))
+
+        // 3. Installed older version reports `.updateAvailable`, and enqueuing updates cleanly.
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+        await manager.refreshInstalledVersions()
+
+        #expect(manager.state(for: "com.test.upd") == .updateAvailable(
+            installedVersionName: "1.0.0",
+            installedVersionCode: 100,
+            availableVersionName: "2.0.0",
+            availableVersionCode: 200
+        ))
+        #expect(manager.updateAvailableCount == 1)
+
+        manager.enqueue(bundle: "com.test.upd")
+        await manager.waitUntilIdle()
+        if case .installed(_, let code) = manager.state(for: "com.test.upd") {
+            #expect(code >= 200)
+        } else {
+            Issue.record("Expected updated app to be .installed, got \(manager.state(for: "com.test.upd"))")
+        }
+        #expect(manager.updateAvailableCount == 0)
+    }
+
+    @MainActor
+    @Test("In-flight download cancel and factory reset clean up .z.part/.z.meta sidecars on unwind while pause preserves them")
+    func inFlightCancelAndResetCleanSidecarsWhilePausePreservesThem() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-sidecar-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let bundle = "com.test.inflight"
+        let hapData = PreloadTestFixtures.makeMinimalHAPZip(bundleName: bundle, versionName: "1.0.0", versionCode: 100)
+        let doc = try makeSyntheticCatalog(bundles: [(bundle, "InFlight", "1.0.0", 100, hapData)])
+
+        final class GateExtractor: PreloadPackageExtracting, @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var finishedContinuation: CheckedContinuation<Void, Never>?
+            private var startedFlag = false
+            private var finishedFlag = false
+
+            func resetGates() {
+                lock.withLock {
+                    startedContinuation = nil
+                    finishedContinuation = nil
+                    startedFlag = false
+                    finishedFlag = false
+                }
+            }
+
+            func waitUntilStarted() async {
+                await withCheckedContinuation { cont in
+                    lock.withLock {
+                        if startedFlag {
+                            cont.resume()
+                        } else {
+                            startedContinuation = cont
+                        }
+                    }
+                }
+            }
+
+            func waitUntilUnwound() async {
+                await withCheckedContinuation { cont in
+                    lock.withLock {
+                        if finishedFlag {
+                            cont.resume()
+                        } else {
+                            finishedContinuation = cont
+                        }
+                    }
+                }
+            }
+
+            private func signalStarted() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    startedFlag = true
+                    let c = startedContinuation
+                    startedContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            private func signalFinished() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    finishedFlag = true
+                    let c = finishedContinuation
+                    finishedContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func extract(
+                app: PreloadAppDescriptor,
+                to destinationDirectory: URL,
+                localPackageURL: URL?,
+                resumeDirectory: URL?,
+                keepResumeSidecarsOnInterruption: Bool,
+                onProgress: (@Sendable (PreloadFetchProgress) -> Void)?
+            ) async throws -> [URL] {
+                defer { signalFinished() }
+                let fm = FileManager.default
+                if let resumeDirectory {
+                    try fm.createDirectory(at: resumeDirectory, withIntermediateDirectories: true)
+                    let partFile = resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.part")
+                    let metaFile = resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.meta")
+                    try Data(repeating: 0x42, count: 4096).write(to: partFile)
+                    try Data(#"{"completedChunks":[0]}"#.utf8).write(to: metaFile)
+                }
+                signalStarted()
+
+                // Wait until cancelled, then simulate an in-flight chunk finishing during unwind
+                // that writes `.z.part`/`.z.meta` right after cancel()/reset() ran synchronously.
+                do {
+                    try await Task.sleep(nanoseconds: 30_000_000_000)
+                } catch {
+                    if keepResumeSidecarsOnInterruption, let resumeDirectory {
+                        try? fm.createDirectory(at: resumeDirectory, withIntermediateDirectories: true)
+                        try? Data(repeating: 0x42, count: 4096)
+                            .write(to: resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.part"))
+                        try? Data(#"{"completedChunks":[0,1]}"#.utf8)
+                            .write(to: resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.meta"))
+                    }
+                    throw PreloadExtractionError.cancelled
+                }
+                throw PreloadExtractionError.cancelled
+            }
+        }
+
+        let extractor = GateExtractor()
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+
+        let partFile = manager.resumePartsRootURL.appendingPathComponent("\(bundle).part0.z.part")
+        let metaFile = manager.resumePartsRootURL.appendingPathComponent("\(bundle).part0.z.meta")
+
+        // 1. Pause mid-download MUST preserve `.z.part` and `.z.meta` sidecars for resume.
+        extractor.resetGates()
+        manager.enqueue(bundle: bundle)
+        await extractor.waitUntilStarted()
+        manager.pause()
+        await extractor.waitUntilUnwound()
+        // Yield to let `@MainActor` post-catch cleanup finish cleanly.
+        await Task.yield()
+
+        #expect(manager.state(for: bundle) == .pendingDownload)
+        #expect(fm.fileExists(atPath: partFile.path))
+        #expect(fm.fileExists(atPath: metaFile.path))
+
+        // 2. Cancel mid-download MUST delete `.z.part` and `.z.meta` even if rewritten during unwind!
+        extractor.resetGates()
+        manager.resume()
+        await extractor.waitUntilStarted()
+        manager.cancel(bundle: bundle)
+        await extractor.waitUntilUnwound()
+        for _ in 0..<20 {
+            if !fm.fileExists(atPath: partFile.path) && !fm.fileExists(atPath: metaFile.path) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(manager.state(for: bundle) == .notInstalled)
+        #expect(!fm.fileExists(atPath: partFile.path))
+        #expect(!fm.fileExists(atPath: metaFile.path))
+        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: bundle).path))
+
+        // 3. clearForFactoryReset() mid-download MUST also delete late sidecars and empty cache dirs!
+        extractor.resetGates()
+        manager.enqueue(bundle: bundle)
+        await extractor.waitUntilStarted()
+        manager.clearForFactoryReset()
+        await extractor.waitUntilUnwound()
+        for _ in 0..<20 {
+            if !fm.fileExists(atPath: manager.packageCacheRootURL.path) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(manager.state(for: bundle) == .notInstalled)
+        #expect(!fm.fileExists(atPath: partFile.path))
+        #expect(!fm.fileExists(atPath: metaFile.path))
+        #expect(!fm.fileExists(atPath: manager.packageCacheRootURL.path))
+    }
+}
+}

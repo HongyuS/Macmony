@@ -88,10 +88,29 @@ public final class SideloadSession: @unchecked Sendable {
 
     public func ping(timeoutSeconds: Double = 15.0) throws -> SideloadPingResult {
         let resp = try sendRequest(op: "ping", fields: [:], timeoutSeconds: timeoutSeconds, onProgress: nil)
+        let apiVersion: Int?
+        if let num = resp["api_version"] as? NSNumber,
+           CFGetTypeID(num) != CFBooleanGetTypeID(),
+           num.intValue > 0
+        {
+            apiVersion = num.intValue
+        } else {
+            apiVersion = nil
+        }
+        let oobeCompleted: Bool?
+        if let num = resp["oobe_completed"] as? NSNumber,
+           CFGetTypeID(num) == CFBooleanGetTypeID()
+        {
+            oobeCompleted = num.boolValue
+        } else {
+            oobeCompleted = nil
+        }
         return SideloadPingResult(
             ok: resp["ok"] as? Bool ?? false,
             bootCompleted: resp["boot_completed"] as? Bool ?? false,
             bmsReady: resp["bms_ready"] as? Bool ?? false,
+            apiVersion: apiVersion,
+            oobeCompleted: oobeCompleted,
             error: resp["error"] as? String ?? ""
         )
     }
@@ -102,7 +121,7 @@ public final class SideloadSession: @unchecked Sendable {
         replace: Bool = true,
         autoLaunch: Bool = false,
         abilityName: String? = nil,
-        timeoutSeconds: Double = 180.0,
+        timeoutSeconds: TimeInterval? = nil,
         onProgress: (@Sendable (SideloadProgress) -> Void)? = nil
     ) throws -> SideloadInstallResult {
         var fields: [String: Any] = [
@@ -114,7 +133,22 @@ public final class SideloadSession: @unchecked Sendable {
         if let ability = abilityName, !ability.isEmpty {
             fields["ability"] = ability
         }
-        let resp = try sendRequest(op: "install", fields: fields, timeoutSeconds: timeoutSeconds, onProgress: onProgress)
+        let effectiveTimeout: TimeInterval
+        if let timeoutSeconds {
+            let clamped = max(1.0, min(600.0, timeoutSeconds))
+            fields["timeout_sec"] = Int(clamped.rounded(.up))
+            // Allow transport/copy headroom on long installs so guest timeout_sec fires first.
+            effectiveTimeout = clamped >= 30.0 ? clamped + 15.0 : clamped
+        } else {
+            effectiveTimeout = 315.0
+        }
+        let resp = try sendRequest(op: "install", fields: fields, timeoutSeconds: effectiveTimeout, onProgress: onProgress)
+        let bmOutput = resp["bm_output"] as? String ?? ""
+        let errorText = resp["error"] as? String ?? ""
+        let sigConflict = (resp["signature_conflict"] as? Bool ?? false)
+            || SideloadWire.isSignatureConflict(bmOutput)
+            || SideloadWire.isSignatureConflict(errorText)
+        let sigUntrusted = sigConflict ? false : (resp["signature_untrusted"] as? Bool ?? false)
         return SideloadInstallResult(
             ok: resp["ok"] as? Bool ?? false,
             bundleName: resp["bundle"] as? String ?? bundleName,
@@ -123,11 +157,47 @@ public final class SideloadSession: @unchecked Sendable {
             verified: resp["verified"] as? Bool ?? false,
             launched: resp["launched"] as? Bool ?? false,
             signedLocally: false,
-            signatureUntrusted: resp["signature_untrusted"] as? Bool ?? false,
-            bmOutput: resp["bm_output"] as? String ?? "",
+            signatureUntrusted: sigUntrusted,
+            signatureConflict: sigConflict,
+            bmOutput: bmOutput,
             aaOutput: resp["aa_output"] as? String ?? "",
-            error: resp["error"] as? String ?? ""
+            error: errorText
         )
+    }
+
+    /// Queries installed bundle versions via `op: "versions"`, optionally filtered to `bundles`.
+    public func listInstalledVersions(
+        bundles: [String]? = nil,
+        timeout: TimeInterval = 60.0
+    ) throws -> [String: InstalledBundleVersion] {
+        var fields: [String: Any] = [:]
+        if let bundles {
+            fields["bundles"] = bundles
+        }
+        let resp = try sendRequest(op: "versions", fields: fields, timeoutSeconds: timeout, onProgress: nil)
+        guard resp["ok"] as? Bool == true else {
+            let detail = resp["error"] as? String ?? "versions query failed"
+            throw SideloadError.protocolError(detail)
+        }
+        guard let rawMap = resp["installed"] as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: InstalledBundleVersion] = [:]
+        result.reserveCapacity(rawMap.count)
+        for (bundle, value) in rawMap {
+            guard let entry = value as? [String: Any] else { continue }
+            let code: Int
+            if let num = entry["version_code"] as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID()
+            {
+                code = Int(num.int64Value)
+            } else {
+                code = 0
+            }
+            let name = entry["version_name"] as? String ?? ""
+            result[bundle] = InstalledBundleVersion(versionCode: code, versionName: name)
+        }
+        return result
     }
 
     public func launch(
