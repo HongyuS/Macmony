@@ -47,7 +47,9 @@ public final class MacmonyAppStore {
             }
             if oldValue.networkMode != profile.networkMode {
                 let connected = (profile.networkMode == .nat)
-                previewNetworkMonitor.setVMNetworkAllowed(connected)
+                if systemMonitorHub == nil {
+                    previewNetworkMonitor.setVMNetworkAllowed(connected)
+                }
                 if runState.isActive, vm?.setNetworkConnected(connected) == true {
                     systemMonitorHub?.setVMNetworkAllowed(connected)
                     lastStatusMessage = connected
@@ -100,6 +102,7 @@ public final class MacmonyAppStore {
     // Boot phase & automatic runtime upgrade state
     public var bootPhase: OOBEVMBootPhase = .startingVM
     public var bootWaitingPhaseEnteredAt: Date?
+    public private(set) var hasRenderedFirstFrame: Bool = false
     public var isUpgradingRuntime: Bool = false
     public var runtimeUpgradeProgress: Double = 0.0
     public var runtimeUpgradeDetail: String = ""
@@ -212,6 +215,8 @@ public final class MacmonyAppStore {
     @ObservationIgnored private var isShowingShutdownConfirmation: Bool = false
     @ObservationIgnored private var pendingStopCompletions: [@MainActor @Sendable () -> Void] = []
     @ObservationIgnored private let performanceSampler = OOBEBridge.makePerformanceSampler()
+    @ObservationIgnored private let performanceSamplerQueue = DispatchQueue(label: "org.macmony.app.perf-sampler", qos: .utility)
+    @ObservationIgnored private var isStatusPopoverVisible: Bool = false
     @ObservationIgnored private var telemetryTickCounter: Int = 0
     private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
@@ -245,6 +250,9 @@ public final class MacmonyAppStore {
                 let snap = self.displayBridge.telemetrySnapshot()
                 self.zeroCopyFrameCount = snap.zeroCopyFrames
                 self.vsockCopyFrameCount = snap.vsockCopyFrames
+                if !self.hasRenderedFirstFrame {
+                    self.hasRenderedFirstFrame = true
+                }
                 self.bootPhase = .ready
                 self.bootPhaseSubscription?.invalidate()
                 self.bootPhaseSubscription = nil
@@ -277,17 +285,13 @@ public final class MacmonyAppStore {
         locationMonitor.onAuthorizationChanged = { [weak self] status in
             guard let self else { return }
             self.locationAuthStatus = status
-            self.previewNetworkMonitor.refreshNow(force: true)
-            self.systemMonitorHub?.refreshNetworkNow(force: true)
-        }
-        previewNetworkMonitor.start(vmNetworkAllowed: profile.networkMode == .nat) { [weak self] snap in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.currentNetworkSnapshot != snap {
-                    self.currentNetworkSnapshot = snap
-                }
+            if self.systemMonitorHub == nil {
+                self.previewNetworkMonitor.refreshNow(force: true)
+            } else {
+                self.systemMonitorHub?.refreshNetworkNow(force: true)
             }
         }
+        startPreviewNetworkMonitor()
         appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -403,10 +407,6 @@ public final class MacmonyAppStore {
     }
 
     // MARK: - Onboarding & Recovery Convenience
-
-    public var hasRenderedFirstFrame: Bool {
-        (zeroCopyFrameCount + vsockCopyFrameCount) > 0
-    }
 
     public var bootSerialLogURL: URL {
         profile.bootSerialLogURL
@@ -676,9 +676,12 @@ public final class MacmonyAppStore {
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
         microphoneAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         locationAuthStatus = locationMonitor.refreshAuthorizationStatus()
-        previewNetworkMonitor.setVMNetworkAllowed(profile.networkMode == .nat)
-        previewNetworkMonitor.refreshNow(force: true)
-        systemMonitorHub?.refreshNetworkNow(force: true)
+        if systemMonitorHub == nil {
+            previewNetworkMonitor.setVMNetworkAllowed(profile.networkMode == .nat)
+            previewNetworkMonitor.refreshNow(force: true)
+        } else {
+            systemMonitorHub?.refreshNetworkNow(force: true)
+        }
     }
 
     public func requestCameraPermission() {
@@ -716,8 +719,11 @@ public final class MacmonyAppStore {
         if locationAuthStatus == .notDetermined {
             locationMonitor.requestAuthorizationIfNeeded()
         } else if isLocationAuthorized {
-            previewNetworkMonitor.refreshNow(force: true)
-            systemMonitorHub?.refreshNetworkNow(force: true)
+            if systemMonitorHub == nil {
+                previewNetworkMonitor.refreshNow(force: true)
+            } else {
+                systemMonitorHub?.refreshNetworkNow(force: true)
+            }
         } else {
             openLocationPrivacySettings()
         }
@@ -1620,7 +1626,7 @@ public final class MacmonyAppStore {
     }
 
     private func bootVirtualMachineNow() {
-        cleanupResources()
+        cleanupResources(restartPreviewNetwork: false)
 
         let bootW = profile.effectiveBootWidth
         let bootH = profile.effectiveBootHeight
@@ -1629,6 +1635,7 @@ public final class MacmonyAppStore {
         runState = .starting
         bootPhase = .startingVM
         bootWaitingPhaseEnteredAt = nil
+        hasRenderedFirstFrame = false
         hasConfirmedCurrentShutdown = false
         vmStartTime = Date()
         userRequestedStop = false
@@ -1894,6 +1901,7 @@ public final class MacmonyAppStore {
                     }
                 }
             }
+            previewNetworkMonitor.stop()
             hub.attach(to: instance, vmNetworkAllowed: profile.networkMode == .nat)
             self.systemMonitorHub = hub
 
@@ -1914,7 +1922,9 @@ public final class MacmonyAppStore {
                 bootPhase = .bootingKernel
             }
             lastStatusMessage = L10n.tr("store.status.running")
-            startTelemetryTimer()
+            if isStatusPopoverVisible {
+                startTelemetryTimer()
+            }
         } catch {
             cleanupResources()
             let msg = error.localizedDescription
@@ -2118,19 +2128,47 @@ public final class MacmonyAppStore {
         _ = vm?.sendDisplayResize(effective)
     }
 
-    /// Samples live CPU & memory performance immediately (e.g., when opening the status popover).
+    /// Controls on-demand telemetry polling so `DisplayWindowView` and `HostPerformanceSampler`
+    /// consume zero main-thread or `libproc` CPU while the Live Status popover is closed.
+    public func setStatusPopoverVisible(_ visible: Bool) {
+        isStatusPopoverVisible = visible
+        if visible && runState.isActive {
+            refreshTelemetry()
+            refreshLivePerformanceNow()
+            startTelemetryTimer()
+        } else {
+            telemetryTimer?.invalidate()
+            telemetryTimer = nil
+        }
+    }
+
+    /// Samples live CPU & memory performance asynchronously off the main thread.
     public func refreshLivePerformanceNow() {
-        let perf = performanceSampler.sample(
-            allocatedMemoryBytes: UInt64(max(1, profile.memoryMB)) * 1024 * 1024,
-            vcpuCount: max(1, profile.cpuCount)
-        )
-        cpuUsagePercent = perf.cpuUsagePercent
-        memoryFootprintBytes = perf.memoryFootprintBytes
-        memoryUsageFraction = perf.memoryFraction
+        let sampler = performanceSampler
+        let allocBytes = UInt64(max(1, profile.memoryMB)) * 1024 * 1024
+        let vcpus = max(1, profile.cpuCount)
+        performanceSamplerQueue.async { [weak self] in
+            let perf = sampler.sample(allocatedMemoryBytes: allocBytes, vcpuCount: vcpus)
+            Task { @MainActor [weak self] in
+                guard let self, self.runState.isActive else { return }
+                if abs(self.cpuUsagePercent - perf.cpuUsagePercent) >= 0.5
+                    || (self.cpuUsagePercent == 0 && perf.cpuUsagePercent > 0)
+                {
+                    self.cpuUsagePercent = perf.cpuUsagePercent
+                }
+                if self.memoryFootprintBytes != perf.memoryFootprintBytes {
+                    self.memoryFootprintBytes = perf.memoryFootprintBytes
+                }
+                if abs(self.memoryUsageFraction - perf.memoryFraction) >= 0.005 {
+                    self.memoryUsageFraction = perf.memoryFraction
+                }
+            }
+        }
     }
 
     private func startTelemetryTimer() {
         telemetryTimer?.invalidate()
+        guard isStatusPopoverVisible && runState.isActive else { return }
         telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshTelemetry()
@@ -2143,8 +2181,9 @@ public final class MacmonyAppStore {
         if liveFPS != snap.fps { liveFPS = snap.fps }
         if zeroCopyFrameCount != snap.zeroCopyFrames { zeroCopyFrameCount = snap.zeroCopyFrames }
         if vsockCopyFrameCount != snap.vsockCopyFrames { vsockCopyFrameCount = snap.vsockCopyFrames }
-        if (snap.zeroCopyFrames + snap.vsockCopyFrames) > 0 && bootPhase != .ready {
-            bootPhase = .ready
+        if (snap.zeroCopyFrames + snap.vsockCopyFrames) > 0 {
+            if !hasRenderedFirstFrame { hasRenderedFirstFrame = true }
+            if bootPhase != .ready { bootPhase = .ready }
         }
         let resText = "\(snap.width) × \(snap.height)"
         if currentResolution != resText { currentResolution = resText }
@@ -2157,19 +2196,7 @@ public final class MacmonyAppStore {
 
         telemetryTickCounter += 1
         if telemetryTickCounter == 1 || telemetryTickCounter % 2 == 0 {
-            let perf = performanceSampler.sample(
-                allocatedMemoryBytes: UInt64(max(1, profile.memoryMB)) * 1024 * 1024,
-                vcpuCount: max(1, profile.cpuCount)
-            )
-            if abs(cpuUsagePercent - perf.cpuUsagePercent) >= 0.5 || (cpuUsagePercent == 0 && perf.cpuUsagePercent > 0) {
-                cpuUsagePercent = perf.cpuUsagePercent
-            }
-            if memoryFootprintBytes != perf.memoryFootprintBytes {
-                memoryFootprintBytes = perf.memoryFootprintBytes
-            }
-            if abs(memoryUsageFraction - perf.memoryFraction) >= 0.005 {
-                memoryUsageFraction = perf.memoryFraction
-            }
+            refreshLivePerformanceNow()
         }
     }
 
@@ -2227,6 +2254,17 @@ public final class MacmonyAppStore {
         drainStopCompletions()
     }
 
+    private func startPreviewNetworkMonitor() {
+        previewNetworkMonitor.start(vmNetworkAllowed: profile.networkMode == .nat) { [weak self] snap in
+            Task { @MainActor [weak self] in
+                guard let self, self.systemMonitorHub == nil else { return }
+                if self.currentNetworkSnapshot != snap {
+                    self.currentNetworkSnapshot = snap
+                }
+            }
+        }
+    }
+
     private func drainStopCompletions() {
         let callbacks = pendingStopCompletions
         pendingStopCompletions.removeAll()
@@ -2235,7 +2273,7 @@ public final class MacmonyAppStore {
         }
     }
 
-    private func cleanupResources() {
+    private func cleanupResources(restartPreviewNetwork: Bool = true) {
         bootPhaseSubscription?.invalidate()
         bootPhaseSubscription = nil
         telemetryTimer?.invalidate()
@@ -2244,6 +2282,9 @@ public final class MacmonyAppStore {
         pasteboardSync = nil
         systemMonitorHub?.stop()
         systemMonitorHub = nil
+        if restartPreviewNetwork {
+            startPreviewNetworkMonitor()
+        }
         usbManager.markAllDetached()
         usbBusyAccessoryIDs.removeAll()
         inputBridge.setVM(nil)
@@ -2253,6 +2294,7 @@ public final class MacmonyAppStore {
         virglBackend = nil
         bootGeometry = nil
         bootWaitingPhaseEnteredAt = nil
+        hasRenderedFirstFrame = false
         hasConfirmedCurrentShutdown = false
         displayBridge.clearPendingMedia()
         performanceSampler.reset()

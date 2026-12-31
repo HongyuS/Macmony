@@ -68,11 +68,12 @@ struct DisplayWindowView: View {
                 .preferredColorScheme(.dark)
             }
 
-            // Minimalist pure-black boot screen — fades out cleanly (0.25s) on first rendered frame.
-            minimalistBootScreen
-                .opacity(showBootScreen ? 1.0 : 0.0)
-                .allowsHitTesting(showBootScreen)
-                .animation(.easeOut(duration: 0.25), value: showBootScreen)
+            // Minimalist pure-black boot screen — unmounts cleanly after fade-out so no transparent
+            // SwiftUI/TimelineView layer remains overlaid above the 120 Hz Metal drawable.
+            if showBootScreen {
+                minimalistBootScreen
+                    .transition(.opacity)
+            }
 
             // Minimalist dark shutdown scrim — zero glass card.
             if store.runState == .stopping {
@@ -89,6 +90,7 @@ struct DisplayWindowView: View {
                 }
             }
         }
+        .animation(.easeOut(duration: 0.25), value: showBootScreen)
         .animation(.easeInOut(duration: 0.2), value: store.runState == .stopping)
         .overlay {
             if isDropTargeted {
@@ -493,7 +495,10 @@ struct DisplayWindowView: View {
         .padding(16)
         .frame(width: 316)
         .onAppear {
-            store.refreshLivePerformanceNow()
+            store.setStatusPopoverVisible(true)
+        }
+        .onDisappear {
+            store.setStatusPopoverVisible(false)
         }
     }
 

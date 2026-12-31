@@ -411,6 +411,8 @@ RS_REPORTED=0
 COMP_REPORTED=0
 HILOG_STARTED=0
 HILOG_PID=""
+BG_CNT=0
+BG_LIMIT_SET=0
 
 find_ohos_pid() {
     target="$1"
@@ -454,6 +456,7 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
         echo "MACMONY_HILOGD_UP t=${ELAPSED}s hilog_serial=$HILOG_SERIAL"
         if [ "$HILOG_SERIAL" = "1" ]; then
             (
+                exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
                 "$MSH" "$ROOT" /system/bin/hilog /system/bin/hilog 2>/dev/null | \
                 tee /tmp/hilog.log | \
                 while IFS= read -r line; do
@@ -498,11 +501,25 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
         fi
     fi
 
-    # Periodic heartbeat every 10s with live HarmonyOS process count + cgroup v2
-    # background indexer throttling (keeps foreground render_service/sceneboard/mmi smooth).
-    if [ $((ELAPSED % 10)) -eq 0 ]; then
+    # Throttle background daemons every 4s (and on heartbeat ticks) in two
+    # cgroup v2 slices so background work never starves interactive UI:
+    #   - bg-throttle (30% of 1 vCPU): functional data/media/cloud sync services
+    #   - bg-ai-throttle (5% of 1 vCPU): NPU-less AI/ML classifiers, semantic
+    #     indexers, analytics, and virtio-fs file monitors that otherwise spin
+    #     continuously on CPU-only inference or unsupported fs-flag ioctls.
+    if [ $((ELAPSED % 4)) -eq 0 ] || [ $((ELAPSED % 10)) -eq 0 ]; then
         BG_CNT=0
         if [ -w /sys/fs/cgroup/bg-throttle/cgroup.procs ]; then
+            if [ "$BG_LIMIT_SET" -eq 0 ]; then
+                echo 10 > /sys/fs/cgroup/bg-throttle/cpu.weight 2>/dev/null || true
+                echo "30000 100000" > /sys/fs/cgroup/bg-throttle/cpu.max 2>/dev/null || true
+                mkdir -p /sys/fs/cgroup/bg-ai-throttle 2>/dev/null || true
+                if [ -w /sys/fs/cgroup/bg-ai-throttle/cpu.max ]; then
+                    echo 1 > /sys/fs/cgroup/bg-ai-throttle/cpu.weight 2>/dev/null || true
+                    echo "5000 100000" > /sys/fs/cgroup/bg-ai-throttle/cpu.max 2>/dev/null || true
+                fi
+                BG_LIMIT_SET=1
+            fi
             for p in /proc/[0-9]*; do
                 [ -r "$p/cmdline" ] || continue
                 cmd="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)"
@@ -510,7 +527,16 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
                     *render_service*|*composer_host*|*allocator_host*|*mmi_service*|*sceneboard*|*audio_host*|*codec_host*|*macmony_*)
                         continue
                         ;;
-                    *distributeddata*|*medialibrary*|*media_scanner*|*search_service*|*hianalytics*|*analyticsservice*|*cloudfileservice*|*file_access_service*|*datashare*|*intelligent_voice*|*fusion_search*)
+                    *index_insert_service*|*file_monitor*|*hiai*|*aidataservice*|*FusionSearch*|*fusion_search*|*search_service*|*hianalytics*|*analyticsservice*|*intelligent_voice*)
+                        pid="${p#/proc/}"
+                        target_cg="/sys/fs/cgroup/bg-ai-throttle/cgroup.procs"
+                        [ -w "$target_cg" ] || target_cg="/sys/fs/cgroup/bg-throttle/cgroup.procs"
+                        if echo "$pid" > "$target_cg" 2>/dev/null; then
+                            BG_CNT=$((BG_CNT + 1))
+                        fi
+                        renice 15 "$pid" >/dev/null 2>&1 || true
+                        ;;
+                    *distributeddata*|*medialibrary*|*media_scanner*|*cloudfileservice*|*file_access_service*|*datashare*)
                         pid="${p#/proc/}"
                         if echo "$pid" > /sys/fs/cgroup/bg-throttle/cgroup.procs 2>/dev/null; then
                             BG_CNT=$((BG_CNT + 1))
@@ -520,8 +546,22 @@ while [ "$SHUTDOWN_REQ" -eq 0 ] && kill -0 "$INIT_PID" 2>/dev/null; do
                 esac
             done
         fi
+    fi
+
+    # Periodic heartbeat every 10s with live HarmonyOS process count.
+    if [ $((ELAPSED % 10)) -eq 0 ]; then
         ohos_cnt=$(grep -l "msh" /proc/[0-9]*/cmdline 2>/dev/null | wc -l || echo 0)
         echo "MACMONY_HEARTBEAT t=${ELAPSED}s procs=$ohos_cnt bg_throttled=$BG_CNT boot_done=$BOOT_DONE rs=$RS_REPORTED comp=$COMP_REPORTED"
+    fi
+done
+
+# Uncap background cgroups immediately on shutdown so throttled indexers/ML
+# processes cannot stall inside kernel do_exit() teardown and cause EBUSY
+# when /init unmounts /mnt/rootfs.
+for cg in /sys/fs/cgroup/bg-throttle /sys/fs/cgroup/bg-ai-throttle; do
+    if [ -w "$cg/cpu.max" ]; then
+        echo "max 100000" > "$cg/cpu.max" 2>/dev/null || true
+        echo 100 > "$cg/cpu.weight" 2>/dev/null || true
     fi
 done
 
@@ -552,6 +592,7 @@ fi
 [ -n "$SIDELOADD_PID" ] && kill "$SIDELOADD_PID" 2>/dev/null || true
 [ -n "$INPUTD_PID" ] && kill "$INPUTD_PID" 2>/dev/null || true
 kill "$TAIL_RT_PID" "$DAEMON_PID" 2>/dev/null || true
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 
 # List every PID (excluding PID 1, this script, and this helper's own pipeline)
 # holding any reference to $ROOTFS via exe, cwd, root, open fds, memory maps,
@@ -644,15 +685,26 @@ unmount_external_volumes
 
 kill_rootfs_holders TERM
 sleep 0.25
+for cg in /sys/fs/cgroup/bg-throttle /sys/fs/cgroup/bg-ai-throttle; do
+    if [ -w "$cg/cgroup.kill" ]; then
+        echo 1 > "$cg/cgroup.kill" 2>/dev/null || true
+    fi
+done
 kill_rootfs_holders KILL
 kill -KILL "$INIT_PID" "$DAEMON_PID" "${SYS_SYNC_PID:-}" "${HILOG_PID:-}" "${TAIL_RT_PID:-}" "${SLEEP_PID:-}" "${SIDELOADD_PID:-}" "${INPUTD_PID:-}" 2>/dev/null || true
-# Wait briefly for kernel task teardown so /init's umount /mnt/rootfs never races EBUSY.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+# Wait for kernel task teardown so /init's umount /mnt/rootfs never races EBUSY.
+rem=""
+i=0
+while [ "$i" -lt 30 ]; do
     rem="$(list_rootfs_holders || true)"
     [ -z "$rem" ] && break
     kill -KILL $rem 2>/dev/null || true
     usleep 50000 2>/dev/null || sleep 0.05
+    i=$((i + 1))
 done
+if [ -n "$rem" ]; then
+    echo "MACMONY_SHUTDOWN_LINGERING_HOLDERS pids=$rem"
+fi
 wait "$INIT_PID" 2>/dev/null || true
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
 if [ -n "${SHARED_BIND_DIR:-}" ]; then
