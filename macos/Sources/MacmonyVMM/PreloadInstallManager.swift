@@ -5,11 +5,9 @@ import Observation
 /// Per-app lifecycle state exposed by `PreloadInstallManager` for UI and CLI observers.
 public enum PreloadAppState: Equatable, Sendable {
     case notInstalled
-    case pendingDownload
-    case downloading(progress: Double)
+    case queued
+    case downloading(progress: Double, bytesReceived: Int64, totalBytes: Int64)
     case verifying
-    case readyForBoot
-    case waitingForOOBE
     case installing
     case installed(versionName: String, versionCode: Int64)
     case updateAvailable(
@@ -72,8 +70,8 @@ public struct PreloadGuestStatus: Equatable, Sendable {
         oobeCompleted ?? true
     }
 
-    /// True when the guest is ready to accept `bm install` for queued preload apps.
-    public var canInstallPreloadApps: Bool {
+    /// True when the guest desktop is ready to accept online app installations.
+    public var isDesktopReady: Bool {
         isBootReady && isOOBEReady
     }
 }
@@ -179,24 +177,26 @@ public protocol PreloadPackageExtracting: Sendable {
 
 extension PreloadRangeFetcher: PreloadPackageExtracting {}
 
-/// Persistent, observable download and installation queue manager for Huawei preinstalled HarmonyOS PC apps.
+/// Observable online-only installer for Huawei preinstalled HarmonyOS PC apps.
 ///
 /// Key guarantees:
-/// - Queue state (`<containerDir>/preload-queue.json`) and last-observed installed app snapshot
-///   (`<containerDir>/preload-installed-cache.json`) are persisted atomically on every change.
-/// - Downloads and SHA-256 verification proceed immediately into `<sideloadDir>/preload-cache/<bundle>/`
-///   even when the VM is stopped (`readyForBoot`) or still inside HarmonyOS OOBE (`waitingForOOBE`).
-/// - Automatic installation gates strictly on `bootCompleted && bmsReady && oobeCompleted` and re-verifies
-///   cached file SHA-256 checksums before invoking `SideloadCoordinator` (`allowLocalResign: false`, 300s timeout).
-/// - Single-app failures (such as `signatureConflict`) are isolated to that app and never stall the remaining queue.
-/// - Confirmed installs immediately delete `<sideloadDir>/preload-cache/<bundle>/`; `clearForFactoryReset()`
-///   wipes queue state, installed cache, cached packages, and resumable `.z.part` sidecars cleanly.
+/// - **Hard online gate**: `enqueue` and `retry` strictly require `isDesktopReady`
+///   (`isVMConnected && bootCompleted && bmsReady && (oobeCompleted ?? true)`). When the VM is
+///   stopped, booting, or still in HarmonyOS OOBE, install requests are ignored.
+/// - **Single continuous sequential pipeline**: one app at a time downloads (or extracts from an
+///   attached local `.zip`) into a per-install temporary directory, verifies SHA-256 checksums,
+///   installs via `SideloadCoordinator` (`allowLocalResign: false`, 300s timeout), refreshes
+///   installed versions, and immediately deletes the temporary directory in `defer`.
+/// - **Zero persistent install queue**: no queue file or downloaded package cache is retained across
+///   VM stops or app launches. Only the lightweight last-observed installed-versions snapshot
+///   (`<containerDir>/preload-installed-cache.json`) is stored and wiped on `clearForFactoryReset()`.
+/// - **Clean abort on disconnect**: `detachSession()` cancels any active transfer/install, clears the
+///   in-memory queue, deletes temporary staging files, and resets guest readiness state.
 @MainActor
 @Observable
 public final class PreloadInstallManager {
-    public nonisolated static let queueFilename = "preload-queue.json"
     public nonisolated static let installedCacheFilename = "preload-installed-cache.json"
-    public nonisolated static let packageCacheDirectoryName = "preload-cache"
+    public nonisolated static let stagingDirectoryName = "preload-tmp"
     public nonisolated static let defaultInstallTimeoutSeconds: TimeInterval = 300.0
     public nonisolated static let defaultReadinessPollIntervalSeconds: TimeInterval = 3.0
 
@@ -215,7 +215,6 @@ public final class PreloadInstallManager {
     public private(set) var bmsReady: Bool = false
     public private(set) var oobeCompleted: Bool?
 
-    public private(set) var isPaused: Bool = false
     public private(set) var isWorking: Bool = false
     public private(set) var activeBundle: String?
     public private(set) var activeTransferProgress: PreloadFetchProgress?
@@ -233,19 +232,11 @@ public final class PreloadInstallManager {
     }
 
     public var queuedBundles: [String] {
-        queueItems.filter { $0.status != .failed }.map(\.bundle)
+        pendingBundles
     }
 
     public var failedBundles: [String] {
-        queueItems.filter { $0.status == .failed }.map(\.bundle)
-    }
-
-    public var readyForBootCount: Int {
-        queueItems.filter { $0.status == .readyForBoot }.count
-    }
-
-    public var waitingForOOBECount: Int {
-        queueItems.filter { $0.status == .waitingForOOBE }.count
+        failedOrder
     }
 
     public var updateAvailableCount: Int {
@@ -261,32 +252,12 @@ public final class PreloadInstallManager {
         isVMConnected && bootCompleted && oobeCompleted == false
     }
 
-    /// True when the guest VM is connected and cleared for `bm install`.
-    public var canInstallNow: Bool {
+    /// True when the guest VM is connected, booted, BMS is ready, and OOBE has completed.
+    public var isDesktopReady: Bool {
         isVMConnected && bootCompleted && bmsReady && (oobeCompleted ?? true)
     }
 
-    // MARK: - Internal Storage & Persistence Models
-
-    private enum PersistedStatus: String, Codable, Equatable, Sendable {
-        case pendingDownload
-        case readyForBoot
-        case waitingForOOBE
-        case failed
-    }
-
-    private struct PersistedQueueItem: Codable, Equatable, Sendable {
-        let bundle: String
-        var status: PersistedStatus
-        var failureReason: String?
-        let enqueuedAt: Date
-        var updatedAt: Date
-    }
-
-    private struct PersistedQueueDocument: Codable, Equatable, Sendable {
-        let schemaVersion: Int
-        let items: [PersistedQueueItem]
-    }
+    // MARK: - Internal Storage
 
     private struct PersistedInstalledCacheDocument: Codable, Equatable, Sendable {
         let schemaVersion: Int
@@ -299,38 +270,31 @@ public final class PreloadInstallManager {
     public let sideloadDirectory: URL
     public let catalogCacheDirectory: URL?
 
-    private let extractor: any PreloadPackageExtracting
-    private let installTimeoutSeconds: TimeInterval
-    private let readinessPollIntervalSeconds: TimeInterval
-    private let verifyCachedFilesOnInstall: Bool
+    @ObservationIgnored private let extractor: any PreloadPackageExtracting
+    @ObservationIgnored private let installTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let readinessPollIntervalSeconds: TimeInterval
 
-    private var queueItems: [PersistedQueueItem] = []
+    private var pendingBundles: [String] = []
+    private var failedOrder: [String] = []
+    private var failedReasons: [String: String] = [:]
     private var liveProgressByBundle: [String: PreloadAppState] = [:]
-    private var activeDriver: (any PreloadSideloadDriver)?
-    private var workerTask: Task<Void, Never>?
-    private var readinessPollTask: Task<Void, Never>?
-    private var stateGeneration: UInt64 = 0
-    private var currentWorkerToken: UInt64 = 0
-    private var currentPollToken: UInt64 = 0
 
-    public var queueFileURL: URL {
-        containerDirectory.appendingPathComponent(Self.queueFilename, isDirectory: false)
-    }
+    @ObservationIgnored private var activeDriver: (any PreloadSideloadDriver)?
+    @ObservationIgnored private weak var attachedSideloadSession: SideloadSession?
+    @ObservationIgnored private var workerTask: Task<Void, Never>?
+    @ObservationIgnored private var activeWorkerTasks: [UInt64: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeTempDirectoryURL: URL?
+    @ObservationIgnored private var readinessPollTask: Task<Void, Never>?
+    @ObservationIgnored private var stateGeneration: UInt64 = 0
+    @ObservationIgnored private var currentWorkerToken: UInt64 = 0
+    @ObservationIgnored private var currentPollToken: UInt64 = 0
 
     public var installedCacheFileURL: URL {
         containerDirectory.appendingPathComponent(Self.installedCacheFilename, isDirectory: false)
     }
 
-    public var packageCacheRootURL: URL {
-        sideloadDirectory.appendingPathComponent(Self.packageCacheDirectoryName, isDirectory: true)
-    }
-
-    public var resumePartsRootURL: URL {
-        packageCacheRootURL.appendingPathComponent(".parts", isDirectory: true)
-    }
-
-    public func packageCacheDirectory(for bundle: String) -> URL {
-        packageCacheRootURL.appendingPathComponent(bundle, isDirectory: true)
+    public var stagingRootURL: URL {
+        sideloadDirectory.appendingPathComponent(Self.stagingDirectoryName, isDirectory: true)
     }
 
     // MARK: - Initialization
@@ -343,8 +307,7 @@ public final class PreloadInstallManager {
         catalogDocument: PreloadCatalogDocument? = nil,
         extractor: (any PreloadPackageExtracting)? = nil,
         installTimeoutSeconds: TimeInterval = PreloadInstallManager.defaultInstallTimeoutSeconds,
-        readinessPollIntervalSeconds: TimeInterval = PreloadInstallManager.defaultReadinessPollIntervalSeconds,
-        verifyCachedFilesOnInstall: Bool = true
+        readinessPollIntervalSeconds: TimeInterval = PreloadInstallManager.defaultReadinessPollIntervalSeconds
     ) throws {
         self.containerDirectory = containerDirectory
         self.sideloadDirectory = sideloadDirectory
@@ -353,7 +316,6 @@ public final class PreloadInstallManager {
         self.extractor = extractor ?? PreloadRangeFetcher()
         self.installTimeoutSeconds = installTimeoutSeconds
         self.readinessPollIntervalSeconds = max(0.01, readinessPollIntervalSeconds)
-        self.verifyCachedFilesOnInstall = verifyCachedFilesOnInstall
 
         if let providedCatalog = catalogDocument {
             try PreloadCatalog.validate(providedCatalog)
@@ -363,9 +325,11 @@ public final class PreloadInstallManager {
             self.catalogDocument = loaded.document
         }
 
+        // Remove any orphaned temporary staging directory left behind by a prior crash.
+        try? FileManager.default.removeItem(at: sideloadDirectory.appendingPathComponent(Self.stagingDirectoryName, isDirectory: true))
+
         loadInstalledCacheFromDisk()
         recomputeAvailableApps()
-        loadQueueFromDisk()
         rebuildAppStates()
     }
 
@@ -379,17 +343,11 @@ public final class PreloadInstallManager {
         if let transient = liveProgressByBundle[bundle] {
             return transient
         }
-        if let queued = queueItems.first(where: { $0.bundle == bundle }) {
-            switch queued.status {
-            case .pendingDownload:
-                return .pendingDownload
-            case .readyForBoot:
-                return .readyForBoot
-            case .waitingForOOBE:
-                return .waitingForOOBE
-            case .failed:
-                return .failed(reason: queued.failureReason ?? "Installation failed")
-            }
+        if pendingBundles.contains(bundle) {
+            return .queued
+        }
+        if let reason = failedReasons[bundle] {
+            return .failed(reason: reason)
         }
         if let installed = installedVersions[bundle] {
             if let descriptor = descriptor(for: bundle), descriptor.versionCode > installed.versionCode {
@@ -447,148 +405,100 @@ public final class PreloadInstallManager {
         return matched
     }
 
-    // MARK: - Queue Control
+    // MARK: - Online-Only Queue Control
 
-    /// Enqueues a single app bundle for download and installation.
+    /// Enqueues a single app bundle for immediate online download, verification, and installation.
+    /// Strictly ignored unless `isDesktopReady` is true.
     public func enqueue(bundle: String) {
         enqueue(bundles: [bundle])
     }
 
-    /// Enqueues multiple app bundles in order, skipping unknown or already up-to-date bundles.
+    /// Enqueues multiple app bundles for sequential online installation, skipping unknown or
+    /// already up-to-date bundles. Strictly ignored unless `isDesktopReady` is true.
     public func enqueue(bundles: [String]) {
-        var changed = false
-        let now = Date()
+        guard isDesktopReady, activeDriver != nil else { return }
 
+        var changed = false
         for bundle in bundles {
             guard let app = descriptor(for: bundle) else { continue }
             if let installed = installedVersions[bundle], installed.versionCode >= app.versionCode {
                 continue
             }
-
-            if let idx = queueItems.firstIndex(where: { $0.bundle == bundle }) {
-                if queueItems[idx].status == .failed {
-                    queueItems[idx].status = nextInitialStatus(for: bundle)
-                    queueItems[idx].failureReason = nil
-                    queueItems[idx].updatedAt = now
-                    changed = true
-                }
-            } else {
-                let item = PersistedQueueItem(
-                    bundle: bundle,
-                    status: nextInitialStatus(for: bundle),
-                    failureReason: nil,
-                    enqueuedAt: now,
-                    updatedAt: now
-                )
-                queueItems.append(item)
-                changed = true
+            if pendingBundles.contains(bundle) {
+                continue
             }
-        }
-
-        if changed {
-            persistQueueToDisk()
-            rebuildAppStates()
-        }
-        if !isPaused {
-            scheduleProcessing()
-        }
-        updateReadinessPollerIfNeeded()
-    }
-
-    /// Retries a single failed bundle.
-    public func retry(bundle: String) {
-        guard let idx = queueItems.firstIndex(where: { $0.bundle == bundle }) else {
-            enqueue(bundle: bundle)
-            return
-        }
-        queueItems[idx].status = nextInitialStatus(for: bundle)
-        queueItems[idx].failureReason = nil
-        queueItems[idx].updatedAt = Date()
-        persistQueueToDisk()
-        rebuildAppStates()
-        if !isPaused {
-            scheduleProcessing()
-        }
-        updateReadinessPollerIfNeeded()
-    }
-
-    /// Retries every failed bundle currently in the queue.
-    public func retryAllFailed() {
-        var changed = false
-        let now = Date()
-        for idx in queueItems.indices where queueItems[idx].status == .failed {
-            let bundle = queueItems[idx].bundle
-            queueItems[idx].status = nextInitialStatus(for: bundle)
-            queueItems[idx].failureReason = nil
-            queueItems[idx].updatedAt = now
+            if failedReasons.removeValue(forKey: bundle) != nil {
+                failedOrder.removeAll { $0 == bundle }
+            }
+            pendingBundles.append(bundle)
             changed = true
         }
+
         if changed {
-            persistQueueToDisk()
             rebuildAppStates()
-        }
-        if !isPaused {
             scheduleProcessing()
         }
-        updateReadinessPollerIfNeeded()
     }
 
-    /// Cancels and removes `bundle` from the queue, deleting its cached `.hap`/`.hsp` files and `.z.part` sidecars.
+    /// Retries a single failed bundle when `isDesktopReady` is true.
+    public func retry(bundle: String) {
+        guard isDesktopReady, activeDriver != nil else { return }
+        failedReasons.removeValue(forKey: bundle)
+        failedOrder.removeAll { $0 == bundle }
+        enqueue(bundle: bundle)
+    }
+
+    /// Retries every failed bundle currently tracked when `isDesktopReady` is true.
+    public func retryAllFailed() {
+        guard isDesktopReady, activeDriver != nil else { return }
+        let bundles = failedOrder
+        guard !bundles.isEmpty else { return }
+        failedOrder.removeAll()
+        failedReasons.removeAll()
+        enqueue(bundles: bundles)
+    }
+
+    /// Clears all failed entries without affecting active or pending installations.
+    public func clearFailed() {
+        guard !failedOrder.isEmpty || !failedReasons.isEmpty else { return }
+        failedOrder.removeAll()
+        failedReasons.removeAll()
+        rebuildAppStates()
+    }
+
+    /// Cancels and removes `bundle` from the queue or failed list, immediately cleaning up any
+    /// temporary staging files if it was the active installation.
     public func cancel(bundle: String) {
         let wasActive = (activeBundle == bundle)
-        queueItems.removeAll { $0.bundle == bundle }
+        pendingBundles.removeAll { $0 == bundle }
+        failedOrder.removeAll { $0 == bundle }
+        failedReasons.removeValue(forKey: bundle)
         liveProgressByBundle.removeValue(forKey: bundle)
-        persistQueueToDisk()
 
         if wasActive {
             currentWorkerToken &+= 1
             workerTask?.cancel()
             workerTask = nil
+            if let tempDir = activeTempDirectoryURL {
+                activeTempDirectoryURL = nil
+                cleanupTempDirectory(tempDir)
+            }
             activeBundle = nil
             activeTransferProgress = nil
             isWorking = false
         }
 
-        removeCachedPackages(for: bundle)
-        PreloadRangeFetcher.removeSidecars(forBundle: bundle, in: resumePartsRootURL)
         rebuildAppStates()
 
-        if wasActive && !isPaused {
+        if wasActive && isDesktopReady {
             scheduleProcessing()
         }
-        updateReadinessPollerIfNeeded()
     }
 
-    /// Pauses queue processing, cancelling any in-flight download while preserving resumable `.z.part` sidecars.
-    public func pause() {
-        guard !isPaused else { return }
-        isPaused = true
-        currentWorkerToken &+= 1
-        workerTask?.cancel()
-        workerTask = nil
-        activeBundle = nil
-        activeTransferProgress = nil
-        isWorking = false
-        liveProgressByBundle.removeAll()
-        rebuildAppStates()
-    }
-
-    /// Resumes queue processing from the current persisted state and any `.z.part` sidecars on disk.
-    public func resume() {
-        guard isPaused else {
-            scheduleProcessing()
-            return
-        }
-        isPaused = false
-        rebuildAppStates()
-        scheduleProcessing()
-        updateReadinessPollerIfNeeded()
-    }
-
-    /// Wipes queue state, installed version cache, cached `.hap`/`.hsp` packages, and `.z.part` sidecars.
+    /// Wipes in-memory queue state, installed version snapshot, and any temporary staging files.
     ///
-    /// Must be invoked during Reset to Factory State or Erase & Reinstall so stale badges or
-    /// cached packages never carry over into a freshly provisioned container.
+    /// Must be invoked during Reset to Factory State or Erase & Reinstall so stale badges never
+    /// carry over into a freshly provisioned container.
     public func clearForFactoryReset() {
         stateGeneration &+= 1
         currentWorkerToken &+= 1
@@ -600,17 +510,18 @@ public final class PreloadInstallManager {
 
         activeBundle = nil
         activeTransferProgress = nil
+        activeTempDirectoryURL = nil
         isWorking = false
-        isPaused = false
-        queueItems.removeAll()
+        pendingBundles.removeAll()
+        failedOrder.removeAll()
+        failedReasons.removeAll()
         liveProgressByBundle.removeAll()
         installedVersions.removeAll()
         installedCacheObservedAt = nil
 
         let fm = FileManager.default
-        try? fm.removeItem(at: queueFileURL)
         try? fm.removeItem(at: installedCacheFileURL)
-        try? fm.removeItem(at: packageCacheRootURL)
+        try? fm.removeItem(at: stagingRootURL)
 
         rebuildAppStates()
     }
@@ -618,24 +529,27 @@ public final class PreloadInstallManager {
     // MARK: - VM Sideload Session Lifecycle
 
     /// Attaches a live `SideloadCoordinator` + `SideloadSession` once the guest daemon connects.
+    /// Idempotent when called repeatedly with the same already-attached `SideloadSession`.
     public func attachSideloadSession(
         coordinator: SideloadCoordinator,
         session: SideloadSession
     ) {
+        if isVMConnected && attachedSideloadSession === session {
+            return
+        }
         attachDriver(LivePreloadSideloadDriver(coordinator: coordinator, session: session))
+        attachedSideloadSession = session
     }
 
-    /// Attaches a `PreloadSideloadDriver`, queries guest readiness (`ping`) and installed versions,
-    /// and starts draining eligible queued apps once `bootCompleted && bmsReady && oobeCompleted`.
+    /// Attaches a `PreloadSideloadDriver` and runs the lightweight `ping()` readiness watcher
+    /// until `isDesktopReady` becomes true (or `detachSession()` is called).
     public func attachDriver(_ driver: any PreloadSideloadDriver) {
+        abortActiveWorkAndResetReadiness()
+
         activeDriver = driver
         isVMConnected = true
-        bootCompleted = false
-        bmsReady = false
-        oobeCompleted = nil
         rebuildAppStates()
 
-        readinessPollTask?.cancel()
         currentPollToken &+= 1
         let pollToken = currentPollToken
         let generation = stateGeneration
@@ -644,36 +558,16 @@ public final class PreloadInstallManager {
         }
     }
 
-    /// Detaches the active guest driver when the VM stops or disconnects.
-    ///
-    /// Cached packages in `readyForBoot` remain safely on disk for instant installation on next boot,
-    /// and any `waitingForOOBE` items revert to `readyForBoot` until the next boot.
+    /// Detaches the active guest driver when the VM stops or disconnects:
+    /// immediately cancels any active download/install task, clears the pending and failed queue,
+    /// cleans up temporary staging files, and resets guest readiness state.
     public func detachSession() {
-        activeDriver = nil
-        isVMConnected = false
-        bootCompleted = false
-        bmsReady = false
-        oobeCompleted = nil
-
-        currentPollToken &+= 1
-        readinessPollTask?.cancel()
-        readinessPollTask = nil
-
-        var changed = false
-        let now = Date()
-        for idx in queueItems.indices where queueItems[idx].status == .waitingForOOBE {
-            queueItems[idx].status = .readyForBoot
-            queueItems[idx].updatedAt = now
-            changed = true
-        }
-        if changed {
-            persistQueueToDisk()
-        }
+        abortActiveWorkAndResetReadiness()
         rebuildAppStates()
     }
 
     /// Performs a single guest `ping` and refreshes `bootCompleted`, `bmsReady`, `apiVersion`,
-    /// `oobeCompleted`, and (once boot is ready) installed bundle versions.
+    /// and `oobeCompleted`.
     @discardableResult
     public func pollGuestStatusNow() async -> PreloadGuestStatus? {
         guard let driver = activeDriver else { return nil }
@@ -681,7 +575,7 @@ public final class PreloadInstallManager {
         do {
             let status = try await driver.ping(timeoutSeconds: 15.0)
             guard generation == stateGeneration, activeDriver != nil else { return nil }
-            await applyGuestStatus(status, driver: driver, expectedGeneration: generation)
+            applyGuestStatus(status)
             return status
         } catch let err as SideloadError where err == .notConnected {
             if generation == stateGeneration {
@@ -706,38 +600,35 @@ public final class PreloadInstallManager {
             installedVersions = versions
             installedCacheObservedAt = Date()
             persistInstalledCacheToDisk()
-            pruneAlreadyInstalledQueueItems()
+            pruneAlreadyInstalledPendingItems()
             rebuildAppStates()
         } catch {
             // Preserve the last known snapshot when a transient query fails.
         }
     }
 
-    /// Waits for the currently running queue worker (if any) to settle. Useful for deterministic testing.
+    /// Waits for all active and unwinding worker tasks to settle cleanly. Useful for deterministic testing.
     public func waitUntilIdle() async {
-        while let task = workerTask {
-            await task.value
-            if workerTask == nil {
+        while true {
+            let tasks = Array(activeWorkerTasks.values)
+            if tasks.isEmpty {
                 break
+            }
+            for task in tasks {
+                await task.value
             }
         }
     }
 
     // MARK: - Internal Readiness Monitoring
 
-    private func updateReadinessPollerIfNeeded() {
-        guard isVMConnected, activeDriver != nil else { return }
-        if !canInstallNow && readinessPollTask == nil {
-            currentPollToken &+= 1
-            let pollToken = currentPollToken
-            let generation = stateGeneration
-            readinessPollTask = Task { [weak self] in
-                await self?.runReadinessMonitor(expectedGeneration: generation, pollToken: pollToken)
+    private func runReadinessMonitor(expectedGeneration: UInt64, pollToken: UInt64) async {
+        defer {
+            if expectedGeneration == stateGeneration && pollToken == currentPollToken {
+                readinessPollTask = nil
             }
         }
-    }
 
-    private func runReadinessMonitor(expectedGeneration: UInt64, pollToken: UInt64) async {
         var refreshedInstalledOnce = false
         while !Task.isCancelled
             && expectedGeneration == stateGeneration
@@ -752,38 +643,23 @@ public final class PreloadInstallManager {
                     refreshedInstalledOnce = true
                     await refreshInstalledVersions()
                 }
-                if status.canInstallPreloadApps {
-                    if !isPaused {
-                        scheduleProcessing()
-                    }
-                    if pollToken == currentPollToken {
-                        readinessPollTask = nil
-                    }
+                if isDesktopReady {
+                    // Stop polling the moment the desktop becomes ready.
                     return
                 }
             } else if activeDriver == nil {
-                if pollToken == currentPollToken {
-                    readinessPollTask = nil
-                }
                 return
             }
 
             let sleepNs = UInt64(readinessPollIntervalSeconds * 1_000_000_000)
             try? await Task.sleep(nanoseconds: sleepNs)
         }
-        if expectedGeneration == stateGeneration && pollToken == currentPollToken {
-            readinessPollTask = nil
-        }
     }
 
-    private func applyGuestStatus(
-        _ status: PreloadGuestStatus,
-        driver: any PreloadSideloadDriver,
-        expectedGeneration: UInt64
-    ) async {
-        bootCompleted = status.bootCompleted
-        bmsReady = status.bmsReady
-        oobeCompleted = status.oobeCompleted
+    private func applyGuestStatus(_ status: PreloadGuestStatus) {
+        bootCompleted = status.ok && status.bootCompleted
+        bmsReady = status.ok && status.bmsReady
+        oobeCompleted = status.ok ? status.oobeCompleted : nil
 
         if let api = status.apiVersion, api > 0, api != guestAPIVersion {
             guestAPIVersion = api
@@ -791,71 +667,35 @@ public final class PreloadInstallManager {
             recomputeAvailableApps()
         }
 
-        // Update readyForBoot <-> waitingForOOBE state transitions cleanly.
-        var queueChanged = false
-        let now = Date()
-        if status.ok && status.bootCompleted && status.oobeCompleted == false {
-            for idx in queueItems.indices where queueItems[idx].status == .readyForBoot {
-                queueItems[idx].status = .waitingForOOBE
-                queueItems[idx].updatedAt = now
-                queueChanged = true
-            }
-        } else if status.canInstallPreloadApps {
-            for idx in queueItems.indices where queueItems[idx].status == .waitingForOOBE {
-                queueItems[idx].status = .readyForBoot
-                queueItems[idx].updatedAt = now
-                queueChanged = true
-            }
-        }
-
-        if queueChanged {
-            persistQueueToDisk()
-        }
         rebuildAppStates()
-
-        if status.canInstallPreloadApps && !isPaused {
-            scheduleProcessing()
-        } else if !isPaused && queueItems.contains(where: { $0.status == .pendingDownload }) {
-            // Keep pre-downloading & caching while booting or waiting on HarmonyOS OOBE.
-            scheduleProcessing()
-        }
-        _ = driver
-        _ = expectedGeneration
     }
 
-    // MARK: - Serial Queue Worker
+    // MARK: - Sequential Online Install Worker
 
     private func scheduleProcessing() {
-        guard !isPaused else { return }
+        guard isDesktopReady, activeDriver != nil else { return }
         guard workerTask == nil else { return }
-        guard nextActionableBundle() != nil else { return }
+        guard !pendingBundles.isEmpty else { return }
 
         currentWorkerToken &+= 1
         let workerToken = currentWorkerToken
         let generation = stateGeneration
         isWorking = true
-        workerTask = Task { [weak self] in
+        let task = Task<Void, Never> { [weak self] in
             await self?.runWorkerLoop(expectedGeneration: generation, workerToken: workerToken)
         }
-    }
-
-    private func nextActionableBundle() -> String? {
-        if canInstallNow {
-            return queueItems.first(where: { item in
-                item.status == .pendingDownload
-                    || item.status == .readyForBoot
-                    || item.status == .waitingForOOBE
-            })?.bundle
-        }
-        return queueItems.first(where: { $0.status == .pendingDownload })?.bundle
+        workerTask = task
+        activeWorkerTasks[workerToken] = task
     }
 
     private func runWorkerLoop(expectedGeneration: UInt64, workerToken: UInt64) async {
         defer {
+            activeWorkerTasks.removeValue(forKey: workerToken)
             if expectedGeneration == stateGeneration && workerToken == currentWorkerToken {
                 workerTask = nil
                 activeBundle = nil
                 activeTransferProgress = nil
+                activeTempDirectoryURL = nil
                 isWorking = false
                 liveProgressByBundle.removeAll()
                 rebuildAppStates()
@@ -863,14 +703,16 @@ public final class PreloadInstallManager {
         }
 
         while !Task.isCancelled
-            && !isPaused
             && expectedGeneration == stateGeneration
             && workerToken == currentWorkerToken
+            && isDesktopReady
+            && activeDriver != nil
         {
-            guard let bundle = nextActionableBundle() else {
+            guard let bundle = pendingBundles.first else {
                 break
             }
             guard let app = descriptor(for: bundle) else {
+                pendingBundles.removeAll { $0 == bundle }
                 markItemFailed(bundle: bundle, reason: "App '\(bundle)' is no longer available in the catalog.")
                 continue
             }
@@ -878,82 +720,52 @@ public final class PreloadInstallManager {
             activeBundle = bundle
             activeTransferProgress = nil
 
-            let currentStatus = queueItems.first(where: { $0.bundle == bundle })?.status
-            guard let currentStatus else { continue }
-
-            // Stage 1: Download & SHA-256 verify into `<sideloadDir>/preload-cache/<bundle>/` if needed.
-            if currentStatus == .pendingDownload {
-                let downloadedOK = await downloadAndCache(
-                    app: app,
-                    expectedGeneration: expectedGeneration,
-                    workerToken: workerToken
-                )
-                if Task.isCancelled || isPaused || expectedGeneration != stateGeneration || workerToken != currentWorkerToken {
-                    break
-                }
-                if !downloadedOK {
-                    // Failure isolated to this bundle; proceed to remaining queued apps.
-                    continue
-                }
-            }
-
-            // Re-check queue membership in case the user cancelled this bundle during download.
-            guard queueItems.contains(where: { $0.bundle == bundle }),
-                  expectedGeneration == stateGeneration,
-                  workerToken == currentWorkerToken,
-                  !Task.isCancelled,
-                  !isPaused
-            else {
-                continue
-            }
-
-            // Stage 2: Either hold in `readyForBoot` / `waitingForOOBE` or install now if guest is ready.
-            if !canInstallNow {
-                let waitingStatus: PersistedStatus = isWaitingForGuestOOBE ? .waitingForOOBE : .readyForBoot
-                setItemStatus(bundle: bundle, status: waitingStatus, failureReason: nil)
-                liveProgressByBundle.removeValue(forKey: bundle)
-                rebuildAppStates()
-                continue
-            }
-
-            // Stage 3: Install cached verified files into running HarmonyOS guest.
-            await installCachedApp(app: app, expectedGeneration: expectedGeneration, workerToken: workerToken)
-            if expectedGeneration != stateGeneration || workerToken != currentWorkerToken || Task.isCancelled || isPaused {
-                break
-            }
+            await runSingleInstall(
+                app: app,
+                expectedGeneration: expectedGeneration,
+                workerToken: workerToken
+            )
         }
     }
 
-    private func downloadAndCache(
+    private func runSingleInstall(
         app: PreloadAppDescriptor,
         expectedGeneration: UInt64,
         workerToken: UInt64
-    ) async -> Bool {
+    ) async {
         let bundle = app.bundle
-        let cacheDir = packageCacheDirectory(for: bundle)
-        let localZip = localPackageURLs[app.packageIndex]
+        guard isDesktopReady, activeDriver != nil else { return }
 
-        liveProgressByBundle[bundle] = .downloading(progress: 0)
-        rebuildAppStates()
-
-        func cleanupAbandonedBundleIfNeeded() {
-            let wasReset = (expectedGeneration != stateGeneration)
-            let wasRemoved = !queueItems.contains(where: { $0.bundle == bundle })
-            guard wasReset || wasRemoved else { return }
-            removeCachedPackages(for: bundle)
-            PreloadRangeFetcher.removeSidecars(forBundle: bundle, in: resumePartsRootURL)
-            if wasReset && queueItems.isEmpty {
-                removeEmptyCacheDirectoriesIfPossible()
-            }
-        }
+        let tempDir = makeTempInstallDirectory(for: bundle)
+        activeTempDirectoryURL = tempDir
+        var installSucceeded = false
 
         do {
+            defer {
+                if activeTempDirectoryURL == tempDir {
+                    activeTempDirectoryURL = nil
+                }
+                cleanupTempDirectory(tempDir)
+            }
+
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+            // 1. Download (or extract from an attached local `.zip`) into the per-install temp dir.
+            let localZip = localPackageURLs[app.packageIndex]
+            let initialState: PreloadAppState = .downloading(
+                progress: 0,
+                bytesReceived: 0,
+                totalBytes: app.loadBytes
+            )
+            liveProgressByBundle[bundle] = initialState
+            appStates[bundle] = initialState
+
             _ = try await extractor.extract(
                 app: app,
-                to: cacheDir,
+                to: tempDir,
                 localPackageURL: localZip,
-                resumeDirectory: resumePartsRootURL,
-                keepResumeSidecarsOnInterruption: true,
+                resumeDirectory: nil,
+                keepResumeSidecarsOnInterruption: false,
                 onProgress: { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard let self,
@@ -964,147 +776,70 @@ public final class PreloadInstallManager {
                             return
                         }
                         self.activeTransferProgress = progress
+                        let nextState: PreloadAppState
                         switch progress.phase {
                         case .downloading, .inflating:
-                            self.liveProgressByBundle[bundle] = .downloading(progress: progress.fractionCompleted)
+                            nextState = .downloading(
+                                progress: progress.fractionCompleted,
+                                bytesReceived: progress.bytesCompleted,
+                                totalBytes: progress.totalBytes
+                            )
                         case .unpacking, .verifying:
-                            self.liveProgressByBundle[bundle] = .verifying
+                            nextState = .verifying
                         }
-                        self.rebuildAppStates()
+                        self.liveProgressByBundle[bundle] = nextState
+                        self.appStates[bundle] = nextState
                     }
                 }
             )
 
-            guard expectedGeneration == stateGeneration && workerToken == currentWorkerToken else {
-                cleanupAbandonedBundleIfNeeded()
-                return false
-            }
-
-            // If cancelled while finishing extraction, clean up cache and sidecars immediately.
-            guard queueItems.contains(where: { $0.bundle == bundle }) else {
-                cleanupAbandonedBundleIfNeeded()
-                return false
-            }
-
-            let postDownloadStatus: PersistedStatus = isWaitingForGuestOOBE ? .waitingForOOBE : .readyForBoot
-            setItemStatus(bundle: bundle, status: postDownloadStatus, failureReason: nil)
-            liveProgressByBundle.removeValue(forKey: bundle)
-            activeTransferProgress = nil
-            rebuildAppStates()
-            return true
-        } catch let err as PreloadExtractionError where err == .cancelled {
-            if expectedGeneration == stateGeneration && workerToken == currentWorkerToken {
-                liveProgressByBundle.removeValue(forKey: bundle)
-                activeTransferProgress = nil
-                rebuildAppStates()
-            }
-            cleanupAbandonedBundleIfNeeded()
-            return false
-        } catch is CancellationError {
-            if expectedGeneration == stateGeneration && workerToken == currentWorkerToken {
-                liveProgressByBundle.removeValue(forKey: bundle)
-                activeTransferProgress = nil
-                rebuildAppStates()
-            }
-            cleanupAbandonedBundleIfNeeded()
-            return false
-        } catch {
-            cleanupAbandonedBundleIfNeeded()
-            guard expectedGeneration == stateGeneration && workerToken == currentWorkerToken else {
-                return false
-            }
-            liveProgressByBundle.removeValue(forKey: bundle)
-            activeTransferProgress = nil
-            markItemFailed(bundle: bundle, reason: error.localizedDescription)
-            return false
-        }
-    }
-
-    private func installCachedApp(
-        app: PreloadAppDescriptor,
-        expectedGeneration: UInt64,
-        workerToken: UInt64
-    ) async {
-        let bundle = app.bundle
-        guard let driver = activeDriver, canInstallNow else {
-            let waitingStatus: PersistedStatus = isWaitingForGuestOOBE ? .waitingForOOBE : .readyForBoot
-            setItemStatus(bundle: bundle, status: waitingStatus, failureReason: nil)
-            rebuildAppStates()
-            return
-        }
-
-        let cacheDir = packageCacheDirectory(for: bundle)
-        let cachedFiles: [URL]
-
-        // Always re-verify SHA-256 of cached `.hap`/`.hsp` files before handing them to `bm install`.
-        liveProgressByBundle[bundle] = .verifying
-        rebuildAppStates()
-
-        do {
-            if verifyCachedFilesOnInstall {
-                cachedFiles = try PreloadRangeFetcher.verifyCachedDirectory(cacheDir, matching: app)
-            } else {
-                cachedFiles = try listCachedPackageFiles(in: cacheDir, matching: app)
-            }
-        } catch {
-            // Cache missing or corrupted: clean and re-download once before failing.
-            removeCachedPackages(for: bundle)
-            setItemStatus(bundle: bundle, status: .pendingDownload, failureReason: nil)
-            liveProgressByBundle.removeValue(forKey: bundle)
-            rebuildAppStates()
-
-            let redownloaded = await downloadAndCache(
-                app: app,
-                expectedGeneration: expectedGeneration,
-                workerToken: workerToken
-            )
-            guard redownloaded,
-                  expectedGeneration == stateGeneration,
+            try Task.checkCancellation()
+            guard expectedGeneration == stateGeneration,
                   workerToken == currentWorkerToken,
-                  !Task.isCancelled,
-                  !isPaused
+                  isDesktopReady,
+                  pendingBundles.contains(bundle)
             else {
                 return
             }
-            do {
-                cachedFiles = verifyCachedFilesOnInstall
-                    ? try PreloadRangeFetcher.verifyCachedDirectory(cacheDir, matching: app)
-                    : try listCachedPackageFiles(in: cacheDir, matching: app)
-            } catch {
-                markItemFailed(bundle: bundle, reason: error.localizedDescription)
+
+            // 2. Verify exact SHA-256 digests off the main actor before handing to `bm install`.
+            liveProgressByBundle[bundle] = .verifying
+            activeTransferProgress = nil
+            appStates[bundle] = .verifying
+
+            let verifiedFiles = try await Self.verifyExtractedFiles(in: tempDir, matching: app)
+
+            try Task.checkCancellation()
+            guard expectedGeneration == stateGeneration,
+                  workerToken == currentWorkerToken,
+                  let driver = activeDriver,
+                  isDesktopReady,
+                  pendingBundles.contains(bundle)
+            else {
                 return
             }
-        }
 
-        guard let activeDriver = self.activeDriver, canInstallNow else {
-            let waitingStatus: PersistedStatus = isWaitingForGuestOOBE ? .waitingForOOBE : .readyForBoot
-            setItemStatus(bundle: bundle, status: waitingStatus, failureReason: nil)
-            liveProgressByBundle.removeValue(forKey: bundle)
-            rebuildAppStates()
-            return
-        }
+            // 3. Install into the running HarmonyOS guest (`allowLocalResign: false`, 300s timeout).
+            liveProgressByBundle[bundle] = .installing
+            appStates[bundle] = .installing
 
-        liveProgressByBundle[bundle] = .installing
-        rebuildAppStates()
-
-        do {
-            let result = try await activeDriver.installPackages(
-                urls: cachedFiles,
+            let result = try await driver.installPackages(
+                urls: verifiedFiles,
                 bundleName: bundle,
                 timeoutSeconds: installTimeoutSeconds,
                 onProgress: nil
             )
 
-            guard expectedGeneration == stateGeneration && workerToken == currentWorkerToken else { return }
+            guard expectedGeneration == stateGeneration,
+                  workerToken == currentWorkerToken
+            else {
+                return
+            }
+
             liveProgressByBundle.removeValue(forKey: bundle)
+            pendingBundles.removeAll { $0 == bundle }
 
             if result.ok && result.installed {
-                // Confirmed install success: delete staged cache and record installed version atomically.
-                removeCachedPackages(for: bundle)
-                PreloadRangeFetcher.removeSidecars(forBundle: bundle, in: resumePartsRootURL)
-                queueItems.removeAll { $0.bundle == bundle }
-                persistQueueToDisk()
-
                 installedVersions[bundle] = PreloadInstalledRecord(
                     versionCode: app.versionCode,
                     versionName: app.version
@@ -1112,38 +847,44 @@ public final class PreloadInstallManager {
                 installedCacheObservedAt = Date()
                 persistInstalledCacheToDisk()
                 rebuildAppStates()
-
-                // Best-effort live confirmation from guest BMS for exact installed version.
-                if let confirmed = try? await activeDriver.listInstalledVersions(
-                    bundles: [bundle],
-                    timeoutSeconds: 30.0
-                ), let record = confirmed[bundle], expectedGeneration == stateGeneration {
-                    installedVersions[bundle] = record
-                    installedCacheObservedAt = Date()
-                    persistInstalledCacheToDisk()
-                    rebuildAppStates()
-                }
+                installSucceeded = true
+            } else {
+                let reason = formatInstallFailureReason(result: result, bundle: bundle)
+                markItemFailed(bundle: bundle, reason: reason)
+            }
+        } catch let err as PreloadExtractionError where err == .cancelled {
+            if expectedGeneration == stateGeneration && workerToken == currentWorkerToken {
+                liveProgressByBundle.removeValue(forKey: bundle)
+                activeTransferProgress = nil
+                pendingBundles.removeAll { $0 == bundle }
+                rebuildAppStates()
+            }
+        } catch is CancellationError {
+            if expectedGeneration == stateGeneration && workerToken == currentWorkerToken {
+                liveProgressByBundle.removeValue(forKey: bundle)
+                activeTransferProgress = nil
+                pendingBundles.removeAll { $0 == bundle }
+                rebuildAppStates()
+            }
+        } catch let err as SideloadError {
+            guard expectedGeneration == stateGeneration,
+                  workerToken == currentWorkerToken
+            else {
                 return
             }
-
-            // Install rejected by guest: isolate failure to this bundle so remaining apps still proceed.
-            let reason = formatInstallFailureReason(result: result, bundle: bundle)
-            markItemFailed(bundle: bundle, reason: reason)
-        } catch let err as SideloadError {
-            guard expectedGeneration == stateGeneration else { return }
             liveProgressByBundle.removeValue(forKey: bundle)
+            activeTransferProgress = nil
+            pendingBundles.removeAll { $0 == bundle }
 
             switch err {
             case .notConnected:
-                // Preserve verified files in `preload-cache/<bundle>/` for next boot!
-                setItemStatus(bundle: bundle, status: .readyForBoot, failureReason: nil)
                 detachSession()
             case .timeout:
-                // Check whether the guest went away mid-install; if disconnected, preserve `readyForBoot`.
-                if (try? await driver.ping(timeoutSeconds: 5.0)) == nil {
-                    setItemStatus(bundle: bundle, status: .readyForBoot, failureReason: nil)
+                if let driver = activeDriver, (try? await driver.ping(timeoutSeconds: 5.0)) == nil {
+                    guard expectedGeneration == stateGeneration && workerToken == currentWorkerToken else { return }
                     detachSession()
                 } else {
+                    guard expectedGeneration == stateGeneration && workerToken == currentWorkerToken else { return }
                     markItemFailed(bundle: bundle, reason: err.localizedDescription)
                 }
             case .signatureConflict(_, let output):
@@ -1156,13 +897,83 @@ public final class PreloadInstallManager {
                 markItemFailed(bundle: bundle, reason: err.localizedDescription)
             }
         } catch {
-            guard expectedGeneration == stateGeneration else { return }
+            guard expectedGeneration == stateGeneration,
+                  workerToken == currentWorkerToken
+            else {
+                return
+            }
             liveProgressByBundle.removeValue(forKey: bundle)
+            activeTransferProgress = nil
+            pendingBundles.removeAll { $0 == bundle }
             markItemFailed(bundle: bundle, reason: error.localizedDescription)
+        }
+
+        // 4. Refresh live installed versions once the temporary directory has been deleted.
+        if installSucceeded,
+           expectedGeneration == stateGeneration,
+           workerToken == currentWorkerToken,
+           isDesktopReady
+        {
+            await refreshInstalledVersions()
         }
     }
 
-    // MARK: - Helpers & Persistence
+    private nonisolated static func verifyExtractedFiles(
+        in directory: URL,
+        matching app: PreloadAppDescriptor
+    ) async throws -> [URL] {
+        try Task.checkCancellation()
+        let verified = try PreloadRangeFetcher.verifyCachedDirectory(directory, matching: app)
+        try Task.checkCancellation()
+        return verified
+    }
+
+    // MARK: - Helpers & Installed Snapshot Persistence
+
+    private func abortActiveWorkAndResetReadiness() {
+        stateGeneration &+= 1
+        currentWorkerToken &+= 1
+        currentPollToken &+= 1
+
+        workerTask?.cancel()
+        workerTask = nil
+        readinessPollTask?.cancel()
+        readinessPollTask = nil
+
+        activeDriver = nil
+        attachedSideloadSession = nil
+        isVMConnected = false
+        bootCompleted = false
+        bmsReady = false
+        oobeCompleted = nil
+
+        activeBundle = nil
+        activeTransferProgress = nil
+        isWorking = false
+        pendingBundles.removeAll()
+        failedOrder.removeAll()
+        failedReasons.removeAll()
+        liveProgressByBundle.removeAll()
+
+        if let tempDir = activeTempDirectoryURL {
+            activeTempDirectoryURL = nil
+            cleanupTempDirectory(tempDir)
+        }
+        try? FileManager.default.removeItem(at: stagingRootURL)
+    }
+
+    private func makeTempInstallDirectory(for bundle: String) -> URL {
+        let token = String(UUID().uuidString.prefix(8).lowercased())
+        return stagingRootURL.appendingPathComponent("\(bundle)-\(token)", isDirectory: true)
+    }
+
+    private func cleanupTempDirectory(_ directory: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: directory)
+        if let contents = try? fm.contentsOfDirectory(atPath: stagingRootURL.path), contents.isEmpty {
+            try? fm.removeItem(at: stagingRootURL)
+        }
+    }
 
     private func formatInstallFailureReason(result: SideloadInstallResult, bundle: String) -> String {
         if result.signatureConflict {
@@ -1181,63 +992,13 @@ public final class PreloadInstallManager {
         return "HarmonyOS failed to install \(bundle)."
     }
 
-    private func listCachedPackageFiles(in directory: URL, matching app: PreloadAppDescriptor) throws -> [URL] {
-        let fm = FileManager.default
-        var urls: [URL] = []
-        urls.reserveCapacity(app.files.count)
-        for filename in app.files.keys.sorted() {
-            let fileURL = directory.appendingPathComponent(filename, isDirectory: false)
-            guard fm.fileExists(atPath: fileURL.path) else {
-                throw PreloadExtractionError.missingExtractedFile(filename)
-            }
-            urls.append(fileURL)
-        }
-        return urls
-    }
-
-    private func nextInitialStatus(for bundle: String) -> PersistedStatus {
-        guard let app = descriptor(for: bundle) else { return .pendingDownload }
-        let cacheDir = packageCacheDirectory(for: bundle)
-        let hasAllFiles = app.files.keys.allSatisfy { filename in
-            FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(filename).path)
-        }
-        if hasAllFiles {
-            return isWaitingForGuestOOBE ? .waitingForOOBE : .readyForBoot
-        }
-        return .pendingDownload
-    }
-
-    private func setItemStatus(bundle: String, status: PersistedStatus, failureReason: String?) {
-        guard let idx = queueItems.firstIndex(where: { $0.bundle == bundle }) else { return }
-        queueItems[idx].status = status
-        queueItems[idx].failureReason = failureReason
-        queueItems[idx].updatedAt = Date()
-        persistQueueToDisk()
-    }
-
     private func markItemFailed(bundle: String, reason: String) {
         liveProgressByBundle.removeValue(forKey: bundle)
-        if let idx = queueItems.firstIndex(where: { $0.bundle == bundle }) {
-            queueItems[idx].status = .failed
-            queueItems[idx].failureReason = reason
-            queueItems[idx].updatedAt = Date()
-            persistQueueToDisk()
+        failedReasons[bundle] = reason
+        if !failedOrder.contains(bundle) {
+            failedOrder.append(bundle)
         }
         rebuildAppStates()
-    }
-
-    private func removeCachedPackages(for bundle: String) {
-        try? FileManager.default.removeItem(at: packageCacheDirectory(for: bundle))
-    }
-
-    private func removeEmptyCacheDirectoriesIfPossible() {
-        let fm = FileManager.default
-        if let partsContents = try? fm.contentsOfDirectory(atPath: resumePartsRootURL.path), partsContents.isEmpty {
-            try? fm.removeItem(at: resumePartsRootURL)
-        }
-        if let cacheContents = try? fm.contentsOfDirectory(atPath: packageCacheRootURL.path), cacheContents.isEmpty {
-            try? fm.removeItem(at: packageCacheRootURL)
-        }
     }
 
     private func recomputeAvailableApps() {
@@ -1249,111 +1010,31 @@ public final class PreloadInstallManager {
         )
     }
 
-    private func pruneAlreadyInstalledQueueItems() {
-        var changed = false
-        queueItems.removeAll { item in
-            guard let installed = installedVersions[item.bundle],
-                  let app = descriptor(for: item.bundle),
+    private func pruneAlreadyInstalledPendingItems() {
+        pendingBundles.removeAll { bundle in
+            guard let installed = installedVersions[bundle],
+                  let app = descriptor(for: bundle),
                   installed.versionCode >= app.versionCode
             else {
                 return false
             }
-            removeCachedPackages(for: item.bundle)
-            PreloadRangeFetcher.removeSidecars(forBundle: item.bundle, in: resumePartsRootURL)
-            changed = true
-            return true
-        }
-        if changed {
-            persistQueueToDisk()
+            return bundle != activeBundle
         }
     }
 
     private func rebuildAppStates() {
         var updated: [String: PreloadAppState] = [:]
-        updated.reserveCapacity(availableApps.count + queueItems.count)
+        updated.reserveCapacity(availableApps.count + pendingBundles.count + failedOrder.count)
         for app in availableApps {
             updated[app.bundle] = state(for: app.bundle)
         }
-        for item in queueItems where updated[item.bundle] == nil {
-            updated[item.bundle] = state(for: item.bundle)
+        for bundle in pendingBundles where updated[bundle] == nil {
+            updated[bundle] = state(for: bundle)
+        }
+        for bundle in failedOrder where updated[bundle] == nil {
+            updated[bundle] = state(for: bundle)
         }
         appStates = updated
-    }
-
-    private func loadQueueFromDisk() {
-        guard let data = try? Data(contentsOf: queueFileURL) else {
-            queueItems = []
-            return
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let doc = try? decoder.decode(PersistedQueueDocument.self, from: data),
-              doc.schemaVersion == 1
-        else {
-            queueItems = []
-            return
-        }
-
-        let fm = FileManager.default
-        var reconciled: [PersistedQueueItem] = []
-        var needsSave = false
-
-        for var item in doc.items {
-            guard PreloadCatalog.isValidIdentifier(item.bundle) else {
-                needsSave = true
-                continue
-            }
-            if let installed = installedVersions[item.bundle],
-               let app = descriptor(for: item.bundle),
-               installed.versionCode >= app.versionCode
-            {
-                removeCachedPackages(for: item.bundle)
-                needsSave = true
-                continue
-            }
-
-            if item.status == .waitingForOOBE {
-                item.status = .readyForBoot
-                needsSave = true
-            }
-
-            if item.status == .readyForBoot {
-                let cacheDir = packageCacheDirectory(for: item.bundle)
-                let allPresent: Bool
-                if let app = descriptor(for: item.bundle) {
-                    allPresent = app.files.keys.allSatisfy {
-                        fm.fileExists(atPath: cacheDir.appendingPathComponent($0).path)
-                    }
-                } else {
-                    allPresent = false
-                }
-                if !allPresent {
-                    item.status = .pendingDownload
-                    needsSave = true
-                }
-            }
-
-            reconciled.append(item)
-        }
-
-        queueItems = reconciled
-        if needsSave {
-            persistQueueToDisk()
-        }
-    }
-
-    private func persistQueueToDisk() {
-        do {
-            try FileManager.default.createDirectory(at: containerDirectory, withIntermediateDirectories: true)
-            let doc = PersistedQueueDocument(schemaVersion: 1, items: queueItems)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(doc)
-            try data.write(to: queueFileURL, options: .atomic)
-        } catch {
-            // Queue file persistence is retried on the next state transition.
-        }
     }
 
     private func loadInstalledCacheFromDisk() {

@@ -2,16 +2,12 @@ import MacmonyVMM
 import SwiftUI
 
 /// Crafted macOS App Store card for a single HarmonyOS catalog app with async online icon,
-/// uniform 2-row metadata (`v<version> · <size>` + contextual pills), and live action control.
+/// uniform 2-row metadata (`v<version> · <size>` + contextual pills), and online-only action control.
 struct AppStoreCardView: View {
     let app: PreloadAppDescriptor
     let store: MacmonyAppStore
     let showPlatformBadge: Bool
-    let isSelectedInInspector: Bool
-    let isBatchSelecting: Bool
-    let isBatchChecked: Bool
-    let onInspect: () -> Void
-    let onToggleBatchSelect: () -> Void
+    let onOpenDetail: () -> Void
     let onRequestUninstall: (PreloadAppDescriptor) -> Void
 
     @State private var isHovering = false
@@ -33,23 +29,20 @@ struct AppStoreCardView: View {
         AppCenterPresentation.displayName(for: app)
     }
 
-    private var isHighlighted: Bool {
-        isSelectedInInspector || (isBatchSelecting && isBatchChecked)
+    private var installUnavailableHelp: String? {
+        AppCenterPresentation.installUnavailableHelp(for: store.appCenterInstallUnavailableReason)
+    }
+
+    private var openUnavailableHelp: String? {
+        AppCenterPresentation.openUnavailableHelp(for: store.appCenterOpenUnavailableReason)
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
         HStack(alignment: .center, spacing: 11) {
-            Button(action: handleCardPrimaryTap) {
+            Button(action: onOpenDetail) {
                 HStack(alignment: .center, spacing: 11) {
-                    if isBatchSelecting {
-                        Image(systemName: isBatchChecked ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(isBatchChecked ? Color.accentColor : Color.secondary.opacity(0.65))
-                            .accessibilityHidden(true)
-                    }
-
                     AppCenterAppIconView(app: app, size: 44, store: store)
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -83,10 +76,8 @@ struct AppStoreCardView: View {
             }
             .buttonStyle(.plain)
 
-            if !isBatchSelecting {
-                trailingControl
-                    .fixedSize()
-            }
+            trailingControl
+                .fixedSize()
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
@@ -94,19 +85,15 @@ struct AppStoreCardView: View {
             shape
                 .fill(.regularMaterial)
                 .overlay {
-                    if isHighlighted {
-                        shape.fill(Color.accentColor.opacity(0.08))
-                    } else if isHovering {
+                    if isHovering {
                         shape.fill(Color.primary.opacity(0.03))
                     }
                 }
         }
         .overlay {
             shape.strokeBorder(
-                isHighlighted
-                    ? Color.accentColor.opacity(0.55)
-                    : Color.primary.opacity(isHovering ? 0.16 : 0.08),
-                lineWidth: isHighlighted ? 1.5 : 1
+                Color.primary.opacity(isHovering ? 0.16 : 0.08),
+                lineWidth: 1
             )
         }
         .onHover { hovering in
@@ -128,29 +115,25 @@ struct AppStoreCardView: View {
         } else {
             switch appState {
             case .notInstalled:
-                Button(
-                    store.isGuestDesktopReady
-                        ? L10n.tr("appCenter.action.get")
-                        : L10n.tr("appCenter.action.download")
-                ) {
+                Button(L10n.tr("appCenter.action.get")) {
                     store.installPreloadApp(app.bundle)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
-                .tint(store.isGuestDesktopReady ? .accentColor : nil)
-                .disabled(!store.profile.enableSideload)
+                .tint(store.canInstallAppCenterApps ? .accentColor : nil)
+                .disabled(!store.canInstallAppCenterApps)
+                .optionalHelp(installUnavailableHelp)
 
             case .updateAvailable:
                 Button(L10n.tr("appCenter.action.update")) {
                     store.installPreloadApp(app.bundle)
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
+                .appCenterProminentCapsule(enabled: store.canInstallAppCenterApps)
                 .controlSize(.small)
-                .disabled(!store.profile.enableSideload)
+                .optionalHelp(installUnavailableHelp)
 
-            case .pendingDownload:
+            case .queued:
                 Button(L10n.tr("appCenter.state.queued")) {
                     store.cancelPreloadApp(app.bundle)
                 }
@@ -159,7 +142,7 @@ struct AppStoreCardView: View {
                 .controlSize(.small)
                 .help(L10n.tr("appCenter.action.cancel"))
 
-            case .downloading(let progress):
+            case .downloading(let progress, _, _):
                 AppCenterCircularProgressStopButton(progress: progress) {
                     store.cancelPreloadApp(app.bundle)
                 }
@@ -174,30 +157,6 @@ struct AppStoreCardView: View {
                 }
                 .padding(.horizontal, 6)
 
-            case .readyForBoot:
-                Button(action: onInspect) {
-                    Text(L10n.tr("appCenter.state.cached"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.teal)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.teal.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(L10n.tr("appCenter.inspector.readyForBootNote"))
-
-            case .waitingForOOBE:
-                Button(action: onInspect) {
-                    Text(L10n.tr("appCenter.state.waitingForOOBE"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.15), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(L10n.tr("appCenter.inspector.waitingOOBENote"))
-
             case .installing:
                 HStack(spacing: 5) {
                     ProgressView()
@@ -209,19 +168,14 @@ struct AppStoreCardView: View {
                 .padding(.horizontal, 6)
 
             case .installed:
-                if store.canOpenInstalledApps {
-                    Button(L10n.tr("appCenter.action.open")) {
-                        store.openInstalledApp(app.bundle)
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                } else {
-                    Label(L10n.tr("appCenter.state.installed"), systemImage: "checkmark")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 6)
+                Button(L10n.tr("appCenter.action.open")) {
+                    store.openInstalledApp(app.bundle)
                 }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .disabled(!store.canOpenInstalledApps)
+                .optionalHelp(openUnavailableHelp)
 
             case .failed(let reason):
                 HStack(spacing: 5) {
@@ -245,8 +199,9 @@ struct AppStoreCardView: View {
                                     showingErrorPopover = false
                                     store.retryPreloadApp(app.bundle)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .appCenterProminentCapsule(enabled: store.canInstallAppCenterApps)
                                 .controlSize(.small)
+                                .optionalHelp(installUnavailableHelp)
                             }
                         }
                         .padding(14)
@@ -260,6 +215,8 @@ struct AppStoreCardView: View {
                     .buttonBorderShape(.capsule)
                     .controlSize(.small)
                     .tint(.red)
+                    .disabled(!store.canInstallAppCenterApps)
+                    .optionalHelp(installUnavailableHelp)
                 }
             }
         }
@@ -269,33 +226,28 @@ struct AppStoreCardView: View {
 
     @ViewBuilder
     private var cardContextMenu: some View {
-        Button(L10n.tr("appCenter.action.details"), systemImage: "info.circle", action: onInspect)
+        Button(L10n.tr("appCenter.action.details"), systemImage: "info.circle", action: onOpenDetail)
 
         Divider()
 
         switch appState {
         case .notInstalled:
-            Button(
-                store.isGuestDesktopReady
-                    ? L10n.tr("appCenter.action.get")
-                    : L10n.tr("appCenter.action.download"),
-                systemImage: "arrow.down.circle"
-            ) {
+            Button(L10n.tr("appCenter.action.get"), systemImage: "arrow.down.circle") {
                 store.installPreloadApp(app.bundle)
             }
-            .disabled(!store.profile.enableSideload)
+            .disabled(!store.canInstallAppCenterApps)
 
         case .updateAvailable:
             Button(L10n.tr("appCenter.action.update"), systemImage: "arrow.down.circle") {
                 store.installPreloadApp(app.bundle)
             }
-            .disabled(!store.profile.enableSideload)
+            .disabled(!store.canInstallAppCenterApps)
 
-            if store.canOpenInstalledApps {
-                Button(L10n.tr("appCenter.action.open"), systemImage: "arrow.up.forward.app") {
-                    store.openInstalledApp(app.bundle)
-                }
+            Button(L10n.tr("appCenter.action.open"), systemImage: "arrow.up.forward.app") {
+                store.openInstalledApp(app.bundle)
             }
+            .disabled(!store.canOpenInstalledApps)
+
             if store.canUninstallInstalledApps {
                 Divider()
                 Button(L10n.tr("appCenter.action.uninstall"), systemImage: "trash", role: .destructive) {
@@ -303,13 +255,8 @@ struct AppStoreCardView: View {
                 }
             }
 
-        case .pendingDownload, .downloading:
+        case .queued, .downloading:
             Button(L10n.tr("appCenter.action.cancel"), systemImage: "xmark.circle") {
-                store.cancelPreloadApp(app.bundle)
-            }
-
-        case .readyForBoot, .waitingForOOBE:
-            Button(L10n.tr("appCenter.action.remove"), systemImage: "trash", role: .destructive) {
                 store.cancelPreloadApp(app.bundle)
             }
 
@@ -317,16 +264,18 @@ struct AppStoreCardView: View {
             Button(L10n.tr("appCenter.action.retry"), systemImage: "arrow.clockwise") {
                 store.retryPreloadApp(app.bundle)
             }
+            .disabled(!store.canInstallAppCenterApps)
+
             Button(L10n.tr("appCenter.action.remove"), systemImage: "xmark.circle") {
                 store.cancelPreloadApp(app.bundle)
             }
 
         case .installed:
-            if store.canOpenInstalledApps {
-                Button(L10n.tr("appCenter.action.open"), systemImage: "arrow.up.forward.app") {
-                    store.openInstalledApp(app.bundle)
-                }
+            Button(L10n.tr("appCenter.action.open"), systemImage: "arrow.up.forward.app") {
+                store.openInstalledApp(app.bundle)
             }
+            .disabled(!store.canOpenInstalledApps)
+
             if store.canUninstallInstalledApps {
                 Divider()
                 Button(L10n.tr("appCenter.action.uninstall"), systemImage: "trash", role: .destructive) {
@@ -336,14 +285,6 @@ struct AppStoreCardView: View {
 
         case .verifying, .installing:
             EmptyView()
-        }
-    }
-
-    private func handleCardPrimaryTap() {
-        if isBatchSelecting {
-            onToggleBatchSelect()
-        } else {
-            onInspect()
         }
     }
 }

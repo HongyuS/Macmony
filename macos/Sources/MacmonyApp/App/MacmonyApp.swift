@@ -315,6 +315,12 @@ private struct VirtualMachineCommands: Commands {
             .keyboardShortcut("a", modifiers: [.command, .shift])
             .disabled(!store.profile.isReadyToBoot)
 
+            Button(L10n.tr("menu.vm.refreshAppCenter")) {
+                Task { await store.refreshAppCenter() }
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(store.isRefreshingAppCenter || !store.profile.isReadyToBoot)
+
             Button(L10n.tr("menu.vm.installApp")) {
                 store.chooseHAPPackageToSideload()
             }

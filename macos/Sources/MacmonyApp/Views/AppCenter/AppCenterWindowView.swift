@@ -2,19 +2,16 @@ import MacmonyVMM
 import SwiftUI
 
 /// Root standalone macOS 27 Liquid Glass App Center window hosting the floating source-list sidebar,
-/// unified toolbar + search, contextual guest-readiness banners, adaptive store views, trailing
-/// app inspector, whole-window drag-and-drop, and floating bottom queue bar.
+/// sidebar search, Mac App Store `NavigationStack` push-detail flow, contextual blocking banner,
+/// adaptive store views, and whole-window drag-and-drop.
 struct AppCenterWindowView: View {
     @Bindable var store: MacmonyAppStore
 
     @State private var selectedSection: AppCenterSection = .featured
+    @State private var navigationPath: [String] = []
     @State private var searchQuery: String = ""
     @State private var sortOrder: AppCenterSortOrder = .catalogOrder
-    @State private var inspectedBundleID: String?
-    @State private var showingInspector: Bool = false
     @State private var showingQueuePopover: Bool = false
-    @State private var isBatchSelecting: Bool = false
-    @State private var batchSelectedBundles: Set<String> = []
     @State private var isDropTargeted: Bool = false
     @State private var pendingUninstallApp: PreloadAppDescriptor?
 
@@ -39,20 +36,12 @@ struct AppCenterWindowView: View {
         return store.preloadManager.availableApps.filter { $0.matchesSearch(trimmedSearchQuery) }
     }
 
-    private var inspectedApp: PreloadAppDescriptor? {
-        guard let inspectedBundleID else { return nil }
-        return store.preloadManager.descriptor(for: inspectedBundleID)
-    }
-
     private var installedSidebarBadgeCount: Int {
         store.preloadManager.updateAvailableCount
     }
 
-    private var shouldShowFloatingQueueBar: Bool {
-        if selectedSection == .installed && !isSearching {
-            return false
-        }
-        return store.preloadManager.isWorking || !store.preloadManager.failedBundles.isEmpty
+    private var hasQueueActivity: Bool {
+        store.hasActivePreloadQueue
     }
 
     private var detailNavigationTitle: String {
@@ -93,45 +82,49 @@ struct AppCenterWindowView: View {
                 installedBadgeCount: installedSidebarBadgeCount
             )
         } detail: {
-            detailContent
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if shouldShowFloatingQueueBar {
-                        GlassEffectContainer {
-                            AppCenterFloatingQueueBar(
+            NavigationStack(path: $navigationPath) {
+                detailContent
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .navigationTitle(detailNavigationTitle)
+                    .toolbar {
+                        appCenterBrowseToolbar
+                    }
+                    .navigationDestination(for: String.self) { bundleID in
+                        if let app = store.preloadManager.descriptor(for: bundleID) {
+                            AppCenterDetailPageView(
+                                app: app,
                                 store: store,
-                                onShowQueue: {
-                                    searchQuery = ""
-                                    selectedSection = .installed
-                                }
+                                onRequestUninstall: { pendingUninstallApp = $0 }
+                            )
+                        } else {
+                            ContentUnavailableView(
+                                L10n.tr("appCenter.catalog.empty"),
+                                systemImage: "app.dashed"
                             )
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 14)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                }
-                .animation(.easeInOut(duration: 0.2), value: shouldShowFloatingQueueBar)
-                .inspector(isPresented: $showingInspector) {
-                    if let app = inspectedApp {
-                        AppDetailInspectorView(
-                            app: app,
-                            store: store,
-                            onClose: { showingInspector = false },
-                            onRequestUninstall: { pendingUninstallApp = $0 }
-                        )
-                        .inspectorColumnWidth(min: 260, ideal: 300, max: 330)
+            }
+            .background {
+                if !navigationPath.isEmpty {
+                    Button(action: navigateBack) {
+                        EmptyView()
                     }
+                    .keyboardShortcut("[", modifiers: [.command])
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
+            }
         }
-        .navigationTitle(detailNavigationTitle)
         .searchable(
             text: $searchQuery,
-            placement: .toolbar,
+            placement: .sidebar,
             prompt: L10n.tr("appCenter.search.prompt")
         )
-        .toolbar {
-            appCenterToolbar
+        .onSubmit(of: .search) {
+            if !navigationPath.isEmpty {
+                navigationPath.removeAll()
+            }
         }
         .overlay {
             if isDropTargeted {
@@ -149,22 +142,16 @@ struct AppCenterWindowView: View {
         .onAppear {
             store.handleAppCenterWindowAppeared()
         }
-        .onChange(of: selectedSection) { _, newSection in
-            batchSelectedBundles.removeAll()
-            if newSection == .featured || newSection == .installed {
-                isBatchSelecting = false
+        .onChange(of: selectedSection) { _, _ in
+            navigationPath.removeAll()
+            if !searchQuery.isEmpty {
+                searchQuery = ""
             }
         }
-        .onChange(of: showingInspector) { _, isShown in
-            if !isShown {
-                inspectedBundleID = nil
+        .onChange(of: searchQuery) { _, _ in
+            if !navigationPath.isEmpty {
+                navigationPath.removeAll()
             }
-        }
-        .onChange(of: store.preloadManager.isWorking) { _, _ in
-            store.refreshCachedPreloadBytes()
-        }
-        .onChange(of: store.preloadManager.queuedBundles.count) { _, _ in
-            store.refreshCachedPreloadBytes()
         }
         .confirmationDialog(
             pendingUninstallApp.map {
@@ -216,10 +203,7 @@ struct AppCenterWindowView: View {
                         isSearchResults: true,
                         store: store,
                         sortOrder: $sortOrder,
-                        isBatchSelecting: $isBatchSelecting,
-                        batchSelectedBundles: $batchSelectedBundles,
-                        inspectedBundleID: inspectedBundleID,
-                        onInspect: inspectApp,
+                        onOpenDetail: openAppDetail,
                         onRequestUninstall: { pendingUninstallApp = $0 }
                     )
                 } else {
@@ -227,8 +211,7 @@ struct AppCenterWindowView: View {
                     case .featured:
                         AppCenterFeaturedView(
                             store: store,
-                            inspectedBundleID: inspectedBundleID,
-                            onInspect: inspectApp,
+                            onOpenDetail: openAppDetail,
                             onSelectSection: { selectedSection = $0 },
                             onRequestUninstall: { pendingUninstallApp = $0 }
                         )
@@ -240,10 +223,7 @@ struct AppCenterWindowView: View {
                             isSearchResults: false,
                             store: store,
                             sortOrder: $sortOrder,
-                            isBatchSelecting: $isBatchSelecting,
-                            batchSelectedBundles: $batchSelectedBundles,
-                            inspectedBundleID: inspectedBundleID,
-                            onInspect: inspectApp,
+                            onOpenDetail: openAppDetail,
                             onRequestUninstall: { pendingUninstallApp = $0 }
                         )
 
@@ -254,18 +234,14 @@ struct AppCenterWindowView: View {
                             isSearchResults: false,
                             store: store,
                             sortOrder: $sortOrder,
-                            isBatchSelecting: $isBatchSelecting,
-                            batchSelectedBundles: $batchSelectedBundles,
-                            inspectedBundleID: inspectedBundleID,
-                            onInspect: inspectApp,
+                            onOpenDetail: openAppDetail,
                             onRequestUninstall: { pendingUninstallApp = $0 }
                         )
 
                     case .installed:
                         AppCenterInstalledView(
                             store: store,
-                            inspectedBundleID: inspectedBundleID,
-                            onInspect: inspectApp,
+                            onOpenDetail: openAppDetail,
                             onRequestUninstall: { pendingUninstallApp = $0 }
                         )
                     }
@@ -277,57 +253,42 @@ struct AppCenterWindowView: View {
         }
     }
 
-    // MARK: - Unified macOS 27 Toolbar
+    // MARK: - Minimal Mac App Store Browse Toolbar
 
     @ToolbarContentBuilder
-    private var appCenterToolbar: some ToolbarContent {
+    private var appCenterBrowseToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            AppCenterQueueToolbarButton(
-                store: store,
-                isPresented: $showingQueuePopover,
-                onInspect: inspectApp
-            )
-
-            Button {
-                Task { await store.refreshAppCenter() }
-            } label: {
-                Label(L10n.tr("appCenter.toolbar.refresh"), systemImage: "arrow.clockwise")
+            if hasQueueActivity {
+                AppCenterQueueToolbarButton(
+                    store: store,
+                    isPresented: $showingQueuePopover,
+                    onOpenDetail: openAppDetail
+                )
             }
-            .help(L10n.tr("appCenter.toolbar.refresh.help"))
-            .disabled(store.isRefreshingAppCenter)
-        }
-
-        ToolbarSpacer(.fixed, placement: .primaryAction)
-
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                store.chooseHAPPackageToSideload()
-            } label: {
-                Label(L10n.tr("appCenter.toolbar.installLocal"), systemImage: "shippingbox")
-            }
-            .help(L10n.tr("appCenter.toolbar.installLocal.help"))
-            .disabled(!store.canInstallLocalPackagesNow)
 
             Menu {
+                Button {
+                    store.chooseHAPPackageToSideload()
+                } label: {
+                    Label(L10n.tr("appCenter.menu.installLocal"), systemImage: "shippingbox")
+                }
+                .disabled(!store.canInstallLocalPackagesNow)
+
+                if hasQueueActivity {
+                    Button {
+                        searchQuery = ""
+                        selectedSection = .installed
+                    } label: {
+                        Label(L10n.tr("appCenter.menu.showQueue"), systemImage: "arrow.down.circle")
+                    }
+                }
+
+                Divider()
+
                 Button {
                     store.chooseLocalPreloadArchive()
                 } label: {
                     Label(L10n.tr("appCenter.menu.importPreloadZip"), systemImage: "doc.zipper")
-                }
-
-                if store.cachedPreloadBytes > 0 {
-                    Divider()
-                    Button(role: .destructive) {
-                        store.clearCachedPreloadDownloads()
-                    } label: {
-                        Label(
-                            L10n.fmt(
-                                "appCenter.menu.clearCacheWithSize",
-                                OOBEFormatters.byteCount(store.cachedPreloadBytes)
-                            ),
-                            systemImage: "trash"
-                        )
-                    }
                 }
 
                 Divider()
@@ -344,8 +305,16 @@ struct AppCenterWindowView: View {
         }
     }
 
-    private func inspectApp(_ app: PreloadAppDescriptor) {
-        inspectedBundleID = app.bundle
-        showingInspector = true
+    private func openAppDetail(_ app: PreloadAppDescriptor) {
+        if navigationPath.last == app.bundle {
+            return
+        }
+        navigationPath.append(app.bundle)
+    }
+
+    private func navigateBack() {
+        if !navigationPath.isEmpty {
+            navigationPath.removeLast()
+        }
     }
 }

@@ -1528,11 +1528,22 @@ struct RangeFetcherTests {
 
 // MARK: - Suite 3: PreloadInstallManager Tests
 
-@Suite("PreloadInstallManager Queue, OOBE Gating & Wire Integration Tests")
+@Suite("PreloadInstallManager Online-Only Pipeline & Wire Integration Tests")
 struct InstallManagerTests {
     private final class StubExtractor: PreloadPackageExtracting, @unchecked Sendable {
+        struct RecordedCall: Sendable {
+            let bundle: String
+            let destinationDirectory: URL
+            let localPackageURL: URL?
+            let resumeDirectory: URL?
+            let keepResumeSidecarsOnInterruption: Bool
+        }
+
         private let lock = NSLock()
         private var extractCounts: [String: Int] = [:]
+        private var recordedCalls: [RecordedCall] = []
+        private var activeCount: Int = 0
+        private var peakConcurrentCount: Int = 0
         private let handler: @Sendable (PreloadAppDescriptor, URL) throws -> [URL]
 
         init(handler: @escaping @Sendable (PreloadAppDescriptor, URL) throws -> [URL]) {
@@ -1540,8 +1551,15 @@ struct InstallManagerTests {
         }
 
         func count(for bundle: String) -> Int {
-            lock.lock(); defer { lock.unlock() }
-            return extractCounts[bundle] ?? 0
+            lock.withLock { extractCounts[bundle] ?? 0 }
+        }
+
+        func calls() -> [RecordedCall] {
+            lock.withLock { recordedCalls }
+        }
+
+        func maxConcurrency() -> Int {
+            lock.withLock { peakConcurrentCount }
         }
 
         func extract(
@@ -1554,6 +1572,20 @@ struct InstallManagerTests {
         ) async throws -> [URL] {
             lock.withLock {
                 extractCounts[app.bundle, default: 0] += 1
+                recordedCalls.append(
+                    RecordedCall(
+                        bundle: app.bundle,
+                        destinationDirectory: destinationDirectory,
+                        localPackageURL: localPackageURL,
+                        resumeDirectory: resumeDirectory,
+                        keepResumeSidecarsOnInterruption: keepResumeSidecarsOnInterruption
+                    )
+                )
+                activeCount += 1
+                peakConcurrentCount = max(peakConcurrentCount, activeCount)
+            }
+            defer {
+                lock.withLock { activeCount -= 1 }
             }
 
             onProgress?(PreloadFetchProgress(phase: .downloading, bytesCompleted: app.loadBytes / 2, totalBytes: app.loadBytes))
@@ -1568,6 +1600,10 @@ struct InstallManagerTests {
         private var installed: [String: PreloadInstalledRecord] = [:]
         private var installHandler: @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult
         private var recordedInstalls: [(bundle: String, files: [String], timeout: TimeInterval)] = []
+        private var pingCounter: Int = 0
+        private var versionsCounter: Int = 0
+        private var activeInstalls: Int = 0
+        private var peakConcurrentInstalls: Int = 0
 
         init(
             status: PreloadGuestStatus,
@@ -1591,15 +1627,33 @@ struct InstallManagerTests {
             lock.withLock { recordedInstalls }
         }
 
+        func pingCount() -> Int {
+            lock.withLock { pingCounter }
+        }
+
+        func versionsCount() -> Int {
+            lock.withLock { versionsCounter }
+        }
+
+        func maxInstallConcurrency() -> Int {
+            lock.withLock { peakConcurrentInstalls }
+        }
+
         func ping(timeoutSeconds: TimeInterval) async throws -> PreloadGuestStatus {
-            lock.withLock { status }
+            lock.withLock {
+                pingCounter += 1
+                return status
+            }
         }
 
         func listInstalledVersions(
             bundles: [String],
             timeoutSeconds: TimeInterval
         ) async throws -> [String: PreloadInstalledRecord] {
-            lock.withLock { installed.filter { bundles.contains($0.key) } }
+            lock.withLock {
+                versionsCounter += 1
+                return installed.filter { bundles.contains($0.key) }
+            }
         }
 
         func installPackages(
@@ -1610,7 +1664,12 @@ struct InstallManagerTests {
         ) async throws -> SideloadInstallResult {
             let handler: @Sendable (String, [URL], TimeInterval) throws -> SideloadInstallResult = lock.withLock {
                 recordedInstalls.append((bundle: bundleName, files: urls.map(\.lastPathComponent), timeout: timeoutSeconds))
+                activeInstalls += 1
+                peakConcurrentInstalls = max(peakConcurrentInstalls, activeInstalls)
                 return installHandler
+            }
+            defer {
+                lock.withLock { activeInstalls -= 1 }
             }
 
             let res = try handler(bundleName, urls, timeoutSeconds)
@@ -1655,61 +1714,87 @@ struct InstallManagerTests {
     }
 
     @MainActor
-    @Test("VM-stopped enqueue downloads to readyForBoot cache and persists cleanly across manager reload")
-    func persistsQueueAndCachesPackagesWhileVMStopped() async throws {
+    @Test("Hard online gate refuses enqueue when detached, booting, BMS not ready, or in HarmonyOS OOBE")
+    func refusesEnqueueWhenNotDesktopReady() async throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-stopped-\(UUID().uuidString)", isDirectory: true)
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-gate-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
         let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
         defer { try? fm.removeItem(at: root) }
 
         let hapA = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.alpha")
         let hapB = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.beta")
-        let payloads = ["com.test.alpha": hapA, "com.test.beta": hapB]
         let doc = try makeSyntheticCatalog(bundles: [
             ("com.test.alpha", "Alpha", "1.0.0", 100, hapA),
             ("com.test.beta", "Beta", "1.0.0", 100, hapB),
         ])
 
-        let extractor = StubExtractor { app, dst in
-            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
-            let fileURL = dst.appendingPathComponent("entry.hap")
-            try payloads[app.bundle]!.write(to: fileURL)
-            return [fileURL]
+        let extractor = StubExtractor { _, dst in
+            Issue.record("Extractor must never be invoked while desktop is not ready")
+            return [dst.appendingPathComponent("entry.hap")]
+        }
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: false, bmsReady: false, apiVersion: 26, oobeCompleted: false)
+        ) { bundle, _, _ in
+            Issue.record("Driver install must never be invoked while desktop is not ready")
+            return SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
         }
 
-        let manager1 = try PreloadInstallManager(
+        let manager = try PreloadInstallManager(
             containerDirectory: containerDir,
             sideloadDirectory: sideloadDir,
             catalogDocument: doc,
             extractor: extractor,
-            readinessPollIntervalSeconds: 0.02
+            readinessPollIntervalSeconds: 0.05
         )
-        manager1.enqueue(bundles: ["com.test.alpha", "com.test.beta"])
-        await manager1.waitUntilIdle()
+        defer { manager.detachSession() }
 
-        #expect(manager1.state(for: "com.test.alpha") == .readyForBoot)
-        #expect(manager1.state(for: "com.test.beta") == .readyForBoot)
-        #expect(manager1.readyForBootCount == 2)
-        #expect(fm.fileExists(atPath: manager1.queueFileURL.path))
-        #expect(fm.fileExists(atPath: manager1.packageCacheDirectory(for: "com.test.alpha").appendingPathComponent("entry.hap").path))
+        // 1. Detached (VM stopped)
+        #expect(manager.isDesktopReady == false)
+        manager.enqueue(bundles: ["com.test.alpha", "com.test.beta"])
+        await manager.waitUntilIdle()
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(manager.state(for: "com.test.alpha") == .notInstalled)
+        #expect(manager.state(for: "com.test.beta") == .notInstalled)
+        #expect(extractor.calls().isEmpty)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
 
-        // Reload a fresh manager from the same containerDir & sideloadDir: both items stay readyForBoot!
-        let manager2 = try PreloadInstallManager(
-            containerDirectory: containerDir,
-            sideloadDirectory: sideloadDir,
-            catalogDocument: doc,
-            extractor: extractor,
-            readinessPollIntervalSeconds: 0.02
-        )
-        #expect(manager2.state(for: "com.test.alpha") == .readyForBoot)
-        #expect(manager2.state(for: "com.test.beta") == .readyForBoot)
-        #expect(manager2.queuedBundles == ["com.test.alpha", "com.test.beta"])
+        // 2. Attached while booting
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+        #expect(manager.isVMConnected == true)
+        #expect(manager.isDesktopReady == false)
+        manager.enqueue(bundle: "com.test.alpha")
+        await manager.waitUntilIdle()
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(extractor.calls().isEmpty)
+
+        // 3. Booted, BMS not yet ready
+        driver.setStatus(PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: false, apiVersion: 26, oobeCompleted: true))
+        _ = await manager.pollGuestStatusNow()
+        #expect(manager.isDesktopReady == false)
+        manager.enqueue(bundle: "com.test.alpha")
+        await manager.waitUntilIdle()
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(extractor.calls().isEmpty)
+
+        // 4. Booted + BMS ready, but still inside HarmonyOS OOBE
+        driver.setStatus(PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: false))
+        _ = await manager.pollGuestStatusNow()
+        #expect(manager.isWaitingForGuestOOBE == true)
+        #expect(manager.isDesktopReady == false)
+        manager.enqueue(bundles: ["com.test.alpha", "com.test.beta"])
+        await manager.waitUntilIdle()
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(manager.state(for: "com.test.alpha") == .notInstalled)
+        #expect(extractor.calls().isEmpty)
+        #expect(driver.installs().isEmpty)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
     }
 
     @MainActor
-    @Test("Pre-OOBE gating holds verified downloads in waitingForOOBE and auto-installs once oobeCompleted becomes true")
-    func waitingForOOBEGatingTransitionsToAutoInstallAndCleansCache() async throws {
+    @Test("Lightweight ping watcher detects OOBE-to-desktop transition, stops polling, and unlocks online installs")
+    func oobeToDesktopWatcherUnlocksInstallsAndStopsPolling() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-oobe-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
@@ -1741,46 +1826,137 @@ struct InstallManagerTests {
             extractor: extractor,
             readinessPollIntervalSeconds: 0.02
         )
+        defer { manager.detachSession() }
 
         manager.attachDriver(driver)
-        _ = await manager.pollGuestStatusNow()
+        for _ in 0..<50 {
+            if manager.isWaitingForGuestOOBE { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(manager.isWaitingForGuestOOBE == true)
-        #expect(manager.canInstallNow == false)
+        #expect(manager.isDesktopReady == false)
         #expect(manager.guestAPIVersion == 26)
 
-        // Enqueue during OOBE: downloads & verifies into cache, holds in waitingForOOBE, never runs bm install!
+        // Enqueue while in OOBE is ignored (no offline/pre-download staging).
         manager.enqueue(bundle: "com.test.oobe")
         await manager.waitUntilIdle()
+        #expect(manager.state(for: "com.test.oobe") == .notInstalled)
+        #expect(extractor.count(for: "com.test.oobe") == 0)
 
-        #expect(manager.state(for: "com.test.oobe") == .waitingForOOBE)
-        #expect(manager.waitingForOOBECount == 1)
-        #expect(driver.installs().isEmpty)
-        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.oobe").appendingPathComponent("entry.hap").path))
-
-        // User completes HarmonyOS OOBE -> readiness poller detects oobeCompleted=true and auto-installs!
+        // User completes HarmonyOS OOBE -> readiness watcher flips isDesktopReady automatically.
         driver.setStatus(PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true))
-
-        // Wait deterministically for poller + worker to complete installation (up to 2s).
         for _ in 0..<100 {
-            if case .installed = manager.state(for: "com.test.oobe") { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            if manager.isDesktopReady { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
         }
+        #expect(manager.isDesktopReady == true)
+        #expect(manager.isWaitingForGuestOOBE == false)
+
+        // Verify background ping polling stops once desktop is ready.
+        let pingsAfterReady = driver.pingCount()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(driver.pingCount() == pingsAfterReady)
+
+        // Verify local zip archive forwarding + crash-leftover preload-tmp cleanup on init + zero persisted queue across reload.
+        let localZipURL = root.appendingPathComponent("update_full_preload_local.zip")
+        try Data(repeating: 0x00, count: 100_000).write(to: localZipURL)
+        let matched = manager.setLocalPackageURLs([localZipURL])
+        #expect(matched[0] == localZipURL)
+
+        // Online install now runs as one continuous download -> verify -> install -> versions -> cleanup pipeline.
+        let versionsBefore = driver.versionsCount()
+        manager.enqueue(bundle: "com.test.oobe")
         await manager.waitUntilIdle()
 
         #expect(manager.state(for: "com.test.oobe") == .installed(versionName: "2.0.0", versionCode: 2_000_000))
         #expect(driver.installs().count == 1)
         #expect(driver.installs()[0].timeout == 300.0)
-        #expect(extractor.count(for: "com.test.oobe") == 1) // reused verified cache without re-downloading!
-
-        // Confirmed install must clean up `<sideloadDir>/preload-cache/<bundle>/` and persist installed cache!
-        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.oobe").path))
+        #expect(driver.versionsCount() > versionsBefore)
+        #expect(extractor.calls().count == 1)
+        #expect(extractor.calls()[0].localPackageURL == localZipURL)
+        #expect(extractor.calls()[0].resumeDirectory == nil)
+        #expect(extractor.calls()[0].keepResumeSidecarsOnInterruption == false)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
         #expect(fm.fileExists(atPath: manager.installedCacheFileURL.path))
         #expect(manager.queuedBundles.isEmpty)
+
+        // Only installed-version snapshot lives in containerDirectory (zero persisted queue files).
+        let containerFiles = try fm.contentsOfDirectory(atPath: containerDir.path)
+        #expect(containerFiles == [PreloadInstallManager.installedCacheFilename])
+
+        // Reinitializing cleans up any orphaned crash-leftover staging dir and restores installed snapshot only.
+        let orphanDir = sideloadDir.appendingPathComponent(PreloadInstallManager.stagingDirectoryName, isDirectory: true)
+        try fm.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        try Data("orphan".utf8).write(to: orphanDir.appendingPathComponent("stale.hap"))
+
+        let reloaded = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        #expect(!fm.fileExists(atPath: reloaded.stagingRootURL.path))
+        #expect(reloaded.queuedBundles.isEmpty)
+        #expect(reloaded.failedBundles.isEmpty)
+        #expect(reloaded.state(for: "com.test.oobe") == .installed(versionName: "2.0.0", versionCode: 2_000_000))
     }
 
     @MainActor
-    @Test("Single-app failures and signatureConflict never stall remaining queued apps, and retry reuses cache")
-    func singleAppFailureIsolationAndSignatureConflict() async throws {
+    @Test("SHA-256 verification failure blocks guest install and immediately deletes temporary staging directory")
+    func sha256VerificationFailureBlocksInstallAndCleansTempDir() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-sha-\(UUID().uuidString)", isDirectory: true)
+        let containerDir = root.appendingPathComponent("container", isDirectory: true)
+        let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let expectedHap = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.corrupt")
+        let corruptedHap = Data("corrupted-bytes-mismatch".utf8)
+        let doc = try makeSyntheticCatalog(bundles: [
+            ("com.test.corrupt", "Corrupt", "1.0.0", 100, expectedHap),
+        ])
+
+        let extractor = StubExtractor { _, dst in
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            let fileURL = dst.appendingPathComponent("entry.hap")
+            try corruptedHap.write(to: fileURL)
+            return [fileURL]
+        }
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true)
+        ) { bundle, _, _ in
+            Issue.record("Corrupted package must never reach driver.installPackages")
+            return SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+
+        let manager = try PreloadInstallManager(
+            containerDirectory: containerDir,
+            sideloadDirectory: sideloadDir,
+            catalogDocument: doc,
+            extractor: extractor,
+            readinessPollIntervalSeconds: 0.02
+        )
+        defer { manager.detachSession() }
+
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
+
+        manager.enqueue(bundle: "com.test.corrupt")
+        await manager.waitUntilIdle()
+
+        if case .failed(let reason) = manager.state(for: "com.test.corrupt") {
+            #expect(reason.localizedCaseInsensitiveContains("SHA-256"))
+        } else {
+            Issue.record("Expected .failed on SHA-256 mismatch, got \(manager.state(for: "com.test.corrupt"))")
+        }
+        #expect(driver.installs().isEmpty)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
+    }
+
+    @MainActor
+    @Test("Sequential one-by-one execution isolates single-app failures, cleans temp dirs, and supports retry/clearFailed")
+    func sequentialExecutionFailureIsolationAndRetry() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-iso-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
@@ -1798,7 +1974,7 @@ struct InstallManagerTests {
         let doc = try makeSyntheticCatalog(bundles: [
             ("com.test.conflict", "Conflict", "1.0.0", 100, hapConflict),
             ("com.test.netfail", "NetFail", "1.0.0", 100, hapNetFail),
-            ("com.test.good", "Good", "1.0.0", 2_000_000, hapGood),
+            ("com.test.good", "Good", "2.0.0", 2_000_000, hapGood),
         ])
 
         let extractor = StubExtractor { app, dst in
@@ -1833,11 +2009,18 @@ struct InstallManagerTests {
             extractor: extractor,
             readinessPollIntervalSeconds: 0.02
         )
+        defer { manager.detachSession() }
         manager.attachDriver(driver)
         _ = await manager.pollGuestStatusNow()
 
         manager.enqueue(bundles: ["com.test.conflict", "com.test.netfail", "com.test.good"])
         await manager.waitUntilIdle()
+
+        // Strictly one app at a time.
+        #expect(extractor.maxConcurrency() == 1)
+        #expect(driver.maxInstallConcurrency() == 1)
+        #expect(extractor.calls().map(\.bundle) == ["com.test.conflict", "com.test.netfail", "com.test.good"])
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
 
         // App 1 failed with signatureConflict error message
         if case .failed(let reason) = manager.state(for: "com.test.conflict") {
@@ -1855,31 +2038,36 @@ struct InstallManagerTests {
         }
 
         // App 3 still installed cleanly despite prior two failures!
-        if case .installed(_, let code) = manager.state(for: "com.test.good") {
-            #expect(code == 2_000_000)
-        } else {
-            Issue.record("Expected com.test.good to be .installed, got \(manager.state(for: "com.test.good"))")
-        }
-        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.good").path))
+        #expect(manager.state(for: "com.test.good") == .installed(versionName: "2.0.0", versionCode: 2_000_000))
+        #expect(manager.failedBundles == ["com.test.conflict", "com.test.netfail"])
 
-        // Retry conflict app after user uninstalls conflicting copy -> installs from existing cache without re-download!
+        // Retry conflict app -> runs fresh download->verify->install pipeline (no persistent cache) and cleans temp dir!
         driver.setInstallHandler { bundle, _, _ in
             SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
         }
         manager.retry(bundle: "com.test.conflict")
         await manager.waitUntilIdle()
 
-        if case .installed = manager.state(for: "com.test.conflict") {
-            // expected
-        } else {
-            Issue.record("Expected retried app to be .installed, got \(manager.state(for: "com.test.conflict"))")
-        }
-        #expect(extractor.count(for: "com.test.conflict") == 1)
+        #expect(manager.state(for: "com.test.conflict") == .installed(versionName: "1.0.0", versionCode: 100))
+        #expect(extractor.count(for: "com.test.conflict") == 2)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
+
+        // clearFailed() clears remaining failed items cleanly; retryAllFailed() retries all failed bundles.
+        #expect(manager.failedBundles == ["com.test.netfail"])
+        manager.retryAllFailed()
+        await manager.waitUntilIdle()
+        // Still fails due to simulated timeout, proving retryAllFailed re-invoked the extractor.
+        #expect(extractor.count(for: "com.test.netfail") == 2)
+        #expect(manager.failedBundles == ["com.test.netfail"])
+
+        manager.clearFailed()
+        #expect(manager.failedBundles.isEmpty)
+        #expect(manager.state(for: "com.test.netfail") == .notInstalled)
     }
 
     @MainActor
-    @Test("VM disconnect mid-install preserves readyForBoot cache and clearForFactoryReset wipes all state and files")
-    func vmDisconnectRecoveryAndFactoryResetCleanup() async throws {
+    @Test("Mid-install disconnect aborts cleanly and clearForFactoryReset wipes installed snapshot and temp files")
+    func midInstallDisconnectAndFactoryResetCleanup() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-reset-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
@@ -1921,27 +2109,27 @@ struct InstallManagerTests {
         manager.enqueue(bundle: "com.test.recover")
         await manager.waitUntilIdle()
 
-        // Mid-install disconnect preserves verified cache and returns item to readyForBoot.
+        // Mid-install disconnect aborts cleanly: detached, queue empty, temp staging deleted.
         #expect(manager.isVMConnected == false)
-        #expect(manager.state(for: "com.test.recover") == .readyForBoot)
-        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.recover").appendingPathComponent("entry.hap").path))
-        #expect(fm.fileExists(atPath: manager.queueFileURL.path))
+        #expect(manager.isDesktopReady == false)
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(manager.failedBundles.isEmpty)
+        #expect(manager.state(for: "com.test.recover") == .notInstalled)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
         #expect(fm.fileExists(atPath: manager.installedCacheFileURL.path))
 
-        // Add a stray `.z.part` sidecar to ensure clearForFactoryReset wipes it too.
-        try fm.createDirectory(at: manager.resumePartsRootURL, withIntermediateDirectories: true)
-        try Data("partial".utf8).write(to: manager.resumePartsRootURL.appendingPathComponent("com.test.recover.part0.z.part"))
-
-        // Factory reset must wipe queue, installed cache, cached packages, and sidecars.
+        // Factory reset must wipe installed snapshot and any staging directory.
+        try fm.createDirectory(at: manager.stagingRootURL, withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: manager.stagingRootURL.appendingPathComponent("leftover.tmp"))
         manager.clearForFactoryReset()
 
         #expect(manager.queuedBundles.isEmpty)
         #expect(manager.installedVersions.isEmpty)
+        #expect(manager.installedCacheObservedAt == nil)
         #expect(manager.state(for: "com.test.recover") == .notInstalled)
         #expect(manager.state(for: "com.test.installed") == .notInstalled)
-        #expect(!fm.fileExists(atPath: manager.queueFileURL.path))
         #expect(!fm.fileExists(atPath: manager.installedCacheFileURL.path))
-        #expect(!fm.fileExists(atPath: manager.packageCacheRootURL.path))
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
     }
 
     @MainActor
@@ -2101,30 +2289,27 @@ struct InstallManagerTests {
         // Because allowLocalResign == false, original validated filename (`entry.hap`, no `0-` prefix) is preserved!
         #expect(audit.receivedPaths.count == 1)
         #expect(audit.receivedPaths[0].hasSuffix("/entry.hap"))
-        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.wire").path))
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
     }
 
     @MainActor
-    @Test("Supports updateAvailable detection, pause/resume, and cancel cache cleanup")
-    func updateAvailablePauseResumeAndCancelCleanup() async throws {
+    @Test("Detects updateAvailable and upgrades installed app cleanly with immediate temp cleanup")
+    func updateAvailableDetectionAndUpgradePipeline() async throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-ctrl-\(UUID().uuidString)", isDirectory: true)
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-upd-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
         let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
         defer { try? fm.removeItem(at: root) }
 
         let hapUpd = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.upd", versionName: "2.0.0", versionCode: 200)
-        let hapCancel = PreloadTestFixtures.makeMinimalHAPZip(bundleName: "com.test.cancel", versionName: "1.0.0", versionCode: 100)
-        let payloads = ["com.test.upd": hapUpd, "com.test.cancel": hapCancel]
         let doc = try makeSyntheticCatalog(bundles: [
             ("com.test.upd", "Updater", "2.0.0", 200, hapUpd),
-            ("com.test.cancel", "Cancelable", "1.0.0", 100, hapCancel),
         ])
 
-        let extractor = StubExtractor { app, dst in
+        let extractor = StubExtractor { _, dst in
             try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
             let fileURL = dst.appendingPathComponent("entry.hap")
-            try payloads[app.bundle]!.write(to: fileURL)
+            try hapUpd.write(to: fileURL)
             return [fileURL]
         }
 
@@ -2142,28 +2327,8 @@ struct InstallManagerTests {
             extractor: extractor,
             readinessPollIntervalSeconds: 0.02
         )
+        defer { manager.detachSession() }
 
-        // 1. Pause prevents immediate download on enqueue; resume triggers download into readyForBoot.
-        manager.pause()
-        #expect(manager.isPaused == true)
-        manager.enqueue(bundle: "com.test.cancel")
-        await manager.waitUntilIdle()
-        #expect(manager.state(for: "com.test.cancel") == .pendingDownload)
-        #expect(extractor.count(for: "com.test.cancel") == 0)
-
-        manager.resume()
-        #expect(manager.isPaused == false)
-        await manager.waitUntilIdle()
-        #expect(manager.state(for: "com.test.cancel") == .readyForBoot)
-        #expect(fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.cancel").path))
-
-        // 2. Cancel removes bundle from queue and cleans up cached package directory.
-        manager.cancel(bundle: "com.test.cancel")
-        #expect(manager.state(for: "com.test.cancel") == .notInstalled)
-        #expect(manager.queuedBundles.isEmpty)
-        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: "com.test.cancel").path))
-
-        // 3. Installed older version reports `.updateAvailable`, and enqueuing updates cleanly.
         manager.attachDriver(driver)
         _ = await manager.pollGuestStatusNow()
         await manager.refreshInstalledVersions()
@@ -2178,40 +2343,50 @@ struct InstallManagerTests {
 
         manager.enqueue(bundle: "com.test.upd")
         await manager.waitUntilIdle()
-        if case .installed(_, let code) = manager.state(for: "com.test.upd") {
-            #expect(code >= 200)
-        } else {
-            Issue.record("Expected updated app to be .installed, got \(manager.state(for: "com.test.upd"))")
-        }
+
+        #expect(manager.state(for: "com.test.upd") == .installed(versionName: "2.0.0", versionCode: 200))
         #expect(manager.updateAvailableCount == 0)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
     }
 
     @MainActor
-    @Test("In-flight download cancel and factory reset clean up .z.part/.z.meta sidecars on unwind while pause preserves them")
-    func inFlightCancelAndResetCleanSidecarsWhilePausePreservesThem() async throws {
+    @Test("Mid-download cancel cleans temp dir and continues next queued app; detachSession aborts and cleans everything")
+    func midDownloadCancelAndDetachAbortCleanTempDirectories() async throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-sidecar-\(UUID().uuidString)", isDirectory: true)
+        let root = fm.temporaryDirectory.appendingPathComponent("macmony-mgr-abort-\(UUID().uuidString)", isDirectory: true)
         let containerDir = root.appendingPathComponent("container", isDirectory: true)
         let sideloadDir = root.appendingPathComponent("sideload", isDirectory: true)
         defer { try? fm.removeItem(at: root) }
 
-        let bundle = "com.test.inflight"
-        let hapData = PreloadTestFixtures.makeMinimalHAPZip(bundleName: bundle, versionName: "1.0.0", versionCode: 100)
-        let doc = try makeSyntheticCatalog(bundles: [(bundle, "InFlight", "1.0.0", 100, hapData)])
+        let bundleFirst = "com.test.first"
+        let bundleSecond = "com.test.second"
+        let hapFirst = PreloadTestFixtures.makeMinimalHAPZip(bundleName: bundleFirst, versionName: "1.0.0", versionCode: 100)
+        let hapSecond = PreloadTestFixtures.makeMinimalHAPZip(bundleName: bundleSecond, versionName: "1.0.0", versionCode: 100)
+        let doc = try makeSyntheticCatalog(bundles: [
+            (bundleFirst, "First", "1.0.0", 100, hapFirst),
+            (bundleSecond, "Second", "1.0.0", 100, hapSecond),
+        ])
 
-        final class GateExtractor: PreloadPackageExtracting, @unchecked Sendable {
+        final class GatedExtractor: PreloadPackageExtracting, @unchecked Sendable {
             private let lock = NSLock()
+            private let gatedBundle: String
+            private let payloads: [String: Data]
             private var startedContinuation: CheckedContinuation<Void, Never>?
-            private var finishedContinuation: CheckedContinuation<Void, Never>?
+            private var unwoundContinuation: CheckedContinuation<Void, Never>?
             private var startedFlag = false
-            private var finishedFlag = false
+            private var unwoundFlag = false
+
+            init(gatedBundle: String, payloads: [String: Data]) {
+                self.gatedBundle = gatedBundle
+                self.payloads = payloads
+            }
 
             func resetGates() {
                 lock.withLock {
                     startedContinuation = nil
-                    finishedContinuation = nil
+                    unwoundContinuation = nil
                     startedFlag = false
-                    finishedFlag = false
+                    unwoundFlag = false
                 }
             }
 
@@ -2230,10 +2405,10 @@ struct InstallManagerTests {
             func waitUntilUnwound() async {
                 await withCheckedContinuation { cont in
                     lock.withLock {
-                        if finishedFlag {
+                        if unwoundFlag {
                             cont.resume()
                         } else {
-                            finishedContinuation = cont
+                            unwoundContinuation = cont
                         }
                     }
                 }
@@ -2249,11 +2424,11 @@ struct InstallManagerTests {
                 cont?.resume()
             }
 
-            private func signalFinished() {
+            private func signalUnwound() {
                 let cont: CheckedContinuation<Void, Never>? = lock.withLock {
-                    finishedFlag = true
-                    let c = finishedContinuation
-                    finishedContinuation = nil
+                    unwoundFlag = true
+                    let c = unwoundContinuation
+                    unwoundContinuation = nil
                     return c
                 }
                 cont?.resume()
@@ -2267,36 +2442,47 @@ struct InstallManagerTests {
                 keepResumeSidecarsOnInterruption: Bool,
                 onProgress: (@Sendable (PreloadFetchProgress) -> Void)?
             ) async throws -> [URL] {
-                defer { signalFinished() }
+                #expect(resumeDirectory == nil)
+                #expect(keepResumeSidecarsOnInterruption == false)
+
                 let fm = FileManager.default
-                if let resumeDirectory {
-                    try fm.createDirectory(at: resumeDirectory, withIntermediateDirectories: true)
-                    let partFile = resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.part")
-                    let metaFile = resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.meta")
-                    try Data(repeating: 0x42, count: 4096).write(to: partFile)
-                    try Data(#"{"completedChunks":[0]}"#.utf8).write(to: metaFile)
+                try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+
+                if app.bundle != gatedBundle {
+                    let fileURL = destinationDirectory.appendingPathComponent("entry.hap")
+                    try payloads[app.bundle]!.write(to: fileURL)
+                    return [fileURL]
                 }
+
+                defer { signalUnwound() }
+                onProgress?(PreloadFetchProgress(phase: .downloading, bytesCompleted: 512, totalBytes: app.loadBytes))
+                try Data(repeating: 0x42, count: 4096)
+                    .write(to: destinationDirectory.appendingPathComponent("partial.hap"))
                 signalStarted()
 
-                // Wait until cancelled, then simulate an in-flight chunk finishing during unwind
-                // that writes `.z.part`/`.z.meta` right after cancel()/reset() ran synchronously.
                 do {
                     try await Task.sleep(nanoseconds: 30_000_000_000)
                 } catch {
-                    if keepResumeSidecarsOnInterruption, let resumeDirectory {
-                        try? fm.createDirectory(at: resumeDirectory, withIntermediateDirectories: true)
-                        try? Data(repeating: 0x42, count: 4096)
-                            .write(to: resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.part"))
-                        try? Data(#"{"completedChunks":[0,1]}"#.utf8)
-                            .write(to: resumeDirectory.appendingPathComponent("\(app.bundle).part0.z.meta"))
-                    }
+                    // Simulate a late write right before throwing cancellation to prove defer cleanup runs post-unwind.
+                    try? fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+                    try? Data(repeating: 0x43, count: 1024)
+                        .write(to: destinationDirectory.appendingPathComponent("late.tmp"))
                     throw PreloadExtractionError.cancelled
                 }
                 throw PreloadExtractionError.cancelled
             }
         }
 
-        let extractor = GateExtractor()
+        let extractor = GatedExtractor(
+            gatedBundle: bundleFirst,
+            payloads: [bundleFirst: hapFirst, bundleSecond: hapSecond]
+        )
+        let driver = StubDriver(
+            status: PreloadGuestStatus(ok: true, bootCompleted: true, bmsReady: true, apiVersion: 26, oobeCompleted: true)
+        ) { bundle, _, _ in
+            SideloadInstallResult(ok: true, bundleName: bundle, installed: true, verified: true)
+        }
+
         let manager = try PreloadInstallManager(
             containerDirectory: containerDir,
             sideloadDirectory: sideloadDir,
@@ -2304,54 +2490,52 @@ struct InstallManagerTests {
             extractor: extractor,
             readinessPollIntervalSeconds: 0.02
         )
+        defer { manager.detachSession() }
 
-        let partFile = manager.resumePartsRootURL.appendingPathComponent("\(bundle).part0.z.part")
-        let metaFile = manager.resumePartsRootURL.appendingPathComponent("\(bundle).part0.z.meta")
+        manager.attachDriver(driver)
+        _ = await manager.pollGuestStatusNow()
 
-        // 1. Pause mid-download MUST preserve `.z.part` and `.z.meta` sidecars for resume.
+        // 1. Cancel active download while a second app is queued -> cleans first temp dir and installs second!
         extractor.resetGates()
-        manager.enqueue(bundle: bundle)
+        manager.enqueue(bundles: [bundleFirst, bundleSecond])
         await extractor.waitUntilStarted()
-        manager.pause()
+        #expect(manager.state(for: bundleSecond) == .queued)
+
+        manager.cancel(bundle: bundleFirst)
         await extractor.waitUntilUnwound()
-        // Yield to let `@MainActor` post-catch cleanup finish cleanly.
-        await Task.yield()
+        await manager.waitUntilIdle()
 
-        #expect(manager.state(for: bundle) == .pendingDownload)
-        #expect(fm.fileExists(atPath: partFile.path))
-        #expect(fm.fileExists(atPath: metaFile.path))
+        #expect(manager.state(for: bundleFirst) == .notInstalled)
+        #expect(manager.state(for: bundleSecond) == .installed(versionName: "1.0.0", versionCode: 100))
+        #expect(driver.installs().map(\.bundle) == [bundleSecond])
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
 
-        // 2. Cancel mid-download MUST delete `.z.part` and `.z.meta` even if rewritten during unwind!
+        // 2. detachSession() mid-download aborts active download, clears pending queue, resets readiness, and deletes temp dir!
         extractor.resetGates()
-        manager.resume()
+        manager.enqueue(bundle: bundleFirst)
         await extractor.waitUntilStarted()
-        manager.cancel(bundle: bundle)
+
+        manager.detachSession()
         await extractor.waitUntilUnwound()
-        for _ in 0..<20 {
-            if !fm.fileExists(atPath: partFile.path) && !fm.fileExists(atPath: metaFile.path) { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await manager.waitUntilIdle()
 
-        #expect(manager.state(for: bundle) == .notInstalled)
-        #expect(!fm.fileExists(atPath: partFile.path))
-        #expect(!fm.fileExists(atPath: metaFile.path))
-        #expect(!fm.fileExists(atPath: manager.packageCacheDirectory(for: bundle).path))
+        #expect(manager.isVMConnected == false)
+        #expect(manager.bootCompleted == false)
+        #expect(manager.bmsReady == false)
+        #expect(manager.oobeCompleted == nil)
+        #expect(manager.isDesktopReady == false)
+        #expect(manager.isWorking == false)
+        #expect(manager.activeBundle == nil)
+        #expect(manager.queuedBundles.isEmpty)
+        #expect(manager.failedBundles.isEmpty)
+        #expect(manager.state(for: bundleFirst) == .notInstalled)
+        #expect(!fm.fileExists(atPath: manager.stagingRootURL.path))
 
-        // 3. clearForFactoryReset() mid-download MUST also delete late sidecars and empty cache dirs!
-        extractor.resetGates()
-        manager.enqueue(bundle: bundle)
-        await extractor.waitUntilStarted()
-        manager.clearForFactoryReset()
-        await extractor.waitUntilUnwound()
-        for _ in 0..<20 {
-            if !fm.fileExists(atPath: manager.packageCacheRootURL.path) { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-
-        #expect(manager.state(for: bundle) == .notInstalled)
-        #expect(!fm.fileExists(atPath: partFile.path))
-        #expect(!fm.fileExists(atPath: metaFile.path))
-        #expect(!fm.fileExists(atPath: manager.packageCacheRootURL.path))
+        // Enqueue and retry remain no-ops after detach.
+        manager.enqueue(bundle: bundleFirst)
+        manager.retry(bundle: bundleFirst)
+        await manager.waitUntilIdle()
+        #expect(manager.queuedBundles.isEmpty)
     }
 }
 }

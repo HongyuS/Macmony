@@ -199,4 +199,67 @@ enum AppCenterPresentation {
         }
         return (haps, hsps)
     }
+
+    static func installUnavailableHelp(
+        for reason: AppCenterInstallUnavailableReason?
+    ) -> String? {
+        guard let reason else { return nil }
+        switch reason {
+        case .sideloadDisabled:
+            return L10n.tr("appCenter.unavailable.install.sideloadDisabled")
+        case .vmStopped:
+            return L10n.tr("appCenter.unavailable.install.vmStopped")
+        case .vmPaused:
+            return L10n.tr("appCenter.unavailable.install.vmPaused")
+        case .vmStarting:
+            return L10n.tr("appCenter.unavailable.vmStarting")
+        case .guestInOOBE:
+            return L10n.tr("appCenter.unavailable.install.guestInOOBE")
+        }
+    }
+
+    static func openUnavailableHelp(
+        for reason: AppCenterInstallUnavailableReason?
+    ) -> String? {
+        guard let reason else { return nil }
+        switch reason {
+        case .sideloadDisabled:
+            return L10n.tr("appCenter.unavailable.open.sideloadDisabled")
+        case .vmStopped:
+            return L10n.tr("appCenter.unavailable.open.vmStopped")
+        case .vmPaused:
+            return L10n.tr("appCenter.unavailable.open.vmPaused")
+        case .vmStarting:
+            return L10n.tr("appCenter.unavailable.vmStarting")
+        case .guestInOOBE:
+            return L10n.tr("appCenter.unavailable.open.guestInOOBE")
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func optionalHelp(_ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            self.help(text)
+        } else {
+            self
+        }
+    }
+
+    /// Renders a plain Mac App Store prominent blue capsule when enabled, and a true neutral
+    /// gray disabled capsule (`.bordered`) when unavailable rather than washed-out light blue.
+    @ViewBuilder
+    func appCenterProminentCapsule(enabled: Bool) -> some View {
+        if enabled {
+            self
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+        } else {
+            self
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .disabled(true)
+        }
+    }
 }

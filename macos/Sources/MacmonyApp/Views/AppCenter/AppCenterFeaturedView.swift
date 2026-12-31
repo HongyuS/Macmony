@@ -5,8 +5,7 @@ import SwiftUI
 /// and Universal catalog apps with zero hardcoded bundle IDs or duplicate hero packs.
 struct AppCenterFeaturedView: View {
     let store: MacmonyAppStore
-    let inspectedBundleID: String?
-    let onInspect: (PreloadAppDescriptor) -> Void
+    let onOpenDetail: (PreloadAppDescriptor) -> Void
     let onSelectSection: (AppCenterSection) -> Void
     let onRequestUninstall: (PreloadAppDescriptor) -> Void
 
@@ -88,11 +87,7 @@ struct AppCenterFeaturedView: View {
                         app: app,
                         store: store,
                         showPlatformBadge: duplicateNames.contains(AppCenterPresentation.displayName(for: app)),
-                        isSelectedInInspector: inspectedBundleID == app.bundle,
-                        isBatchSelecting: false,
-                        isBatchChecked: false,
-                        onInspect: { onInspect(app) },
-                        onToggleBatchSelect: {},
+                        onOpenDetail: { onOpenDetail(app) },
                         onRequestUninstall: onRequestUninstall
                     )
                 }

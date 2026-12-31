@@ -25,6 +25,15 @@ public enum LaunchWindowTarget: Equatable, Sendable {
     case display
 }
 
+/// Reason why App Center online installation or app launch is currently unavailable.
+public enum AppCenterInstallUnavailableReason: Equatable, Sendable {
+    case sideloadDisabled
+    case vmStopped
+    case vmPaused
+    case vmStarting
+    case guestInOOBE
+}
+
 /// Matched local official `update_full_preload_*.zip` archive attached for zero-network app extraction.
 public struct PreloadLocalArchiveMatch: Identifiable, Equatable, Sendable {
     public var id: Int { packageIndex }
@@ -212,7 +221,6 @@ public final class MacmonyAppStore {
     public var appCenterError: String?
     public var appCenterCatalogSource: PreloadCatalogRefreshResult.Source = .bundled
     public private(set) var attachedLocalPreloadArchives: [PreloadLocalArchiveMatch] = []
-    public private(set) var cachedPreloadBytes: Int64 = 0
     public private(set) var busyAppCenterBundles: Set<String> = []
     public private(set) var appCenterIconRefreshID: Int = 0
 
@@ -259,7 +267,16 @@ public final class MacmonyAppStore {
     @ObservationIgnored private var attachedLocalPreloadURLs: [URL] = []
     @ObservationIgnored private var hasPerformedInitialAppCenterRefresh: Bool = false
     @ObservationIgnored private var appCenterRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var cachedPreloadBytesTask: Task<Void, Never>?
+    private struct AppCenterDetailCacheKey: Hashable, Sendable {
+        let bundleName: String
+        let locale: String
+    }
+
+    private struct AppCenterScreenshotCacheKey: Hashable, Sendable {
+        let urlString: String
+        let maxPixelSize: Int
+    }
+
     @ObservationIgnored private let appCenterIconClient: AppGalleryIconClient
     @ObservationIgnored private let appCenterIconMemoryCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
@@ -268,6 +285,15 @@ public final class MacmonyAppStore {
         return cache
     }()
     @ObservationIgnored private var inFlightAppCenterIconLoads: [String: Task<NSImage?, Never>] = [:]
+    @ObservationIgnored private var appCenterDetailMemoryCache: [AppCenterDetailCacheKey: AppGalleryAppDetail] = [:]
+    @ObservationIgnored private var inFlightAppCenterDetailLoads: [AppCenterDetailCacheKey: Task<AppGalleryAppDetail?, Never>] = [:]
+    @ObservationIgnored private let appCenterScreenshotMemoryCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 48
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    @ObservationIgnored private var inFlightAppCenterScreenshotLoads: [AppCenterScreenshotCacheKey: Task<NSImage?, Never>] = [:]
     private let defaultMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
     public init(profile: ContainerProfile = .resolvedDefault()) {
@@ -275,11 +301,19 @@ public final class MacmonyAppStore {
         let createdPreload = Self.makePreloadManager(for: profile, firmwareVersion: nil)
         self.preloadManager = createdPreload.manager
         self.appCenterCatalogSource = createdPreload.source
+        let fallbackCacheBase = profile.resolvedDataDirectoryURL
+            .appendingPathComponent("cache", isDirectory: true)
         let iconCacheDir = AppGalleryIconClient.defaultCacheDirectory()
-            ?? profile.resolvedDataDirectoryURL
-                .appendingPathComponent("cache", isDirectory: true)
-                .appendingPathComponent("app-gallery-icons", isDirectory: true)
-        self.appCenterIconClient = AppGalleryIconClient(cacheDirectory: iconCacheDir)
+            ?? fallbackCacheBase.appendingPathComponent("app-gallery-icons", isDirectory: true)
+        let detailCacheDir = AppGalleryIconClient.defaultDetailCacheDirectory()
+            ?? fallbackCacheBase.appendingPathComponent("app-gallery-details", isDirectory: true)
+        let screenshotCacheDir = AppGalleryIconClient.defaultScreenshotCacheDirectory()
+            ?? fallbackCacheBase.appendingPathComponent("app-gallery-screenshots", isDirectory: true)
+        self.appCenterIconClient = AppGalleryIconClient(
+            cacheDirectory: iconCacheDir,
+            detailCacheDirectory: detailCacheDir,
+            screenshotCacheDirectory: screenshotCacheDir
+        )
         if !profile.isReadyToBoot {
             self.initialLaunchTarget = .setup
             self.isAutoStartingOnLaunch = false
@@ -361,7 +395,6 @@ public final class MacmonyAppStore {
         }
         refreshDiskUsage()
         refreshInstalledFirmware()
-        refreshCachedPreloadBytes()
     }
 
     // MARK: - Scene Routing & Launch Helpers
@@ -1379,8 +1412,6 @@ public final class MacmonyAppStore {
         guard !runState.isActive && runState != .stopping && !isAnyMaintenanceBusy else { return }
         let diskURL = URL(fileURLWithPath: profile.rootfsDiskPath)
         let saveURL = profile.saveStatePath.isEmpty ? nil : URL(fileURLWithPath: profile.saveStatePath)
-        let wasPreloadPaused = preloadManager.isPaused
-        preloadManager.pause()
         diskOperationInProgress = true
         diskOperationError = nil
         diskOperationErrorIsFilesystemCheck = false
@@ -1395,13 +1426,10 @@ public final class MacmonyAppStore {
                     guard let self else { return }
                     self.appCenterRefreshTask?.cancel()
                     self.appCenterRefreshTask = nil
-                    self.cachedPreloadBytesTask?.cancel()
-                    self.cachedPreloadBytesTask = nil
                     self.isRefreshingAppCenter = false
                     self.preloadManager.clearForFactoryReset()
                     self.appCenterNotice = nil
                     self.appCenterError = nil
-                    self.refreshCachedPreloadBytes()
                     self.diskUsage = updated
                     self.diskOperationInProgress = false
                     self.diskOperationStatus = ""
@@ -1411,9 +1439,6 @@ public final class MacmonyAppStore {
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if !wasPreloadPaused {
-                        self.preloadManager.resume()
-                    }
                     self.diskOperationInProgress = false
                     self.diskOperationStatus = ""
                     self.diskOperationError = OOBEBridge.localizedDiskError(error)
@@ -1433,13 +1458,10 @@ public final class MacmonyAppStore {
 
         appCenterRefreshTask?.cancel()
         appCenterRefreshTask = nil
-        cachedPreloadBytesTask?.cancel()
-        cachedPreloadBytesTask = nil
         isRefreshingAppCenter = false
         preloadManager.clearForFactoryReset()
         appCenterNotice = nil
         appCenterError = nil
-        refreshCachedPreloadBytes()
 
         diskOperationError = nil
         diskOperationErrorIsFilesystemCheck = false
@@ -1629,23 +1651,62 @@ public final class MacmonyAppStore {
     }
 
     public var isGuestDesktopReady: Bool {
-        runState == .running && preloadManager.canInstallNow
+        runState == .running && preloadManager.isDesktopReady
     }
 
     public var guestAPIVersion: Int? {
         preloadManager.guestAPIVersion
     }
 
-    public var preloadQueuedCount: Int {
-        preloadManager.queuedBundles.count
+    public var canInstallAppCenterApps: Bool {
+        isGuestDesktopReady && profile.enableSideload
     }
 
-    public var preloadReadyForBootCount: Int {
-        preloadManager.readyForBootCount
+    /// Returns `nil` when `canInstallAppCenterApps` is true, or the exact blocking condition
+    /// so UI surfaces can render accurate disabled tooltips without duplicating VM state logic.
+    public var appCenterInstallUnavailableReason: AppCenterInstallUnavailableReason? {
+        if !profile.enableSideload {
+            return .sideloadDisabled
+        }
+        if isGuestDesktopReady {
+            return nil
+        }
+        if isGuestInOOBE {
+            return .guestInOOBE
+        }
+        if runState == .paused {
+            return .vmPaused
+        }
+        if runState == .starting || isUpgradingRuntime || runState == .running {
+            return .vmStarting
+        }
+        return .vmStopped
     }
 
-    public var hasActiveOrWaitingPreloadItems: Bool {
-        preloadManager.isWorking || !preloadManager.queuedBundles.isEmpty
+    /// Returns `nil` when `canOpenInstalledApps` is true, or the exact blocking condition preventing launch.
+    public var appCenterOpenUnavailableReason: AppCenterInstallUnavailableReason? {
+        if canOpenInstalledApps {
+            return nil
+        }
+        if !profile.enableSideload {
+            return .sideloadDisabled
+        }
+        if isGuestInOOBE {
+            return .guestInOOBE
+        }
+        if runState == .paused {
+            return .vmPaused
+        }
+        if runState == .starting || isUpgradingRuntime || runState == .running {
+            return .vmStarting
+        }
+        return .vmStopped
+    }
+
+    public var hasActivePreloadQueue: Bool {
+        preloadManager.isWorking
+            || !preloadManager.queuedBundles.isEmpty
+            || !preloadManager.failedBundles.isEmpty
     }
 
     public var appCenterToolbarBadgeCount: Int {
@@ -1655,11 +1716,11 @@ public final class MacmonyAppStore {
     }
 
     public var canOpenInstalledApps: Bool {
-        runState == .running && sideloadConnected && guestOOBECompleted
+        profile.enableSideload && runState == .running && sideloadConnected && guestOOBECompleted
     }
 
     public var canUninstallInstalledApps: Bool {
-        runState == .running && sideloadConnected && guestBootCompleted
+        profile.enableSideload && runState == .running && sideloadConnected && guestBootCompleted
     }
 
     public var canInstallLocalPackagesNow: Bool {
@@ -1671,13 +1732,6 @@ public final class MacmonyAppStore {
     }
 
     public func handleAppCenterWindowAppeared() {
-        refreshCachedPreloadBytes()
-        if !preloadManager.isPaused,
-           !preloadManager.isWorking,
-           preloadManager.queuedBundles.contains(where: { preloadManager.state(for: $0) == .pendingDownload })
-        {
-            preloadManager.resume()
-        }
         if !hasPerformedInitialAppCenterRefresh {
             hasPerformedInitialAppCenterRefresh = true
             appCenterRefreshTask?.cancel()
@@ -1687,7 +1741,6 @@ public final class MacmonyAppStore {
         } else if guestBootCompleted {
             Task { @MainActor [weak self] in
                 await self?.preloadManager.refreshInstalledVersions()
-                self?.refreshCachedPreloadBytes()
             }
         }
     }
@@ -1798,6 +1851,113 @@ public final class MacmonyAppStore {
         return await task.value
     }
 
+    /// Active Huawei AppGallery locale tag (`"zh_CN"` or `"en_US"`) matching App Center display localization.
+    public static var activeAppGalleryLocale: String {
+        let preferred = Bundle.preferredLocalizations(
+            from: ["en", "zh-Hans"],
+            forPreferences: Locale.preferredLanguages
+        )
+        return AppGalleryIconClient.normalizedLocaleIdentifier(preferred.first ?? "en")
+    }
+
+    /// Synchronously returns an already-cached AppGallery detail record from the non-observable
+    /// memory cache without triggering disk I/O or whole-grid SwiftUI invalidations.
+    public func cachedAppCenterDetail(for bundleName: String) -> AppGalleryAppDetail? {
+        let key = AppCenterDetailCacheKey(bundleName: bundleName, locale: Self.activeAppGalleryLocale)
+        return appCenterDetailMemoryCache[key]
+    }
+
+    /// Asynchronously fetches (via `AppGalleryIconClient` off the main thread) the rich AppGallery
+    /// metadata and official screenshot descriptors for `bundleName`, coalescing concurrent callers.
+    public func loadAppCenterDetail(for bundleName: String) async -> AppGalleryAppDetail? {
+        let locale = Self.activeAppGalleryLocale
+        let key = AppCenterDetailCacheKey(bundleName: bundleName, locale: locale)
+        if let cached = appCenterDetailMemoryCache[key] {
+            return cached
+        }
+        if let existing = inFlightAppCenterDetailLoads[key] {
+            return await existing.value
+        }
+
+        let client = appCenterIconClient
+        let task = Task<AppGalleryAppDetail?, Never> { @MainActor [weak self] in
+            let detail = await client.appDetail(for: bundleName, localeIdentifier: locale)
+            guard let self else { return nil }
+            self.inFlightAppCenterDetailLoads.removeValue(forKey: key)
+            if let detail {
+                if self.appCenterDetailMemoryCache.count >= 64 {
+                    self.appCenterDetailMemoryCache.removeAll(keepingCapacity: true)
+                }
+                self.appCenterDetailMemoryCache[key] = detail
+            }
+            return detail
+        }
+
+        inFlightAppCenterDetailLoads[key] = task
+        return await task.value
+    }
+
+    /// Synchronously returns an already-decoded downsampled AppGallery screenshot from the
+    /// non-observable memory cache without triggering disk I/O or main-thread decoding.
+    public func cachedAppCenterScreenshot(for url: URL, maxPixelSize: Int) -> NSImage? {
+        let clampedPx = max(64, min(4096, maxPixelSize))
+        let cacheKey = "\(clampedPx)|\(url.absoluteString)" as NSString
+        return appCenterScreenshotMemoryCache.object(forKey: cacheKey)
+    }
+
+    /// Asynchronously fetches (via `AppGalleryIconClient`) and decodes (off-main-thread via `ImageIO`
+    /// downsampled to `maxPixelSize`) an official AppGallery screenshot, coalescing concurrent loads
+    /// and evicting corrupt disk-cache files with a single fresh network retry.
+    public func loadAppCenterScreenshot(for url: URL, maxPixelSize: Int) async -> NSImage? {
+        let clampedPx = max(64, min(4096, maxPixelSize))
+        if let cached = cachedAppCenterScreenshot(for: url, maxPixelSize: clampedPx) {
+            return cached
+        }
+
+        let key = AppCenterScreenshotCacheKey(urlString: url.absoluteString, maxPixelSize: clampedPx)
+        if let existing = inFlightAppCenterScreenshotLoads[key] {
+            return await existing.value
+        }
+
+        let client = appCenterIconClient
+        let task = Task<NSImage?, Never> { @MainActor [weak self] in
+            let cgImage: CGImage? = await Task.detached(priority: .utility) {
+                guard let payload = await client.fetchScreenshotPayload(for: url) else {
+                    return nil
+                }
+                if let decoded = Self.decodeIconCGImage(from: payload.data, maxPixelSize: clampedPx) {
+                    return decoded
+                }
+                if payload.fromDiskCache {
+                    await client.invalidateCachedScreenshot(for: url)
+                    if let fresh = await client.fetchScreenshotPayload(for: url),
+                       let decodedFresh = Self.decodeIconCGImage(from: fresh.data, maxPixelSize: clampedPx)
+                    {
+                        return decodedFresh
+                    }
+                }
+                await client.recordScreenshotDecodeFailure(for: url)
+                return nil
+            }.value
+
+            guard let self else { return nil }
+            self.inFlightAppCenterScreenshotLoads.removeValue(forKey: key)
+            guard let cgImage else { return nil }
+
+            let image = NSImage(
+                cgImage: cgImage,
+                size: NSSize(width: cgImage.width, height: cgImage.height)
+            )
+            let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+            let memKey = "\(clampedPx)|\(url.absoluteString)" as NSString
+            self.appCenterScreenshotMemoryCache.setObject(image, forKey: memKey, cost: cost)
+            return image
+        }
+
+        inFlightAppCenterScreenshotLoads[key] = task
+        return await task.value
+    }
+
     private nonisolated static func decodeIconCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
@@ -1830,7 +1990,6 @@ public final class MacmonyAppStore {
         defer {
             if self.preloadManager === targetManager {
                 isRefreshingAppCenter = false
-                refreshCachedPreloadBytes()
             }
         }
 
@@ -1864,87 +2023,35 @@ public final class MacmonyAppStore {
     }
 
     public func installPreloadApp(_ bundle: String) {
+        guard canInstallAppCenterApps else { return }
         appCenterError = nil
         preloadManager.enqueue(bundle: bundle)
     }
 
     public func installPreloadApps(_ bundles: [String]) {
-        guard !bundles.isEmpty else { return }
+        guard canInstallAppCenterApps, !bundles.isEmpty else { return }
         appCenterError = nil
         preloadManager.enqueue(bundles: bundles)
     }
 
-    public func pausePreloadQueue() {
-        preloadManager.pause()
-    }
-
-    public func resumePreloadQueue() {
-        preloadManager.resume()
-    }
-
     public func cancelPreloadApp(_ bundle: String) {
         preloadManager.cancel(bundle: bundle)
-        refreshCachedPreloadBytes()
     }
 
     public func retryPreloadApp(_ bundle: String) {
+        guard canInstallAppCenterApps else { return }
         appCenterError = nil
         preloadManager.retry(bundle: bundle)
     }
 
     public func retryAllFailedPreloadApps() {
+        guard canInstallAppCenterApps else { return }
         appCenterError = nil
         preloadManager.retryAllFailed()
     }
 
     public func clearFailedPreloadApps() {
-        let failed = preloadManager.failedBundles
-        for bundle in failed {
-            preloadManager.cancel(bundle: bundle)
-        }
-        refreshCachedPreloadBytes()
-    }
-
-    public func clearCachedPreloadDownloads() {
-        let cachedBundles = preloadManager.queuedBundles.filter { bundle in
-            switch preloadManager.state(for: bundle) {
-            case .readyForBoot, .waitingForOOBE:
-                return true
-            default:
-                return false
-            }
-        }
-        for bundle in cachedBundles {
-            preloadManager.cancel(bundle: bundle)
-        }
-
-        let fm = FileManager.default
-        let cacheRoot = preloadManager.packageCacheRootURL
-        let activeBundle = preloadManager.activeBundle
-        let isWorking = preloadManager.isWorking
-        if let children = try? fm.contentsOfDirectory(
-            at: cacheRoot,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) {
-            for child in children {
-                let name = child.lastPathComponent
-                if name == ".parts" {
-                    if !isWorking {
-                        try? fm.removeItem(at: child)
-                    }
-                    continue
-                }
-                if let activeBundle, name == activeBundle {
-                    continue
-                }
-                try? fm.removeItem(at: child)
-            }
-        }
-
-        refreshCachedPreloadBytes()
-        appCenterError = nil
-        appCenterNotice = L10n.tr("appCenter.notice.cacheCleared")
+        preloadManager.clearFailed()
     }
 
     public func hasLocalPreloadArchive(for app: PreloadAppDescriptor) -> Bool {
@@ -2104,21 +2211,6 @@ public final class MacmonyAppStore {
         }
     }
 
-    public func refreshCachedPreloadBytes() {
-        let targetManager = preloadManager
-        let cacheRoot = targetManager.packageCacheRootURL
-        cachedPreloadBytesTask?.cancel()
-        cachedPreloadBytesTask = Task { @MainActor [weak self] in
-            let bytes = await Task.detached(priority: .utility) {
-                Self.directorySizeBytes(at: cacheRoot)
-            }.value
-            guard !Task.isCancelled, let self, self.preloadManager === targetManager else { return }
-            if self.cachedPreloadBytes != bytes {
-                self.cachedPreloadBytes = bytes
-            }
-        }
-    }
-
     private func reloadPreloadManagerIfNeeded() {
         let targetContainer = profile.containerDirectoryURL.standardizedFileURL
         let targetSideload = Self.resolvedSideloadDirectoryURL(for: profile).standardizedFileURL
@@ -2131,12 +2223,9 @@ public final class MacmonyAppStore {
 
         appCenterRefreshTask?.cancel()
         appCenterRefreshTask = nil
-        cachedPreloadBytesTask?.cancel()
-        cachedPreloadBytesTask = nil
         isRefreshingAppCenter = false
 
         preloadManager.detachSession()
-        preloadManager.pause()
 
         let created = Self.makePreloadManager(for: profile, firmwareVersion: installedFirmware?.version)
         preloadManager = created.manager
@@ -2147,7 +2236,6 @@ public final class MacmonyAppStore {
         busyAppCenterBundles.removeAll()
 
         reapplyAttachedLocalPreloadArchives()
-        refreshCachedPreloadBytes()
 
         if runState.isActive && profile.enableSideload {
             attachActiveSideloadSessionToPreloadManager()
@@ -2263,29 +2351,6 @@ public final class MacmonyAppStore {
             catalogDocument: emptyDoc
         )
         return (fallback, .bundled)
-    }
-
-    private nonisolated static func directorySizeBytes(at rootURL: URL) -> Int64 {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: rootURL.path) else { return 0 }
-        guard let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: []
-        ) else {
-            return 0
-        }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true,
-                  let size = values.fileSize
-            else {
-                continue
-            }
-            total += Int64(size)
-        }
-        return total
     }
 
     // MARK: - VM Lifecycle

@@ -1,13 +1,20 @@
 import MacmonyVMM
 import SwiftUI
 
-/// Library management view grouping Updates Available, Active & Queued items (including
-/// `.waitingForOOBE` and `.readyForBoot`), and Installed Apps (live or cached snapshot).
+/// Library management view grouping Updates Available, Active & Queued online installs,
+/// and Installed Apps (live or cached snapshot).
 struct AppCenterInstalledView: View {
     let store: MacmonyAppStore
-    let inspectedBundleID: String?
-    let onInspect: (PreloadAppDescriptor) -> Void
+    let onOpenDetail: (PreloadAppDescriptor) -> Void
     let onRequestUninstall: (PreloadAppDescriptor) -> Void
+
+    private var installUnavailableHelp: String? {
+        AppCenterPresentation.installUnavailableHelp(for: store.appCenterInstallUnavailableReason)
+    }
+
+    private var openUnavailableHelp: String? {
+        AppCenterPresentation.openUnavailableHelp(for: store.appCenterOpenUnavailableReason)
+    }
 
     private struct UpdateItem: Identifiable {
         var id: String { app.bundle }
@@ -102,10 +109,9 @@ struct AppCenterInstalledView: View {
                 Button(L10n.fmt("appCenter.action.updateAll", updateItems.count)) {
                     store.installPreloadApps(updateItems.map(\.app.bundle))
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
+                .appCenterProminentCapsule(enabled: store.canInstallAppCenterApps)
                 .controlSize(.small)
-                .disabled(!store.profile.enableSideload)
+                .optionalHelp(installUnavailableHelp)
             }
 
             groupedCard {
@@ -124,7 +130,7 @@ struct AppCenterInstalledView: View {
         let isLocal = store.hasLocalPreloadArchive(for: app)
         return HStack(spacing: 12) {
             Button {
-                onInspect(app)
+                onOpenDetail(app)
             } label: {
                 HStack(spacing: 12) {
                     AppCenterAppIconView(app: app, size: 40, store: store)
@@ -169,14 +175,12 @@ struct AppCenterInstalledView: View {
             Button(L10n.tr("appCenter.action.update")) {
                 store.installPreloadApp(app.bundle)
             }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
+            .appCenterProminentCapsule(enabled: store.canInstallAppCenterApps)
             .controlSize(.small)
-            .disabled(!store.profile.enableSideload)
+            .optionalHelp(installUnavailableHelp)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(inspectedBundleID == app.bundle ? Color.accentColor.opacity(0.08) : Color.clear)
     }
 
     // MARK: - 2. Active & Queued
@@ -196,25 +200,11 @@ struct AppCenterInstalledView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(!store.canInstallAppCenterApps)
+                    .optionalHelp(installUnavailableHelp)
 
                     Button(L10n.tr("appCenter.queue.clearFailed")) {
                         store.clearFailedPreloadApps()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if !store.preloadManager.queuedBundles.isEmpty {
-                    Button(
-                        store.preloadManager.isPaused
-                            ? L10n.tr("appCenter.queue.resumeAll")
-                            : L10n.tr("appCenter.queue.pauseAll")
-                    ) {
-                        if store.preloadManager.isPaused {
-                            store.resumePreloadQueue()
-                        } else {
-                            store.pausePreloadQueue()
-                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -239,7 +229,7 @@ struct AppCenterInstalledView: View {
 
         return HStack(spacing: 12) {
             Button {
-                onInspect(app)
+                onOpenDetail(app)
             } label: {
                 HStack(spacing: 12) {
                     AppCenterAppIconView(app: app, size: 40, store: store)
@@ -265,7 +255,6 @@ struct AppCenterInstalledView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(inspectedBundleID == app.bundle ? Color.accentColor.opacity(0.08) : Color.clear)
     }
 
     @ViewBuilder
@@ -275,7 +264,7 @@ struct AppCenterInstalledView: View {
         transfer: PreloadFetchProgress?
     ) -> some View {
         switch state {
-        case .downloading(let progress):
+        case .downloading(let progress, let bytesReceived, let totalBytes):
             VStack(alignment: .leading, spacing: 4) {
                 ProgressView(value: min(1.0, max(0.0, progress)), total: 1.0)
                     .progressViewStyle(.linear)
@@ -285,6 +274,10 @@ struct AppCenterInstalledView: View {
                     let transferred = "\(OOBEFormatters.byteCount(transfer.bytesCompleted)) / \(OOBEFormatters.byteCount(transfer.totalBytes))"
                     let speed = transfer.bytesPerSecond > 0 ? " · \(OOBEFormatters.speed(transfer.bytesPerSecond))" : ""
                     Text("\(transferred)\(speed)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if totalBytes > 0 {
+                    Text("\(OOBEFormatters.byteCount(bytesReceived)) / \(OOBEFormatters.byteCount(totalBytes))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 } else {
@@ -304,19 +297,7 @@ struct AppCenterInstalledView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-        case .waitingForOOBE:
-            Text(L10n.tr("appCenter.inspector.waitingOOBENote"))
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .lineLimit(2)
-
-        case .readyForBoot:
-            Text(L10n.tr("appCenter.inspector.readyForBootNote"))
-                .font(.caption)
-                .foregroundStyle(.teal)
-                .lineLimit(2)
-
-        case .pendingDownload:
+        case .queued:
             Text("\(L10n.tr("appCenter.state.queued")) · \(OOBEFormatters.byteCount(app.loadBytes))")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -346,6 +327,8 @@ struct AppCenterInstalledView: View {
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
                 .tint(.red)
+                .disabled(!store.canInstallAppCenterApps)
+                .optionalHelp(installUnavailableHelp)
 
                 Button(L10n.tr("appCenter.action.remove"), systemImage: "xmark") {
                     store.cancelPreloadApp(app.bundle)
@@ -360,42 +343,6 @@ struct AppCenterInstalledView: View {
             ProgressView()
                 .controlSize(.small)
                 .padding(.horizontal, 6)
-
-        case .waitingForOOBE:
-            HStack(spacing: 6) {
-                Text(L10n.tr("appCenter.state.waitingForOOBE"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
-
-                Button(L10n.tr("appCenter.action.remove"), systemImage: "xmark") {
-                    store.cancelPreloadApp(app.bundle)
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(L10n.tr("appCenter.action.remove"))
-            }
-
-        case .readyForBoot:
-            HStack(spacing: 6) {
-                Text(L10n.tr("appCenter.state.cached"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.teal)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.teal.opacity(0.14), in: Capsule())
-
-                Button(L10n.tr("appCenter.action.remove"), systemImage: "xmark") {
-                    store.cancelPreloadApp(app.bundle)
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(L10n.tr("appCenter.action.remove"))
-            }
 
         default:
             Button(L10n.tr("appCenter.action.cancel")) {
@@ -441,7 +388,7 @@ struct AppCenterInstalledView: View {
 
         return HStack(spacing: 12) {
             Button {
-                onInspect(app)
+                onOpenDetail(app)
             } label: {
                 HStack(spacing: 12) {
                     AppCenterAppIconView(app: app, size: 40, store: store)
@@ -472,14 +419,14 @@ struct AppCenterInstalledView: View {
                     .padding(.horizontal, 8)
             } else {
                 HStack(spacing: 6) {
-                    if store.canOpenInstalledApps {
-                        Button(L10n.tr("appCenter.action.open")) {
-                            store.openInstalledApp(app.bundle)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.small)
+                    Button(L10n.tr("appCenter.action.open")) {
+                        store.openInstalledApp(app.bundle)
                     }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .disabled(!store.canOpenInstalledApps)
+                    .optionalHelp(openUnavailableHelp)
 
                     if store.canUninstallInstalledApps {
                         Button(L10n.tr("appCenter.action.uninstall"), role: .destructive) {
@@ -489,18 +436,11 @@ struct AppCenterInstalledView: View {
                         .buttonBorderShape(.capsule)
                         .controlSize(.small)
                     }
-
-                    if !store.canOpenInstalledApps && !store.canUninstallInstalledApps {
-                        Label(L10n.tr("appCenter.state.installed"), systemImage: "checkmark")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
-                    }
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(inspectedBundleID == app.bundle ? Color.accentColor.opacity(0.08) : Color.clear)
     }
 
     // MARK: - Helpers

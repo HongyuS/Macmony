@@ -1,12 +1,12 @@
 import MacmonyVMM
 import SwiftUI
 
-/// Toolbar button presenting the downloads & installation queue popover, switching smoothly
-/// between a live progress ring during active transfers and a badged icon when queued/waiting.
+/// Toolbar button presenting the active online installation queue popover, switching smoothly
+/// between a live progress ring during active downloads and a badged icon when queued/failed.
 struct AppCenterQueueToolbarButton: View {
     let store: MacmonyAppStore
     @Binding var isPresented: Bool
-    let onInspect: (PreloadAppDescriptor) -> Void
+    let onOpenDetail: (PreloadAppDescriptor) -> Void
 
     private var totalQueueItems: Int {
         store.preloadManager.queuedBundles.count + store.preloadManager.failedBundles.count
@@ -14,7 +14,7 @@ struct AppCenterQueueToolbarButton: View {
 
     private var activeProgress: Double? {
         guard let activeBundle = store.preloadManager.activeBundle,
-              case .downloading(let progress) = store.preloadManager.state(for: activeBundle)
+              case .downloading(let progress, _, _) = store.preloadManager.state(for: activeBundle)
         else {
             return nil
         }
@@ -50,17 +50,21 @@ struct AppCenterQueueToolbarButton: View {
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             AppCenterQueuePopoverView(store: store) { app in
                 isPresented = false
-                onInspect(app)
+                onOpenDetail(app)
             }
         }
     }
 }
 
-/// 340 pt popover listing active, waiting-for-OOBE, cached-for-boot, and failed preload tasks
-/// with Pause All / Resume All / Retry All / Clear Failed controls.
+/// 340 pt popover listing active, queued, and failed online install tasks
+/// with Cancel, Retry All, and Clear Failed controls.
 struct AppCenterQueuePopoverView: View {
     let store: MacmonyAppStore
-    let onInspect: (PreloadAppDescriptor) -> Void
+    let onOpenDetail: (PreloadAppDescriptor) -> Void
+
+    private var installUnavailableHelp: String? {
+        AppCenterPresentation.installUnavailableHelp(for: store.appCenterInstallUnavailableReason)
+    }
 
     private var orderedBundles: [String] {
         var seen: Set<String> = []
@@ -87,25 +91,11 @@ struct AppCenterQueuePopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(!store.canInstallAppCenterApps)
+                    .optionalHelp(installUnavailableHelp)
 
                     Button(L10n.tr("appCenter.queue.clearFailed")) {
                         store.clearFailedPreloadApps()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if !store.preloadManager.queuedBundles.isEmpty {
-                    Button(
-                        store.preloadManager.isPaused
-                            ? L10n.tr("appCenter.queue.resumeAll")
-                            : L10n.tr("appCenter.queue.pauseAll")
-                    ) {
-                        if store.preloadManager.isPaused {
-                            store.resumePreloadQueue()
-                        } else {
-                            store.pausePreloadQueue()
-                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -156,7 +146,7 @@ struct AppCenterQueuePopoverView: View {
         return HStack(spacing: 10) {
             Button {
                 if let app {
-                    onInspect(app)
+                    onOpenDetail(app)
                 }
             } label: {
                 HStack(spacing: 10) {
@@ -187,7 +177,7 @@ struct AppCenterQueuePopoverView: View {
         transfer: PreloadFetchProgress?
     ) -> some View {
         switch state {
-        case .downloading(let progress):
+        case .downloading(let progress, let bytesReceived, let totalBytes):
             VStack(alignment: .leading, spacing: 3) {
                 ProgressView(value: min(1.0, max(0.0, progress)), total: 1.0)
                     .progressViewStyle(.linear)
@@ -196,6 +186,11 @@ struct AppCenterQueuePopoverView: View {
                     let bytes = "\(OOBEFormatters.byteCount(transfer.bytesCompleted)) / \(OOBEFormatters.byteCount(transfer.totalBytes))"
                     let speed = transfer.bytesPerSecond > 0 ? " · \(OOBEFormatters.speed(transfer.bytesPerSecond))" : ""
                     Text("\(bytes)\(speed)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if totalBytes > 0 {
+                    Text("\(OOBEFormatters.byteCount(bytesReceived)) / \(OOBEFormatters.byteCount(totalBytes))")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -216,24 +211,10 @@ struct AppCenterQueuePopoverView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-        case .waitingForOOBE:
-            Text(L10n.tr("appCenter.state.waitingForOOBE"))
+        case .queued:
+            Text(L10n.tr("appCenter.state.queued"))
                 .font(.caption)
-                .foregroundStyle(.orange)
-
-        case .readyForBoot:
-            Text(L10n.tr("appCenter.state.cached"))
-                .font(.caption)
-                .foregroundStyle(.teal)
-
-        case .pendingDownload:
-            Text(
-                store.preloadManager.isPaused
-                    ? L10n.tr("appCenter.queue.paused")
-                    : L10n.tr("appCenter.state.queued")
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+                .foregroundStyle(.secondary)
 
         case .failed(let reason):
             Text(reason)
@@ -257,7 +238,8 @@ struct AppCenterQueuePopoverView: View {
                 .labelStyle(.iconOnly)
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help(L10n.tr("appCenter.action.retry"))
+                .disabled(!store.canInstallAppCenterApps)
+                .help(installUnavailableHelp ?? L10n.tr("appCenter.action.retry"))
 
                 Button(L10n.tr("appCenter.action.remove"), systemImage: "xmark") {
                     store.cancelPreloadApp(bundle)
@@ -281,135 +263,5 @@ struct AppCenterQueuePopoverView: View {
             .controlSize(.mini)
             .help(L10n.tr("appCenter.action.cancel"))
         }
-    }
-}
-
-/// Floating Liquid Glass bottom queue status capsule shown inside `GlassEffectContainer`
-/// only during active transfers or failures (hidden on the Installed & Updates section).
-struct AppCenterFloatingQueueBar: View {
-    let store: MacmonyAppStore
-    let onShowQueue: () -> Void
-
-    private var activeDescriptor: PreloadAppDescriptor? {
-        guard let bundle = store.preloadManager.activeBundle else { return nil }
-        return store.preloadManager.descriptor(for: bundle)
-    }
-
-    private var activeState: PreloadAppState? {
-        guard let bundle = store.preloadManager.activeBundle else { return nil }
-        return store.preloadManager.state(for: bundle)
-    }
-
-    private var activeDisplayName: String {
-        if let app = activeDescriptor {
-            return AppCenterPresentation.displayName(for: app)
-        }
-        return store.preloadManager.activeBundle ?? ""
-    }
-
-    private var failedCount: Int {
-        store.preloadManager.failedBundles.count
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            leadingGlyph
-
-            Text(summaryText)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .monospacedDigit()
-
-            Spacer(minLength: 6)
-
-            Button(L10n.tr("appCenter.queue.showQueue"), action: onShowQueue)
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-
-            if store.preloadManager.isWorking {
-                Button(
-                    store.preloadManager.isPaused
-                        ? L10n.tr("appCenter.queue.resumeAll")
-                        : L10n.tr("appCenter.queue.pauseAll"),
-                    systemImage: store.preloadManager.isPaused ? "play.fill" : "pause.fill"
-                ) {
-                    if store.preloadManager.isPaused {
-                        store.resumePreloadQueue()
-                    } else {
-                        store.pausePreloadQueue()
-                    }
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.circle)
-                .controlSize(.small)
-                .help(
-                    store.preloadManager.isPaused
-                        ? L10n.tr("appCenter.queue.resumeAll")
-                        : L10n.tr("appCenter.queue.pauseAll")
-                )
-            } else if failedCount > 0 {
-                Button(L10n.tr("appCenter.queue.retryAll")) {
-                    store.retryAllFailedPreloadApps()
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-                .tint(.red)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 620)
-        .glassEffect(.regular.interactive(), in: Capsule())
-    }
-
-    @ViewBuilder
-    private var leadingGlyph: some View {
-        if case .downloading(let progress) = activeState {
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.16), lineWidth: 2.2)
-                Circle()
-                    .trim(from: 0, to: max(0.06, min(1.0, progress)))
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            .frame(width: 16, height: 16)
-        } else if case .verifying = activeState {
-            ProgressView().controlSize(.small)
-        } else if case .installing = activeState {
-            ProgressView().controlSize(.small)
-        } else if !store.preloadManager.isWorking && failedCount > 0 {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-        } else {
-            ProgressView().controlSize(.small)
-        }
-    }
-
-    private var summaryText: String {
-        if case .downloading(let progress) = activeState {
-            let prefix = L10n.fmt("appCenter.queue.downloadingLabel", activeDisplayName)
-            if let transfer = store.preloadManager.activeTransferProgress {
-                let bytes = "\(OOBEFormatters.byteCount(transfer.bytesCompleted)) / \(OOBEFormatters.byteCount(transfer.totalBytes))"
-                let speed = transfer.bytesPerSecond > 0 ? " · \(OOBEFormatters.speed(transfer.bytesPerSecond))" : ""
-                return "\(prefix) · \(bytes)\(speed)"
-            }
-            return "\(prefix) · \(Int((progress * 100).rounded()))%"
-        }
-        if case .verifying = activeState {
-            return L10n.fmt("appCenter.queue.verifyingLabel", activeDisplayName)
-        }
-        if case .installing = activeState {
-            return L10n.fmt("appCenter.queue.installingLabel", activeDisplayName)
-        }
-        if !store.preloadManager.isWorking && failedCount > 0 {
-            return L10n.fmt("appCenter.queue.failedSummary", failedCount)
-        }
-        return L10n.tr("appCenter.state.queued")
     }
 }

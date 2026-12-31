@@ -157,30 +157,8 @@ struct ControlWindowView: View {
                 }
                 .padding(.bottom, 34)
             } else {
-                let showQueuedCaption = store.runState == .stopped
-                    && !store.isUpgradingRuntime
-                    && store.profile.isReadyToBoot
-                    && store.preloadQueuedCount > 0
-
-                if showQueuedCaption {
-                    Button {
-                        openWindow(id: "app-center")
-                    } label: {
-                        Label(
-                            L10n.fmt("control.preload.queuedSummary", store.preloadQueuedCount),
-                            systemImage: "arrow.down.circle.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, 8)
-                }
-
                 actionControls
-                    .padding(.bottom, showQueuedCaption ? 22 : 30)
+                    .padding(.bottom, 30)
             }
         }
         .padding(.horizontal, 26)
