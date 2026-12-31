@@ -303,24 +303,21 @@ static void mkdir_p(const char* path, mode_t mode) {
     mkdir(tmp, mode);
 }
 
-static void ensure_dir_owner_perm(const char* path, mode_t need_bits) {
+static void ensure_fd_owner_perm(int fd, mode_t need_bits) {
     struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (S_ISLNK(st.st_mode)) return;
+    if (fstat(fd, &st) != 0) return;
     mode_t mode = st.st_mode & 07777;
     if ((mode & need_bits) != need_bits) {
-        chmod(path, mode | need_bits);
+        (void)fchmod(fd, mode | need_bits);
     }
 }
 
-static void ensure_profile_tree_perms(const char* dir_path, int depth) {
-    if (depth > 2) return;
-    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+static void ensure_profile_tree_perms_fd(int dfd, int depth) {
     if (dfd < 0) return;
-    struct stat dst;
-    if (fstat(dfd, &dst) == 0) {
-        mode_t mode = dst.st_mode & 07777;
-        if ((mode & 0700) != 0700) fchmod(dfd, mode | 0700);
+    ensure_fd_owner_perm(dfd, 0700);
+    if (depth > 2) {
+        close(dfd);
+        return;
     }
     DIR* d = fdopendir(dfd);
     if (!d) {
@@ -330,17 +327,25 @@ static void ensure_profile_tree_perms(const char* dir_path, int depth) {
     struct dirent* ent;
     while ((ent = readdir(d)) != NULL) {
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        int child_fd = openat(dirfd(d), ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (child_fd < 0) continue;
         struct stat st;
-        if (fstatat(dirfd(d), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
-        char child[1280];
-        int n = snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        if (fstat(child_fd, &st) != 0) {
+            close(child_fd);
+            continue;
+        }
         if (S_ISDIR(st.st_mode)) {
-            ensure_dir_owner_perm(child, 0700);
-            if (depth < 2) ensure_profile_tree_perms(child, depth + 1);
+            if (depth < 2) {
+                ensure_profile_tree_perms_fd(child_fd, depth + 1);
+            } else {
+                ensure_fd_owner_perm(child_fd, 0700);
+                close(child_fd);
+            }
         } else if (S_ISREG(st.st_mode)) {
-            ensure_dir_owner_perm(child, 0600);
+            ensure_fd_owner_perm(child_fd, 0600);
+            close(child_fd);
+        } else {
+            close(child_fd);
         }
     }
     closedir(d);
@@ -352,21 +357,28 @@ static void ensure_profile_dirs(const char* ohos_root) {
     char pub[1024];
     int n = snprintf(pub, sizeof(pub), "%s/data/service/el1/public", ohos_root);
     if (n <= 0 || (size_t)n >= sizeof(pub)) return;
-    struct stat st;
-    if (lstat(pub, &st) != 0 || !S_ISDIR(st.st_mode)) return;
-    ensure_dir_owner_perm(pub, 0700);
 
-    static const char* const kRels[] = {"profiles", "profiles/debug", "profiles/release"};
-    for (size_t i = 0; i < sizeof(kRels) / sizeof(kRels[0]); i++) {
-        char dpath[1152];
-        int dn = snprintf(dpath, sizeof(dpath), "%s/%s", pub, kRels[i]);
-        if (dn <= 0 || (size_t)dn >= sizeof(dpath)) continue;
-        mkdir_p(dpath, 0755);
-        ensure_dir_owner_perm(dpath, 0700);
-        if (i > 0) {
-            ensure_profile_tree_perms(dpath, 1);
-        }
+    int pub_fd = open(pub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pub_fd < 0) return;
+    ensure_fd_owner_perm(pub_fd, 0700);
+
+    if (mkdirat(pub_fd, "profiles", 0755) != 0 && errno != EEXIST) {
+        close(pub_fd);
+        return;
     }
+    int prof_fd = openat(pub_fd, "profiles", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(pub_fd);
+    if (prof_fd < 0) return;
+    ensure_fd_owner_perm(prof_fd, 0700);
+
+    static const char* const kSubdirs[] = {"debug", "release"};
+    for (size_t i = 0; i < sizeof(kSubdirs) / sizeof(kSubdirs[0]); i++) {
+        if (mkdirat(prof_fd, kSubdirs[i], 0755) != 0 && errno != EEXIST) continue;
+        int sub_fd = openat(prof_fd, kSubdirs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub_fd < 0) continue;
+        ensure_profile_tree_perms_fd(sub_fd, 1);
+    }
+    close(prof_fd);
 }
 
 // Removes orphaned macmony-* staging directories left in /data/local/tmp after an abrupt shutdown.
